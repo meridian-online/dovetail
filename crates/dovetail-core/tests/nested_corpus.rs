@@ -5,10 +5,11 @@
 //! `nested_keys_are_consistent` needs no data and runs everywhere.
 //! `nested_keys_hold_on_the_data` needs the files `scripts/fetch-role-corpus.sh
 //! brewtrend` fetches into `DOVETAIL_CORPUS`; without them it says why and
-//! skips. It builds every table with the key's SQL and checks each key is
-//! unique and filled, each pointer finds its parent, and each kept column is
-//! there. The json extension is installed from DuckDB's repository on the
-//! first run, since dovetail's build does not compile it in.
+//! skips. It builds every table with the key's SQL and checks the SQL builds
+//! exactly the key's tables, each key is unique and filled, each pointer finds
+//! its parent, and each kept column is there. The json extension is installed
+//! from DuckDB's repository on the first run, since dovetail's build does not
+//! compile it in.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -109,6 +110,22 @@ fn nested_keys_hold_on_the_data() {
         .expect("load the json extension");
         conn.execute_batch(&sql)
             .unwrap_or_else(|e| panic!("{stem}.sql: {e}"));
+        let mut stmt = conn
+            .prepare("SELECT lower(table_name) FROM duckdb_tables() WHERE NOT temporary")
+            .expect("read the catalogue");
+        let built: BTreeSet<String> = stmt
+            .query_map([], |r| r.get(0))
+            .expect("read the catalogue")
+            .collect::<Result<_, _>>()
+            .expect("read the catalogue");
+        let listed: BTreeSet<String> = key.tables.keys().cloned().collect();
+        if built != listed {
+            problems.push(format!(
+                "{stem}.sql builds {:?} beyond the key and lacks {:?}",
+                built.difference(&listed).collect::<Vec<_>>(),
+                listed.difference(&built).collect::<Vec<_>>()
+            ));
+        }
 
         for (name, t) in &key.tables {
             let cols = t

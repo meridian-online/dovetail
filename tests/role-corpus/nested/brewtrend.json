@@ -87,7 +87,7 @@
     },
     "formula_vulnerability": {
       "role": "entity",
-      "why": "One advisory per row, keyed by its id, with a summary, severity and fix; open and patched advisories are two lists of one kind of thing, told apart by a status column.",
+      "why": "A security advisory affecting a formula, with a summary, severity and fix; each id appears under one formula only, so the id alone is the key. Open and patched advisories are two lists of one kind of thing, told apart by a status column.",
       "from": ["formula/formula.json"],
       "path": "[*].vulnerabilities.{open,patched}[*]",
       "key": ["id"],

@@ -84,20 +84,33 @@ pub fn load_nested_key(path: &Path) -> Result<NestedKey, String> {
     Ok(key)
 }
 
-/// The tables a SQL script creates with `CREATE [OR REPLACE] TABLE <name>`,
-/// lower-cased. Temporary views and macros are not tables.
+/// The permanent tables a SQL script creates with `CREATE [OR REPLACE] TABLE
+/// [IF NOT EXISTS] <name>`, keywords in any case, lower-cased. A temporary
+/// table, a view or a macro is not one of the set's tables. A statement is
+/// read from the start of its line, so the script writes one per line.
 pub fn created_tables(sql: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for line in sql.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let rest = match words.as_slice() {
-            ["CREATE", "OR", "REPLACE", "TABLE", rest @ ..] | ["CREATE", "TABLE", rest @ ..] => {
-                rest
-            }
+        let upper: Vec<String> = line
+            .split_whitespace()
+            .map(str::to_ascii_uppercase)
+            .collect();
+        let words: Vec<&str> = upper.iter().map(String::as_str).collect();
+        let after = match words.as_slice() {
+            ["CREATE", "OR", "REPLACE", "TABLE", ..] => 4,
+            ["CREATE", "TABLE", ..] => 2,
             _ => continue,
         };
-        if let Some(name) = rest.first() {
-            names.insert(name.trim_matches('"').to_lowercase());
+        let skip = match words[after..] {
+            ["IF", "NOT", "EXISTS", ..] => 3,
+            _ => 0,
+        };
+        if let Some(name) = line.split_whitespace().nth(after + skip) {
+            let name = name.split('(').next().unwrap_or_default();
+            let name = name.trim_end_matches(';').trim_matches('"');
+            if !name.is_empty() {
+                names.insert(name.to_lowercase());
+            }
         }
     }
     names
@@ -189,8 +202,21 @@ mod tests {
                    CREATE OR REPLACE TEMP MACRO m(x) AS x;\n\
                    CREATE OR REPLACE TABLE Formula AS SELECT 1;\n\
                    CREATE TABLE \"bottle_file\" AS SELECT 1;\n\
+                   create or replace table lower_case AS SELECT 1;\n\
+                   CREATE TABLE IF NOT EXISTS guarded AS SELECT 1;\n\
+                   CREATE TABLE with_columns(a INT);\n\
+                   CREATE TEMP TABLE scratch AS SELECT 1;\n\
                    -- CREATE TABLE commented AS SELECT 1;";
-        assert_eq!(created_tables(sql), set(&["formula", "bottle_file"]));
+        assert_eq!(
+            created_tables(sql),
+            set(&[
+                "formula",
+                "bottle_file",
+                "lower_case",
+                "guarded",
+                "with_columns"
+            ])
+        );
     }
 
     #[test]
