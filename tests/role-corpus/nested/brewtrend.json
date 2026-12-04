@@ -1,0 +1,234 @@
+{
+  "name": "brewtrend",
+  "source": "Homebrew's catalogue (formula.json, cask.json) and install analytics (30d.json, 90d.json for each), the files arcform's brewtrend example loads; fetched by scripts/fetch-role-corpus.sh brewtrend. Built by brewtrend.sql.",
+  "tables": {
+    "formula": {
+      "role": "entity",
+      "why": "One row per formula keyed by name; every formula_ table and the dependency, conflict and version lists point at it.",
+      "from": ["formula/formula.json"],
+      "path": "[*]",
+      "key": ["name"]
+    },
+    "formula_dependency": {
+      "role": "bridge",
+      "why": "Formula to formula, hidden in the dependency lists: both ends point at formula, keyed by the pair with the list's kind and spec. The lists differ only in when the dependency is needed, so they are one bridge with those as columns.",
+      "from": ["formula/formula.json"],
+      "path": "[*].{dependencies,build_dependencies,test_dependencies,no_linkage_dependencies,recommended_dependencies,optional_dependencies}[*], and the same lists under head_dependencies",
+      "key": ["formula", "dependency", "kind", "spec"],
+      "points_at": [
+        { "column": "formula", "table": "formula" },
+        { "column": "dependency", "table": "formula" }
+      ]
+    },
+    "formula_uses_from_macos": {
+      "role": "bridge",
+      "why": "Formula to the libraries macOS provides, most of them formulae too; an element is a name or {name: kind}, and the bounds list runs parallel to it.",
+      "from": ["formula/formula.json"],
+      "path": "[*].uses_from_macos[*] with [*].uses_from_macos_bounds[*]",
+      "key": ["formula", "dependency", "kind"],
+      "points_at": [
+        { "column": "formula", "table": "formula" },
+        { "column": "dependency", "table": "formula" }
+      ]
+    },
+    "formula_conflict": {
+      "role": "bridge",
+      "why": "Formula to formula it cannot be installed beside; the reasons list runs parallel to the names, so each reason rides on its pair.",
+      "from": ["formula/formula.json"],
+      "path": "[*].conflicts_with[*] with [*].conflicts_with_reasons[*]",
+      "key": ["formula", "conflicts_with"],
+      "points_at": [
+        { "column": "formula", "table": "formula" },
+        { "column": "conflicts_with", "table": "formula" }
+      ]
+    },
+    "formula_versioned": {
+      "role": "bridge",
+      "why": "Formula to its versioned formulae (python to python@3.12); every name is itself a formula.",
+      "from": ["formula/formula.json"],
+      "path": "[*].versioned_formulae[*]",
+      "key": ["formula", "versioned_formula"],
+      "points_at": [
+        { "column": "formula", "table": "formula" },
+        { "column": "versioned_formula", "table": "formula" }
+      ]
+    },
+    "bottle_file": {
+      "role": "entity",
+      "why": "One prebuilt archive per formula per platform, with its own URL and checksum. The source is a struct with one field per platform: field names that are values, so each becomes a row.",
+      "from": ["formula/formula.json"],
+      "path": "[*].bottle.stable.files.*",
+      "key": ["formula", "platform"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "formula_patch": {
+      "role": "entity",
+      "why": "A patch applied before building, with its own URL and checksum; a list of structs with identity, so a table keyed by its place in the list.",
+      "from": ["formula/formula.json"],
+      "path": "[*].patches[*]",
+      "key": ["formula", "position"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "formula_local_patch": {
+      "role": "entity",
+      "why": "A patch file kept in Homebrew's repository with its checksum. The source is a map from the file's path, a value, to the checksum.",
+      "from": ["formula/formula.json"],
+      "path": "[*].local_patch_checksums.*",
+      "key": ["formula", "path"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "formula_requirement": {
+      "role": "bridge",
+      "why": "Formula to a requirement (xcode, macos, arch) that has no table of its own, with a version per context. One formula names xcode twice at different versions, so the list's place is the key.",
+      "from": ["formula/formula.json"],
+      "path": "[*].requirements[*]",
+      "key": ["formula", "position"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "formula_vulnerability": {
+      "role": "entity",
+      "why": "A security advisory affecting a formula, with a summary, severity and fix; each id appears under one formula only, so the id alone is the key. Open and patched advisories are two lists of one kind of thing, told apart by a status column.",
+      "from": ["formula/formula.json"],
+      "path": "[*].vulnerabilities.{open,patched}[*]",
+      "key": ["id"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "formula_post_install_step": {
+      "role": "entity",
+      "why": "An ordered step run after install; a list of maps, so a table keyed by its place in the list. The step's own fields vary by kind and stay a map.",
+      "from": ["formula/formula.json"],
+      "path": "[*].post_install_steps[*]",
+      "key": ["formula", "position"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "formula_variation": {
+      "role": "entity",
+      "why": "What differs about a formula on one platform. The source is a map from the platform, a value, to the overridden fields.",
+      "from": ["formula/formula.json"],
+      "path": "[*].variations.*",
+      "key": ["formula", "platform"],
+      "points_at": [{ "column": "formula", "table": "formula" }]
+    },
+    "cask": {
+      "role": "entity",
+      "why": "One row per cask keyed by token; every cask_ table, the cask install counts and the cask-to-cask lists point at it.",
+      "from": ["cask/cask.json"],
+      "path": "[*]",
+      "key": ["token"]
+    },
+    "cask_depends_on_cask": {
+      "role": "bridge",
+      "why": "Cask to cask, hidden in depends_on.cask.",
+      "from": ["cask/cask.json"],
+      "path": "[*].depends_on.cask[*]",
+      "key": ["cask", "depends_on"],
+      "points_at": [
+        { "column": "cask", "table": "cask" },
+        { "column": "depends_on", "table": "cask" }
+      ]
+    },
+    "cask_depends_on_formula": {
+      "role": "bridge",
+      "why": "Cask to formula, hidden in depends_on.formula; a second bridge rather than a column of the first, since one column points at one table.",
+      "from": ["cask/cask.json"],
+      "path": "[*].depends_on.formula[*]",
+      "key": ["cask", "depends_on"],
+      "points_at": [
+        { "column": "cask", "table": "cask" },
+        { "column": "depends_on", "table": "formula" }
+      ]
+    },
+    "cask_conflict": {
+      "role": "bridge",
+      "why": "Cask to cask it cannot be installed beside, hidden in conflicts_with.cask.",
+      "from": ["cask/cask.json"],
+      "path": "[*].conflicts_with.cask[*]",
+      "key": ["cask", "conflicts_with"],
+      "points_at": [
+        { "column": "cask", "table": "cask" },
+        { "column": "conflicts_with", "table": "cask" }
+      ]
+    },
+    "cask_artifact": {
+      "role": "entity",
+      "why": "What a cask installs or removes (an app, a binary, a zap); a cask lists up to a thousand, so a table keyed by place. The first key of each is its kind; its arguments are shaped by the kind and stay a map.",
+      "from": ["cask/cask.json"],
+      "path": "[*].artifacts[*]",
+      "key": ["cask", "position"],
+      "points_at": [{ "column": "cask", "table": "cask" }]
+    },
+    "cask_rename": {
+      "role": "entity",
+      "why": "A file the cask renames on install, as from and to; a list of structs, so a table keyed by place.",
+      "from": ["cask/cask.json"],
+      "path": "[*].rename[*]",
+      "key": ["cask", "position"],
+      "points_at": [{ "column": "cask", "table": "cask" }]
+    },
+    "cask_language_variation": {
+      "role": "entity",
+      "why": "A cask's download for a set of languages, with its own URL, version and checksum; a list of structs, so a table keyed by place.",
+      "from": ["cask/cask.json"],
+      "path": "[*].language_variations[*]",
+      "key": ["cask", "position"],
+      "points_at": [{ "column": "cask", "table": "cask" }]
+    },
+    "cask_variation": {
+      "role": "entity",
+      "why": "What differs about a cask on one platform. The source is a map from the platform, a value, to the overridden fields.",
+      "from": ["cask/cask.json"],
+      "path": "[*].variations.*",
+      "key": ["cask", "platform"],
+      "points_at": [{ "column": "cask", "table": "cask" }]
+    },
+    "formula_install": {
+      "role": "snapshot",
+      "why": "Installs of each formula variant (a52dec, a52dec --HEAD) over a 30- or 90-day period: a formula's key plus a period. Each file is one object whose rows sit inside a map from name to a list; the file's header folds into every row as a struct, and count arrives as text with thousands separators.",
+      "from": ["formula/30d.json", "formula/90d.json"],
+      "path": "formulae.*[*]",
+      "key": ["period", "variant"],
+      "points_at": [{ "column": "name", "table": "formula" }]
+    },
+    "cask_install": {
+      "role": "snapshot",
+      "why": "Installs of each cask over a 30- or 90-day period, shaped as formula_install. A second table rather than one with formula_install, since its name points at cask, not formula.",
+      "from": ["cask/30d.json", "cask/90d.json"],
+      "path": "formulae.*[*]",
+      "key": ["period", "variant"],
+      "points_at": [{ "column": "name", "table": "cask" }]
+    }
+  },
+  "folds": [],
+  "combinations": [
+    { "name": "formula_install", "parts": ["formula_30d", "formula_90d"], "kind": "partition" },
+    { "name": "cask_install", "parts": ["cask_30d", "cask_90d"], "kind": "partition" }
+  ],
+  "kept_nested": [
+    { "table": "formula", "column": "versions", "kept_as": "struct", "why": "A named group: stable, head and whether a bottle exists." },
+    { "table": "formula", "column": "urls", "kept_as": "struct", "why": "A named group: where the stable and head sources are fetched from." },
+    { "table": "formula", "column": "bottle", "kept_as": "struct", "why": "The rebuild number and root URL; the per-platform files left for bottle_file." },
+    { "table": "formula", "column": "keg_only_reason", "kept_as": "struct", "why": "A named group: a reason and its explanation." },
+    { "table": "formula", "column": "deprecate_args", "kept_as": "struct", "why": "A named group: the date, reason and replacement." },
+    { "table": "formula", "column": "disable_args", "kept_as": "struct", "why": "A named group: the date, reason and replacement." },
+    { "table": "formula", "column": "service", "kept_as": "struct", "why": "A named group: how the formula runs as a background service." },
+    { "table": "formula", "column": "ruby_source_checksum", "kept_as": "struct", "why": "A named group of one checksum." },
+    { "table": "formula", "column": "aliases", "kept_as": "list", "why": "Other names for the formula: short, plain, and pointing at no row." },
+    { "table": "formula", "column": "oldnames", "kept_as": "list", "why": "Former names: short, plain, and pointing at no row." },
+    { "table": "formula", "column": "executables", "kept_as": "list", "why": "Program names the formula installs: plain values with no identity, though a few formulae list hundreds." },
+    { "table": "formula", "column": "link_overwrite", "kept_as": "list", "why": "Paths the formula may overwrite: short and plain." },
+    { "table": "formula_patch", "column": "resolves", "kept_as": "list", "why": "Links to the upstream issues a patch resolves, as type and id; a list of two-field references with no table to point at." },
+    { "table": "formula_post_install_step", "column": "step", "kept_as": "map", "why": "The step's fields vary by its kind." },
+    { "table": "formula_variation", "column": "overrides", "kept_as": "map", "why": "Any of formula's own fields can be overridden; a table would repeat formula's columns." },
+    { "table": "cask", "column": "name", "kept_as": "list", "why": "Display names: short, plain, no identity." },
+    { "table": "cask", "column": "old_tokens", "kept_as": "list", "why": "Former tokens: short, plain, pointing at no row." },
+    { "table": "cask", "column": "languages", "kept_as": "list", "why": "Language codes: plain values with no table of their own." },
+    { "table": "cask", "column": "url_specs", "kept_as": "map", "why": "Download options (referer, user_agent, cookies): a named group whose names vary, so a map rather than a struct." },
+    { "table": "cask", "column": "depends_on", "kept_as": "struct", "why": "The macOS and architecture constraints; the cask and formula lists left for their bridges." },
+    { "table": "cask", "column": "container", "kept_as": "struct", "why": "A named group: the archive's type and the path nested in it." },
+    { "table": "cask_language_variation", "column": "artifacts", "kept_as": "struct", "why": "The artifacts for those languages, named by kind; shaped as cask_artifact's arguments." },
+    { "table": "cask_artifact", "column": "spec", "kept_as": "map", "why": "An artifact's arguments are shaped by its kind." },
+    { "table": "cask_variation", "column": "overrides", "kept_as": "map", "why": "Any of cask's own fields can be overridden; a table would repeat cask's columns." },
+    { "table": "formula_install", "column": "install_window", "kept_as": "struct", "why": "The file's one-row header (category, start and end dates, totals), folded into every row it covers." },
+    { "table": "cask_install", "column": "install_window", "kept_as": "struct", "why": "The file's one-row header, folded into every row it covers." }
+  ]
+}

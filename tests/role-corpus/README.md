@@ -1,6 +1,6 @@
 # Role corpus
 
-The tables dovetail's role calls are scored against, in three tiers. Only the answer keys and the eval record are committed here; the data of tiers 2 and 3 is fetched, because its licences vary and some sets are large.
+The tables dovetail's role calls are scored against, in three tiers, and the nested sets that unpicking nested data will be scored against. Only the answer keys and the eval record are committed here; the data of tiers 2 and 3 is fetched, because its licences vary and some sets are large.
 
 | Tier | What | Where the data is | Scored |
 |---|---|---|---|
@@ -26,7 +26,7 @@ It scores every database and every sampled table floor-only and profiled. A tabl
 DOVETAIL_CORPUS=/path/to/corpus GITTABLES_DIR=/path/to/gittables scripts/fetch-role-corpus.sh
 ```
 
-Pass `ctu` or `gittables` to fetch one tier. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
+Pass `ctu` or `gittables` to fetch one tier, or `brewtrend` to fetch that nested set (into `$DOVETAIL_CORPUS/brewtrend/`), which is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
 
 The corpus is laid out one Parquet file per table:
 
@@ -52,6 +52,31 @@ $DOVETAIL_CORPUS/
 
 GitTables has no answer keys: its tables have no relationships, and tier 3 measures the spread of calls rather than their accuracy.
 
+## Nested sets
+
+`nested/` holds answer keys for nested data: files whose rows hide further tables in their structs, maps and lists. dovetail does not unpick nested data yet; these keys are the target it will be scored against. Each set is two files:
+
+- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list` or `map`, with why. `source` says where the data comes from.
+- `<set>.sql` is the reference unpicking in DuckDB SQL: it builds every table of the key, and no other, from paths relative to the set's data directory.
+
+The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcform's brewtrend example loads them: two entities (`formula`, `cask`) with 20 tables under them, among them bridges hidden in dependency lists, per-platform files held as one struct field per platform, and install counts sitting inside a map from name to a list. The tables follow these conventions:
+
+- A struct that is a named group stays a struct (`versions`, `urls`). A list of short, plain values with no identity stays a list (`aliases`, `executables`).
+- Anything with a key becomes its own table, pointing at its parent: a list of structs (patches, artifacts), a list of names that are another table's keys (a bridge), and a struct or map whose field names are values (a platform, a file path).
+- Lists that differ only in when an item applies (`dependencies`, `build_dependencies`, `test_dependencies`) are one table with that as a column. Lists that run parallel (`conflicts_with` and `conflicts_with_reasons`) are one table, row by row.
+- One column points at one table: a list naming casks and a list naming formulae are two bridges.
+- A file holding one header object over its rows folds the header into every row as a struct.
+- A list whose items have no key of their own is keyed by place (`position`, from 1).
+
+`nested_corpus`'s `nested_keys_are_consistent` checks each key against itself and against the tables its SQL creates, with no data. Fetch the data and `nested_keys_hold_on_the_data` builds every table and checks each key is unique and filled, each pointer finds its parent for at least 90% of rows, and each kept column is there:
+
+```bash
+DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend
+DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --no-default-features --test nested_corpus -- --nocapture
+```
+
+Homebrew publishes only the current day's files, so the counts move between fetches; the key's claims are the ones that should not. The pointers short of 100% name aliases (`openssl` for `openssl@3`), packages in other taps, or libraries macOS provides that are not formulae. DuckDB installs its json extension from its repository on the first run.
+
 ## Licences
 
-None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0.
+None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed.

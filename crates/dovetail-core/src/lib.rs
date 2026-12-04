@@ -13,6 +13,7 @@ pub mod eval;
 pub mod evidence;
 pub mod finetype_ext;
 pub mod identifiers;
+pub mod nested_key;
 pub mod nominations;
 pub mod ossie;
 pub mod packages;
