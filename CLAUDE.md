@@ -44,6 +44,12 @@ brightfield (insight — interactive visualisation).
   measured facts. Paths are explicit and the output is a proposal file written
   atomically, never the analyst's model. The design, its rulings and the
   hand-off contract with Brightfield are in `docs/ossie-model.md`.
+- DuckDB extension — `LOAD dovetail`, then `dovetail_columns`,
+  `dovetail_relate`, `dovetail_roles`, `dovetail_folds` and
+  `dovetail_combinations`, each over a DuckDB file's path, return what
+  `relate` measures and decides as rows, from the same code. Built by
+  `scripts/build-extension.sh`; read `docs/duckdb-extension.md` before
+  changing it or what those functions return.
 - Transform shim — pinned access to bundled tools so emitted scripts call
   dovetail's own vendored binaries: `dovetail jaq <program> <file>` (true
   passthrough to embedded jaq, NDJSON out), `dovetail calamine` (Excel),
@@ -67,14 +73,17 @@ brightfield (insight — interactive visualisation).
 Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 
 - `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`, the
-  plan model, `emit`, and `eval`. Unit-testable; leaves room for a DuckDB
-  extension or MCP server later.
+  plan model, `emit`, `eval`, and `sql_tables` (the rows the DuckDB extension
+  returns). Unit-testable; leaves room for an MCP server later.
 - `crates/dovetail` (bin) — thin CLI over the core.
+- `crates/dovetail-duckdb` (cdylib) — the DuckDB extension, a Cargo workspace
+  of its own (the root lists it under `exclude`), because it calls the DuckDB
+  that loads it and cannot share a build with the bundled one.
 
 Bundled transform crates: `jaq` (JSON/YAML/TOML/XML), `calamine` (Excel),
 `calcard` (.ics/.vcf).
 
-DuckDB is 2.0.0, through the `duckdb` crate at `=1.20000.0` with `bundled`, the same spec as Brightfield's. libduckdb-sys 1.20000.0 compiles DuckDB 2.0.0 as `v2.0.0-dev88614` (duckdb/duckdb-rs#917), and that build fetches extensions from a path nothing is published under, so `.cargo/config.toml` sets `CXXFLAGS` to name the build `v2.0.0`. Cargo applies it only to builds run inside this workspace; a `CXXFLAGS` set in the shell replaces it, and `the_bundled_duckdb_is_2_0_0` in `tests/duckdb_engine.rs` fails when that happens. Remove the entry once a libduckdb-sys release carries the fix. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
+DuckDB is 2.0.0, through the `duckdb` crate at `=1.20000.0`, the same spec as Brightfield's. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. libduckdb-sys 1.20000.0 compiles DuckDB 2.0.0 as `v2.0.0-dev88614` (duckdb/duckdb-rs#917), and that build fetches extensions from a path nothing is published under, so `.cargo/config.toml` sets `CXXFLAGS` to name the build `v2.0.0`. Cargo applies it only to builds run inside this workspace; a `CXXFLAGS` set in the shell replaces it, and `the_bundled_duckdb_is_2_0_0` in `tests/duckdb_engine.rs` fails when that happens. Remove the entry once a libduckdb-sys release carries the fix. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
 
 ## Build and test
 
@@ -83,6 +92,8 @@ cargo build --workspace           # full build
 cargo test  --workspace           # full test suite (bundles DuckDB — first build is slow)
 cargo test -p dovetail-core --no-default-features   # structure layer only, skips the finetype-model ML stack
 cargo build --release             # size-optimised release profile (strip + thin LTO)
+scripts/build-extension.sh        # the DuckDB extension; prints the stamped file's path
+DOVETAIL_EXTENSION=<that path> cargo test -p dovetail-core --test duckdb_extension
 ```
 
 The `finetype-guided` feature (on by default) pulls the candle-backed column

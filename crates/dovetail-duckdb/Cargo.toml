@@ -1,0 +1,32 @@
+# dovetail's DuckDB extension. A workspace of its own: it calls the DuckDB that
+# loads it (`loadable-extension`), and that feature cannot share one build with
+# the bundled DuckDB the CLI and the tests compile in. The root workspace lists
+# this directory under `exclude`. Build it with scripts/build-extension.sh.
+[workspace]
+
+[package]
+name = "dovetail-duckdb"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/meridian-online/dovetail"
+description = "DuckDB extension exposing dovetail's column evidence, candidate joins and table roles as table functions"
+publish = false
+
+# DuckDB derives the entry point (`dovetail_init_c_api`) from the file name,
+# so the library is `libdovetail` and the stamped file `dovetail.duckdb_extension`.
+[lib]
+name = "dovetail"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The same code the CLI runs, without the candle classifier survey uses:
+# relate and the role scoring type columns through FineType's DuckDB extension.
+dovetail-core = { path = "../dovetail-core", default-features = false }
+# The pin dovetail-core holds, calling DuckDB through the table the loading
+# DuckDB hands over.
+duckdb = { version = "=1.20000.0", default-features = false, features = ["loadable-extension"] }
+
+[profile.release]
+lto = true
+codegen-units = 1

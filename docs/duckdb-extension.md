@@ -1,0 +1,42 @@
+# The DuckDB extension
+
+dovetail ships as a DuckDB extension, so an analyst working in DuckDB, Python or a notebook can ask what `dovetail relate` decides without leaving SQL. `LOAD dovetail`, then five table functions return the column evidence, the candidate joins, and the scored roles, folds and combinations for a DuckDB file's tables:
+
+```sql
+LOAD 'dovetail.duckdb_extension';   -- the session must allow unsigned extensions
+SELECT table_name, role, score, evidence FROM dovetail_roles('shop.duckdb');
+SELECT * FROM dovetail_relate('shop.duckdb') WHERE status = 'accepted';
+```
+
+| Function | One row per | Columns |
+|---|---|---|
+| `dovetail_columns(path)` | column of the file's tables | `table_name`, `column_name`, `duckdb_type`, `row_count`, `non_null`, `distinct_values`, `finetype`, `audit_name`, `typing` |
+| `dovetail_relate(path)` | candidate join between the file's own tables, every status | `child_table`, `child_column`, `parent_table`, `parent_column`, `status`, `confidence`, `name_similarity`, `semantic_similarity`, `value_overlap`, `parent_key_likeness`, `child_finetype`, `parent_finetype`, `semantic_mismatch`, `orphan_rows`, `child_rows`, `parent_unique`, `reason` |
+| `dovetail_roles(path)` | dataset, after combining | `table_name`, `role`, `score` (the chosen role's; NULL for `unclear`), one score column per role, `primary_key`, `time_field`, `audit_time_fields`, `evidence`, `typing` |
+| `dovetail_folds(path)` | lookup proposed folded into the one table that uses it | `reference`, `host`, `child_column`, `parent_column`, `struct_column` |
+| `dovetail_combinations(path)` | set of tables proposed combined | `name`, `kind`, `parts`, `token_column`, `key`, `source_sql`, `evidence` |
+
+The extension runs the code the CLI runs and does not fork it. Each call attaches the file read-only to a private in-memory DuckDB, measures and types its columns, finds the joins and combinations and scores the roles, exactly as `dovetail relate` does ([table-roles.md](table-roles.md)). Typing is FineType's extension when `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` name the pinned release (`scripts/fetch-finetype.sh` fetches both), else the model-free floor, and every row's `typing` says which. Writing artefacts (the descriptor, SQL, the Ossie model) stays in the CLI.
+
+What each function returns is decided in `crates/dovetail-core/src/sql_tables.rs`, which the core's tests check over the retail role fixture; `crates/dovetail-duckdb` only registers the functions and copies those rows into DuckDB's vectors.
+
+## Building it
+
+```bash
+scripts/build-extension.sh            # prints the path of dovetail.duckdb_extension
+DOVETAIL_EXTENSION=<that path> cargo test -p dovetail-core --test duckdb_extension
+```
+
+The script builds `crates/dovetail-duckdb` in release and appends the footer DuckDB reads from an extension file: platform, extension version, the C API version (`v1.2.0`, the stable API, as FineType's extension asks for) and an empty signature. Keep the file name `dovetail.duckdb_extension`, since DuckDB derives the entry point (`dovetail_init_c_api`) from it. The test loads the file into the DuckDB the workspace pins and checks that every function returns exactly the rows `sql_tables` computes; CI builds the extension on Linux and runs it.
+
+`crates/dovetail-duckdb` is a Cargo workspace of its own, listed under the root workspace's `exclude`. It builds `duckdb` with `loadable-extension`, which calls the DuckDB that loads it, and that cannot share a build with the `bundled` DuckDB the CLI and tests compile in. So dovetail-core names no way to reach DuckDB: the `dovetail` crate and dovetail-core's own tests bring `bundled`, and the extension brings `loadable-extension`. Its `Cargo.lock` must resolve finetype to the same commit as the root's.
+
+On macOS the system linker can leave the library's symbol string table at an offset that is a multiple of 4 but not 8, and the loader then refuses the file ("mis-aligned LINKEDIT string pool"). The script pads the table and signs the copy ad hoc again; on Linux it does nothing.
+
+## Decisions
+
+- **A file path, not an attached database's name.** The first shape had the functions run over a session's attached databases. A table function gets no connection to the database that called it, and the database handle DuckDB gives an extension is valid only while it loads: connecting through it from a function fails. So each function takes the path of a DuckDB file, as the CLI does. The file may be one the session has open; the run reads it as written to disk. A database held only in memory has no file to read.
+- **Each call is one full run.** The run happens when the query is bound and its rows are held until the query ends. Calling two functions on one file runs twice; nothing is cached between calls, so nothing can be stale.
+- **Brightfield's boundary is unchanged.** Brightfield runs dovetail as a child process over files, for crash isolation and with the Ossie model as the contract. The extension is for analysts in DuckDB, Python and notebooks.
+- **Distribution is still open.** The build is local and unsigned, so it loads only where unsigned extensions are allowed. Whether dovetail goes to DuckDB's community extension repository or ships as Meridian's own signed builds is not decided here. The community repository builds one version per DuckDB release and never rebuilds an older one, which matters for a pinned FineType version.
+- **Tested on DuckDB 2.0.** The extension asks for the stable C API at `v1.2.0`, but it is built and tested only against DuckDB 2.0 (the pinned 2.0.0 in tests, 2.0.1 by hand). How far one build carries across DuckDB versions is unmeasured.

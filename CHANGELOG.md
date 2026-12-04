@@ -11,6 +11,15 @@ and date, then open a fresh `[Unreleased]` above it.
 
 ### Added
 
+- **A DuckDB extension** — `LOAD dovetail` adds five table functions over a
+  DuckDB file: `dovetail_columns` (each column measured and typed),
+  `dovetail_relate` (each candidate join with its evidence, confidence and
+  status), `dovetail_roles` (each table's role, every role's score and the
+  evidence), `dovetail_folds` and `dovetail_combinations`. They run the code
+  `dovetail relate` runs. `scripts/build-extension.sh` builds and stamps
+  `dovetail.duckdb_extension`; it is unsigned for now. See
+  `docs/duckdb-extension.md`.
+
 - **A nested answer key** — the role corpus gains its first set of nested
   data, Homebrew's catalogue and install analytics as arcform's brewtrend
   example loads them: the 22 related tables they unpick into, each with its

@@ -22,6 +22,7 @@ pub mod role_corpus;
 pub mod role_eval;
 pub mod role_key;
 pub mod roles;
+pub mod sql_tables;
 pub mod structure;
 pub mod survey;
 pub mod transform;
