@@ -118,6 +118,11 @@ fn a_missing_file_is_an_error_naming_it() {
         err.contains("dovetail_roles") && err.contains("missing.duckdb"),
         "{err}"
     );
+    let err = conn
+        .execute_batch("SELECT * FROM dovetail_roles(NULL)")
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("the path is NULL"), "{err}");
 }
 
 /// A file the process has open is refused: reading it would release the

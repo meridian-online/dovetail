@@ -74,7 +74,11 @@ impl<N: Named> VTab for DovetailFunction<N> {
     type InitData = InitData;
 
     fn bind(bind: &BindInfo) -> Result<BindData, Box<dyn Error>> {
-        let arg = bind.get_parameter(0).to_string();
+        let param = bind.get_parameter(0);
+        if param.is_null() {
+            return Err(format!("{}: the path is NULL", N::NAME).into());
+        }
+        let arg = param.to_string();
         if open_in_this_process(Path::new(&arg)) {
             return Err(format!(
                 "{}: {arg} is open in this process, and reading it here would release \
