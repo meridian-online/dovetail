@@ -28,7 +28,9 @@ case "$(uname -s)-$(uname -m)" in
   *) echo "build-extension: no DuckDB platform for $(uname -s) $(uname -m)" >&2; exit 1 ;;
 esac
 
-cargo build --release --manifest-path "$crate/Cargo.toml" >&2
+# --locked: the crate's own Cargo.lock must already resolve finetype to the
+# root lock's commit, so a stale lock fails here rather than re-resolving.
+cargo build --release --locked --manifest-path "$crate/Cargo.toml" >&2
 built="$crate/target/release/$lib"
 
 # macOS: the system linker can leave the symbol string table at an offset that

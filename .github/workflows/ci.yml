@@ -117,11 +117,13 @@ jobs:
       # DuckDB that loads it instead of building one in. Linted, built and
       # stamped by the script a release uses, then loaded into the DuckDB the
       # workspace pins: each table function must return exactly the rows
-      # dovetail-core computes for the same database.
+      # dovetail-core computes for the same database, typed by the FineType
+      # release the step above fetched.
       - name: clippy (DuckDB extension)
         run: cargo clippy --manifest-path crates/dovetail-duckdb/Cargo.toml -- -D warnings
 
       - name: DuckDB extension loads and matches dovetail-core
         run: |
+          source "$RUNNER_TEMP/finetype.env"
           export DOVETAIL_EXTENSION="$(scripts/build-extension.sh)"
           cargo test -p dovetail-core --test duckdb_extension

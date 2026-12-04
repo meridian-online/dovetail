@@ -119,3 +119,47 @@ fn a_missing_file_is_an_error_naming_it() {
         "{err}"
     );
 }
+
+/// A file the process has open is refused: reading it would release the
+/// DuckDB lock the process holds on it.
+#[test]
+fn a_file_this_process_has_open_is_refused() {
+    let Some(extension) = extension() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let db = retail_db(dir.path());
+    let holder = duckdb::Connection::open(&db).unwrap();
+    let conn = loaded(&extension);
+    let err = conn
+        .execute_batch(&format!("SELECT * FROM dovetail_roles('{}')", db.display()))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("is open in this process"), "{err}");
+    drop(holder);
+    conn.execute_batch(&format!("SELECT * FROM dovetail_roles('{}')", db.display()))
+        .unwrap();
+}
+
+/// With FineType's release and model named, the extension types columns with
+/// FineType's profile, as dovetail-core does.
+#[test]
+fn the_extension_types_with_finetype_when_it_is_named() {
+    let Some(extension) = extension() else { return };
+    if std::env::var_os("DOVETAIL_FINETYPE_EXTENSION").is_none() {
+        eprintln!("skipped: DOVETAIL_FINETYPE_EXTENSION is not set");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let db = retail_db(dir.path());
+    let conn = loaded(&extension);
+    let typing: String = conn
+        .query_row(
+            &format!(
+                "SELECT any_value(typing) FROM dovetail_columns('{}')",
+                db.display()
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(typing.starts_with("profiled by finetype "), "{typing}");
+}

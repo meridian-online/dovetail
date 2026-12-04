@@ -27,6 +27,10 @@ dovetail-core = { path = "../dovetail-core", default-features = false }
 # DuckDB hands over.
 duckdb = { version = "=1.20000.0", default-features = false, features = ["loadable-extension"] }
 
+[target.'cfg(unix)'.dependencies]
+# fstat over the process's open files, to refuse a file the session holds open.
+libc = "0.2"
+
 [profile.release]
 lto = true
 codegen-units = 1

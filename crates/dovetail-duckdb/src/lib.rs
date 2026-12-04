@@ -75,6 +75,14 @@ impl<N: Named> VTab for DovetailFunction<N> {
 
     fn bind(bind: &BindInfo) -> Result<BindData, Box<dyn Error>> {
         let arg = bind.get_parameter(0).to_string();
+        if open_in_this_process(Path::new(&arg)) {
+            return Err(format!(
+                "{}: {arg} is open in this process, and reading it here would release \
+                 DuckDB's lock on it; detach it, or pass a copy",
+                N::NAME
+            )
+            .into());
+        }
         let analysis = Analysis::run(Path::new(&arg), TypingRequest::Best)
             .map_err(|e| format!("{}: {arg}: {e}", N::NAME))?;
         let table = analysis
@@ -114,6 +122,42 @@ impl<N: Named> VTab for DovetailFunction<N> {
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
         Some(vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)])
     }
+}
+
+/// Whether this process already has `path` open.
+///
+/// DuckDB locks a database file with POSIX record locks, which belong to the
+/// process, and closing any descriptor of the file releases all of them. The
+/// run opens and closes the file, so on a file the session has attached it
+/// would leave the session writing a file other processes may also open. Each
+/// open descriptor is compared with `path` by device and inode.
+#[cfg(unix)]
+fn open_in_this_process(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    // SAFETY: getrlimit and fstat only write into the structs passed to them.
+    unsafe {
+        let mut limit: libc::rlimit = std::mem::zeroed();
+        let max = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+            limit.rlim_cur.min(1 << 16) as libc::c_int
+        } else {
+            1024
+        };
+        (0..max).any(|fd| {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::fstat(fd, &mut st) == 0
+                && st.st_dev as u64 == meta.dev()
+                && st.st_ino as u64 == meta.ino()
+        })
+    }
+}
+
+/// Elsewhere a lock is not released by another handle's close.
+#[cfg(not(unix))]
+fn open_in_this_process(_: &Path) -> bool {
+    false
 }
 
 fn logical_type(ty: SqlType) -> LogicalTypeHandle {
