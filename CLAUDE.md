@@ -44,6 +44,12 @@ brightfield (insight — interactive visualisation).
   measured facts. Paths are explicit and the output is a proposal file written
   atomically, never the analyst's model. The design, its rulings and the
   hand-off contract with Brightfield are in `docs/ossie-model.md`.
+- DuckDB extension — `LOAD dovetail`, then `dovetail_columns`,
+  `dovetail_relate`, `dovetail_roles`, `dovetail_folds` and
+  `dovetail_combinations`, each over a DuckDB file's path, return what
+  `relate` measures and decides as rows, from the same code. Built by
+  `scripts/build-extension.sh`; read `docs/duckdb-extension.md` before
+  changing it or what those functions return.
 - Transform shim — pinned access to bundled tools so emitted scripts call
   dovetail's own vendored binaries: `dovetail jaq <program> <file>` (true
   passthrough to embedded jaq, NDJSON out), `dovetail calamine` (Excel),
@@ -67,14 +73,17 @@ brightfield (insight — interactive visualisation).
 Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 
 - `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`, the
-  plan model, `emit`, and `eval`. Unit-testable; leaves room for a DuckDB
-  extension or MCP server later.
+  plan model, `emit`, `eval`, and `sql_tables` (the rows the DuckDB extension
+  returns). Unit-testable; leaves room for an MCP server later.
 - `crates/dovetail` (bin) — thin CLI over the core.
+- `crates/dovetail-duckdb` (cdylib) — the DuckDB extension, a Cargo workspace
+  of its own (the root lists it under `exclude`), because it calls the DuckDB
+  that loads it and cannot share a build with the bundled one.
 
 Bundled transform crates: `jaq` (JSON/YAML/TOML/XML), `calamine` (Excel),
 `calcard` (.ics/.vcf).
 
-DuckDB is 2.0.0, through the `duckdb` crate at `=1.20000.0` with `bundled`, the same spec as Brightfield's. libduckdb-sys 1.20000.0 compiles DuckDB 2.0.0 as `v2.0.0-dev88614` (duckdb/duckdb-rs#917), and that build fetches extensions from a path nothing is published under, so `.cargo/config.toml` sets `CXXFLAGS` to name the build `v2.0.0`. Cargo applies it only to builds run inside this workspace; a `CXXFLAGS` set in the shell replaces it, and `the_bundled_duckdb_is_2_0_0` in `tests/duckdb_engine.rs` fails when that happens. Remove the entry once a libduckdb-sys release carries the fix. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
+DuckDB is 2.0.0, through the `duckdb` crate at `=1.20000.0`, the same spec as Brightfield's. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. libduckdb-sys 1.20000.0 compiles DuckDB 2.0.0 as `v2.0.0-dev88614` (duckdb/duckdb-rs#917), and that build fetches extensions from a path nothing is published under, so `.cargo/config.toml` sets `CXXFLAGS` to name the build `v2.0.0`. Cargo applies it only to builds run inside this workspace; a `CXXFLAGS` set in the shell replaces it, and `the_bundled_duckdb_is_2_0_0` in `tests/duckdb_engine.rs` fails when that happens. Remove the entry once a libduckdb-sys release carries the fix. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
 
 ## Build and test
 
@@ -83,6 +92,8 @@ cargo build --workspace           # full build
 cargo test  --workspace           # full test suite (bundles DuckDB — first build is slow)
 cargo test -p dovetail-core --no-default-features   # structure layer only, skips the finetype-model ML stack
 cargo build --release             # size-optimised release profile (strip + thin LTO)
+scripts/build-extension.sh        # the DuckDB extension; prints the stamped file's path
+DOVETAIL_EXTENSION=<that path> cargo test -p dovetail-core --test duckdb_extension
 ```
 
 The `finetype-guided` feature (on by default) pulls the candle-backed column
@@ -110,8 +121,10 @@ awk '/^name = "finetype-core"/{f=1} f && /^source = /{print; exit}' Cargo.lock
 A checkout at `../finetype` is not an input to the build, so editing it changes
 nothing here. Moving to a new finetype version is a source edit: change the
 `tag` on both crates in the root `Cargo.toml`, re-resolve without building
-(`cargo metadata --format-version 1 >/dev/null`), and commit `Cargo.toml` and
-`Cargo.lock` together with the work that triggered it.
+(`cargo metadata --format-version 1 >/dev/null`, then the same with
+`--manifest-path crates/dovetail-duckdb/Cargo.toml` for the extension's own
+lock), and commit `Cargo.toml` and both `Cargo.lock` files together with the
+work that triggered it.
 
 The tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It moves together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`), whose gate refuses a mismatch once it links dovetail. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
 

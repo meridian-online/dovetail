@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/dovetail-core", "crates/dovetail"]
+# The DuckDB extension builds DuckDB-less, which no member can share a build
+# with; see crates/dovetail-duckdb/Cargo.toml.
+exclude = ["crates/dovetail-duckdb"]
 
 [workspace.package]
 version = "0.1.0"

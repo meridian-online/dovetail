@@ -3,6 +3,7 @@ brief.md
 
 # Rust build artifacts
 /target
+/crates/dovetail-duckdb/target
 # roborev snapshots
 /.roborev/
 # Kata per-machine overrides

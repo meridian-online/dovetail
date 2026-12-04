@@ -32,6 +32,8 @@ jobs:
           toolchain: "1.94"
           components: rustfmt
       - run: cargo fmt --all --check
+      # The DuckDB extension is a workspace of its own, which --all does not reach.
+      - run: cargo fmt --manifest-path crates/dovetail-duckdb/Cargo.toml --check
 
   # Clippy, rustdoc and the test suite share one job because they share one
   # dependency graph, and building it is the expensive part: dovetail links
@@ -53,6 +55,10 @@ jobs:
           toolchain: "1.94"
           components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            crates/dovetail-duckdb -> target
 
       # `--all-targets` so the integration tests under crates/*/tests are linted
       # too, not just the library and the binary.
@@ -106,3 +112,18 @@ jobs:
           scripts/fetch-finetype.sh "$RUNNER_TEMP/finetype" > "$RUNNER_TEMP/finetype.env"
           source "$RUNNER_TEMP/finetype.env"
           cargo test -p dovetail-core --test role_eval_harness tier1_
+
+      # The DuckDB extension, a workspace of its own because it calls the
+      # DuckDB that loads it instead of building one in. Linted, built and
+      # stamped by the script a release uses, then loaded into the DuckDB the
+      # workspace pins: each table function must return exactly the rows
+      # dovetail-core computes for the same database, typed by the FineType
+      # release the step above fetched.
+      - name: clippy (DuckDB extension)
+        run: cargo clippy --manifest-path crates/dovetail-duckdb/Cargo.toml -- -D warnings
+
+      - name: DuckDB extension loads and matches dovetail-core
+        run: |
+          source "$RUNNER_TEMP/finetype.env"
+          export DOVETAIL_EXTENSION="$(scripts/build-extension.sh)"
+          cargo test -p dovetail-core --test duckdb_extension
