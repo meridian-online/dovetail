@@ -11,6 +11,15 @@ and date, then open a fresh `[Unreleased]` above it.
 
 ### Added
 
+- **A nested answer key** — the role corpus gains its first set of nested
+  data, Homebrew's catalogue and install analytics as arcform's brewtrend
+  example loads them: the 22 related tables they unpick into, each with its
+  role, key and pointers, and the nested columns kept as structs, lists or
+  maps, with why. A reference DuckDB SQL script builds every table, and
+  `nested_corpus` checks the key against itself and, once
+  `scripts/fetch-role-corpus.sh brewtrend` has fetched the files, against the
+  data. dovetail does not unpick nested data yet; this is the target it will
+  be scored against. See `docs/table-roles.md`.
 - **`dovetail model`** — writes an Apache Ossie model across a DuckDB's tables:
   datasets with keys and typed fields, relationships with their keys, and
   Meridian's extension carrying each table's role, folds and combinations and

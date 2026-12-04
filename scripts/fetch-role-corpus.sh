@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Fetch the role corpus's tiers 2 and 3 into DOVETAIL_CORPUS, one Parquet file
-# per table. The data is not committed; its answer keys are, under
-# tests/role-corpus/.
+# Fetch the role corpus's tiers 2 and 3, and the nested sets, into
+# DOVETAIL_CORPUS: one Parquet file per table for the tiers, the source files
+# as published for a nested set. The data is not committed; its answer keys
+# are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend]
 #
-# With no arguments it fetches both tiers. Writes, under DOVETAIL_CORPUS:
+# With no arguments it fetches the two tiers; a nested set is fetched only when
+# named. Writes, under DOVETAIL_CORPUS:
 #
 #   ctu/<db>/<table>.parquet     every base table of each database in CTU_DBS,
 #                                copied from the CTU Prague Relational Dataset
@@ -17,6 +19,11 @@
 #                                copy at GITTABLES_DIR (one directory per topic)
 #   gittables/sample/manifest.csv
 #                                the drawn files, as topic,file
+#   brewtrend/{formula,cask}/{formula,cask,30d,90d}.json
+#                                Homebrew's catalogue and install analytics,
+#                                the files arcform's brewtrend example loads.
+#                                Homebrew publishes only the current day's, so
+#                                each fetch replaces the last.
 #
 # A database already fetched is skipped; delete its directory to fetch it
 # again. The GitTables sample is drawn again on every run, and replaces the
@@ -109,12 +116,25 @@ fetch_gittables() {
   echo "gittables/sample: $(($(wc -l <"$out/manifest.csv") - 1)) tables"
 }
 
+fetch_brewtrend() {
+  local out=$DOVETAIL_CORPUS/brewtrend api=https://formulae.brew.sh/api kind
+  mkdir -p "$out/formula" "$out/cask"
+  curl -fsSL -o "$out/formula/formula.json" "$api/formula.json"
+  curl -fsSL -o "$out/cask/cask.json" "$api/cask.json"
+  for kind in 30d 90d; do
+    curl -fsSL -o "$out/formula/$kind.json" "$api/analytics/install-on-request/homebrew-core/$kind.json"
+    curl -fsSL -o "$out/cask/$kind.json" "$api/analytics/cask-install/homebrew-cask/$kind.json"
+  done
+  echo "brewtrend: fetched $(date -u +%Y-%m-%d)"
+}
+
 tiers=("$@")
 [[ ${#tiers[@]} -gt 0 ]] || tiers=(ctu gittables)
 for tier in "${tiers[@]}"; do
   case $tier in
     ctu) fetch_ctu ;;
     gittables) fetch_gittables ;;
-    *) echo "unknown tier: $tier (expected ctu or gittables)" >&2; exit 2 ;;
+    brewtrend) fetch_brewtrend ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables or brewtrend)" >&2; exit 2 ;;
   esac
 done

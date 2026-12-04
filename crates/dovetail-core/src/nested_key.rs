@@ -1,0 +1,255 @@
+//! The answer-key format for nested data: the related tables a set of nested
+//! files unpicks into, where in the files each table's rows sit, each table's
+//! key and pointers, and which nested columns stay nested and why.
+//!
+//! A nested key is also a role answer key ([`crate::role_key`]): the same file
+//! carries `role` and `why` per table, the folds and the combinations, and
+//! [`crate::role_key::load_answer_key`] reads it as one. This module reads the
+//! parts that only nested data has. A reference SQL script beside the key
+//! builds every table, so its claims can be measured against the data.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+/// A column whose values are another table's key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pointer {
+    pub column: String,
+    pub table: String,
+}
+
+/// Where a table's rows come from and what identifies them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedTable {
+    /// The files the rows are drawn from, relative to the set's directory.
+    pub from: Vec<String>,
+    /// Where in each file the rows sit, as a JSONPath-like note for a reader.
+    pub path: String,
+    /// The columns that identify a row.
+    pub key: Vec<String>,
+    #[serde(default)]
+    pub points_at: Vec<Pointer>,
+}
+
+/// How a nested column is kept rather than unpicked into a table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KeptAs {
+    Struct,
+    List,
+    Map,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KeptNested {
+    pub table: String,
+    pub column: String,
+    pub kept_as: KeptAs,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NestedKey {
+    pub name: String,
+    pub source: String,
+    pub tables: BTreeMap<String, NestedTable>,
+    #[serde(default)]
+    pub kept_nested: Vec<KeptNested>,
+}
+
+/// Read a nested key. Table names are lower-cased, as role keys' are.
+pub fn load_nested_key(path: &Path) -> Result<NestedKey, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut key: NestedKey =
+        serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut tables = BTreeMap::new();
+    for (name, mut t) in key.tables {
+        for p in &mut t.points_at {
+            p.table = p.table.to_lowercase();
+        }
+        let lower = name.to_lowercase();
+        if tables.insert(lower.clone(), t).is_some() {
+            return Err(format!(
+                "{}: table `{lower}` appears twice, ignoring case",
+                path.display()
+            ));
+        }
+    }
+    key.tables = tables;
+    for k in &mut key.kept_nested {
+        k.table = k.table.to_lowercase();
+    }
+    Ok(key)
+}
+
+/// The tables a SQL script creates with `CREATE [OR REPLACE] TABLE <name>`,
+/// lower-cased. Temporary views and macros are not tables.
+pub fn created_tables(sql: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for line in sql.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let rest = match words.as_slice() {
+            ["CREATE", "OR", "REPLACE", "TABLE", rest @ ..] | ["CREATE", "TABLE", rest @ ..] => {
+                rest
+            }
+            _ => continue,
+        };
+        if let Some(name) = rest.first() {
+            names.insert(name.trim_matches('"').to_lowercase());
+        }
+    }
+    names
+}
+
+/// What is wrong with a nested key on its own terms, needing no data: every
+/// table has files, a key, and pointers at tables of the key with a one-column
+/// key; every kept column names a table of the key; and the tables are
+/// exactly those the role tables list and the SQL creates.
+pub fn consistency_problems(
+    key: &NestedKey,
+    role_tables: &BTreeSet<String>,
+    sql_tables: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    for (name, t) in &key.tables {
+        if t.from.is_empty() {
+            problems.push(format!("`{name}`: no source file"));
+        }
+        if t.key.is_empty() {
+            problems.push(format!("`{name}`: no key"));
+        }
+        for p in &t.points_at {
+            match key.tables.get(&p.table) {
+                None => problems.push(format!(
+                    "`{name}.{}` points at `{}`, not a table of the key",
+                    p.column, p.table
+                )),
+                Some(parent) if parent.key.len() != 1 => problems.push(format!(
+                    "`{name}.{}` points at `{}`, whose key is not one column",
+                    p.column, p.table
+                )),
+                Some(_) => {}
+            }
+        }
+    }
+    for k in &key.kept_nested {
+        if !key.tables.contains_key(&k.table) {
+            problems.push(format!(
+                "kept `{}.{}`: no such table in the key",
+                k.table, k.column
+            ));
+        }
+    }
+    let ours: BTreeSet<String> = key.tables.keys().cloned().collect();
+    for missing in role_tables.difference(&ours) {
+        problems.push(format!("`{missing}` has a role but no source or key"));
+    }
+    for missing in ours.difference(role_tables) {
+        problems.push(format!("`{missing}` has a source but no role"));
+    }
+    for missing in ours.difference(sql_tables) {
+        problems.push(format!("`{missing}` is not built by the SQL"));
+    }
+    for extra in sql_tables.difference(&ours) {
+        problems.push(format!(
+            "the SQL builds `{extra}`, which the key does not list"
+        ));
+    }
+    problems
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(key: &[&str], points_at: &[(&str, &str)]) -> NestedTable {
+        NestedTable {
+            from: vec!["f.json".into()],
+            path: "[*]".into(),
+            key: key.iter().map(|s| s.to_string()).collect(),
+            points_at: points_at
+                .iter()
+                .map(|(c, t)| Pointer {
+                    column: c.to_string(),
+                    table: t.to_string(),
+                })
+                .collect(),
+        }
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn created_tables_skips_views_and_macros() {
+        let sql = "CREATE OR REPLACE TEMP VIEW v AS SELECT 1;\n\
+                   CREATE OR REPLACE TEMP MACRO m(x) AS x;\n\
+                   CREATE OR REPLACE TABLE Formula AS SELECT 1;\n\
+                   CREATE TABLE \"bottle_file\" AS SELECT 1;\n\
+                   -- CREATE TABLE commented AS SELECT 1;";
+        assert_eq!(created_tables(sql), set(&["formula", "bottle_file"]));
+    }
+
+    #[test]
+    fn a_consistent_key_has_no_problems() {
+        let key = NestedKey {
+            name: "t".into(),
+            source: "s".into(),
+            tables: BTreeMap::from([
+                ("parent".into(), table(&["id"], &[])),
+                ("child".into(), table(&["id", "n"], &[("id", "parent")])),
+            ]),
+            kept_nested: vec![KeptNested {
+                table: "parent".into(),
+                column: "tags".into(),
+                kept_as: KeptAs::List,
+                why: "plain".into(),
+            }],
+        };
+        let names = set(&["parent", "child"]);
+        assert_eq!(
+            consistency_problems(&key, &names, &names),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn each_kind_of_inconsistency_is_named() {
+        let key = NestedKey {
+            name: "t".into(),
+            source: "s".into(),
+            tables: BTreeMap::from([
+                ("wide".into(), table(&["a", "b"], &[])),
+                ("child".into(), table(&[], &[("w", "wide"), ("g", "ghost")])),
+            ]),
+            kept_nested: vec![KeptNested {
+                table: "nowhere".into(),
+                column: "c".into(),
+                kept_as: KeptAs::Map,
+                why: "x".into(),
+            }],
+        };
+        let problems = consistency_problems(
+            &key,
+            &set(&["wide", "child", "extra_role"]),
+            &set(&["wide", "extra_sql"]),
+        );
+        for expected in [
+            "`child`: no key",
+            "`child.w` points at `wide`, whose key is not one column",
+            "`child.g` points at `ghost`, not a table of the key",
+            "kept `nowhere.c`: no such table in the key",
+            "`extra_role` has a role but no source or key",
+            "`child` is not built by the SQL",
+            "the SQL builds `extra_sql`, which the key does not list",
+        ] {
+            assert!(
+                problems.iter().any(|p| p == expected),
+                "missing `{expected}` in {problems:#?}"
+            );
+        }
+    }
+}

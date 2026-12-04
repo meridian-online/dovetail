@@ -18,6 +18,7 @@ Hugh made these calls when the design was agreed, and they bind later work:
 - **A reference folds only when exactly one table points at it**, as one struct column named after the reference (`category STRUCT(name, ...)`), not as prefixed columns. A shared lookup stays a dataset of its own. dovetail records the fold; the silver step that materialises the model compiles it, so unfolding is a metadata edit.
 - **Combinations come first, roles second**, and joins are measured again against the combined datasets rather than carried over from their parts.
 - **Nesting, when dovetail proposes it:** structs for named groups (a folded lookup; later, columns sharing a prefix); numbered repeats (`phone1` to `phone3`) pivoted long into their own table; arrays only for short lists of plain values with no identity. Only the fold's struct is built so far.
+- **Nested data is unpicked into related tables, in DuckDB SQL.** Analysts fall back to bespoke Python to shred nested JSON, with all the costs of an in-memory pipeline of their own, so dovetail takes this on once relational files are right, reusing the roles, evidence and Ossie output. The rules: structs stay for named groups; arrays only for short lists of plain values with no identity; anything with a key becomes its own table. Shredding is done in DuckDB SQL (`json_transform`, `unnest`, the `VARIANT` type), never in a reader of dovetail's own. The first target is an answer key, `tests/role-corpus/nested/brewtrend.json`, written before the code that will be scored against it.
 - **Answer keys are reviewed before thresholds are tuned**, so the scorer is not tuned to its builder's own labels.
 
 ## The roles and their evidence
@@ -59,7 +60,7 @@ A word token (a region) or a bare number (`customers_1`, `customers_2`) names a 
 
 ## The corpus and the eval
 
-`tests/role-corpus/README.md` describes the three tiers, how to fetch tiers 2 and 3, and how to run the eval; `tests/role-corpus/RESULTS.md` is the record of the last run.
+`tests/role-corpus/README.md` describes the three tiers, how to fetch tiers 2 and 3, and how to run the eval; `tests/role-corpus/RESULTS.md` is the record of the last run. The README also describes the nested sets: answer keys for nested files, each with a reference SQL script that unpicks them, checked against the data by `nested_corpus`. dovetail does not unpick nested data yet, so they are not scored.
 
 | Tier | Data | Target |
 |---|---|---|
@@ -82,4 +83,5 @@ The tuning moved tier 2 profiled from 151 to 157 correct and floor from 143 to 1
 
 - The thresholds beyond those the corpus tuning addressed (listed in the record's history) are starting values. The largest misses in tier 2 are tables whose audit column is not named in the audit list (`ModifiedDate`), snapshots keyed on three columns or on an integer year (the key search tries one column or a pair, and an integer year is a time column only when FineType types it as one), and links to a code with no table of its own, which have one pointer and so never score bridge.
 - An entity whose only date names an action that is also logged as an event (`customers.joined_on`, with a repeating home-store pointer) still has an event's shape and scores event. Counting inbound pointers against event would separate it, but would also miscall `orders`, an event its lines point at.
+- Unpicking nested data: dovetail has its first answer key (brewtrend, 22 tables) and nothing yet to score against it.
 - A GitTables table with more than 1,000 columns is skipped; distinct-count planning on one with 1,726 ran past ten minutes.
