@@ -136,8 +136,8 @@ impl<N: Named> VTab for DovetailFunction<N> {
 /// would leave the session writing a file other processes may also open. Each
 /// open descriptor is compared with `path` by device and inode.
 #[cfg(unix)]
-// `st_dev` and `st_ino` are `u64` on Linux but not on macOS, so the casts
-// are needed on one and redundant on the other.
+// `st_dev` is `u64` on Linux and `i32` on macOS, so its cast is redundant
+// on Linux only.
 #[allow(clippy::unnecessary_cast)]
 fn open_in_this_process(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -156,7 +156,7 @@ fn open_in_this_process(path: &Path) -> bool {
             let mut st: libc::stat = std::mem::zeroed();
             libc::fstat(fd, &mut st) == 0
                 && st.st_dev as u64 == meta.dev()
-                && st.st_ino as u64 == meta.ino()
+                && st.st_ino == meta.ino()
         })
     }
 }
