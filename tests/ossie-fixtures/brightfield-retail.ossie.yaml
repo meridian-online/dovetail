@@ -1,6 +1,6 @@
 # Brightfield's hand-written stand-in model for its retail extract, copied unchanged
 # below this header from the brightfield repository (crates/brightfield-ossie/fixtures/retail_extract/model.ossie.yaml),
-# which is MIT-licensed (Copyright (c) 2026 Meridian).
+# which is MIT-licensed (Copyright (c) 2026 Meridian Computing Pty Ltd).
 version: 0.2.0.dev0
 name: retail_extract
 datasets:
