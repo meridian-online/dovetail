@@ -622,6 +622,9 @@ fn run_enrich_cmd(args: Vec<String>) -> ExitCode {
     if !summary.is_empty() {
         print!("{summary}");
     }
+    for warning in &run.warnings {
+        eprintln!("dovetail enrich: warning: {warning}");
+    }
     let confirmed = run
         .suggestions
         .iter()

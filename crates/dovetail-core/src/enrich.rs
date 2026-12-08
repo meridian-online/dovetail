@@ -345,6 +345,8 @@ pub struct EnrichRun {
     pub key_columns_indexed: usize,
     pub candidates_checked: usize,
     pub suggestions: Vec<EnrichSuggestion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Attach `db` read-only with `typing`, then run [`enrich_session`] across
@@ -380,7 +382,8 @@ pub fn enrich_session(
 
     let mut tables = Vec::new();
     for (alias, source) in &resolved {
-        let mut lake_tables = read_lake_metadata(session.conn(), alias, source)?;
+        let display_source = redact_source(source);
+        let mut lake_tables = read_lake_metadata(session.conn(), alias, &display_source)?;
         tables.append(&mut lake_tables);
     }
 
@@ -394,6 +397,7 @@ pub fn enrich_session(
     //    lake keys by metadata + local constraints, then confirm by semi-join.
     let mut candidates_checked = 0usize;
     let mut suggestions = Vec::new();
+    let mut warnings: BTreeSet<String> = BTreeSet::new();
     let mut lake_col_types: BTreeMap<(String, String, String), String> = BTreeMap::new();
 
     for col in &source_evidence {
@@ -422,8 +426,15 @@ pub fn enrich_session(
         }
 
         for (table, key_field) in plausible_keys {
-            let Some((match_basis, constraint_fit)) =
-                evaluate_candidate(session.conn(), col, key_field, &sample, options.min_overlap)?
+            let Some((match_basis, constraint_fit)) = evaluate_candidate(
+                session.conn(),
+                col,
+                table,
+                key_field,
+                &sample,
+                options.min_overlap,
+                &mut warnings,
+            )?
             else {
                 continue;
             };
@@ -517,6 +528,7 @@ pub fn enrich_session(
         key_columns_indexed,
         candidates_checked,
         suggestions,
+        warnings: warnings.into_iter().collect(),
     })
 }
 
@@ -900,6 +912,36 @@ fn derive_alias(source: &str) -> String {
     }
 }
 
+/// Remove userinfo, query strings and fragments from an `http(s)://` URL (with
+/// or without a `ducklake:` prefix) so credentials or signed tokens never leak
+/// into serialized suggestions or error messages.
+pub(crate) fn redact_source(source: &str) -> String {
+    let (prefix, rest) = match source.strip_prefix("ducklake:") {
+        Some(r) => ("ducklake:", r),
+        None => ("", source),
+    };
+    let Some(scheme_end) = rest.find("://") else {
+        return source.to_string();
+    };
+    let scheme = &rest[..scheme_end + 3];
+    if !scheme.eq_ignore_ascii_case("http://") && !scheme.eq_ignore_ascii_case("https://") {
+        return source.to_string();
+    }
+    let after_scheme = &rest[scheme_end + 3..];
+    let without_query = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    let authority_end = without_query.find('/').unwrap_or(without_query.len());
+    let authority = &without_query[..authority_end];
+    let path = &without_query[authority_end..];
+    let clean_authority = match authority.rfind('@') {
+        Some(at) => &authority[at + 1..],
+        None => authority,
+    };
+    format!("{prefix}{scheme}{clean_authority}{path}")
+}
+
 fn is_http_url(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
@@ -962,20 +1004,21 @@ impl<'a> AttachedLakes<'a> {
 
         for (alias, source) in lakes {
             let plan = plan_attach(source);
+            let display_source = redact_source(source);
             if let Some(local) = plan.local_file.as_deref() {
                 if !Path::new(local).is_file() {
                     return Err(EnrichError::Lake {
-                        lake: source.clone(),
+                        lake: display_source,
                         message: format!("catalogue file {local} does not exist"),
                     });
                 }
             }
             if plan.needs_ducklake && !loaded_ducklake {
-                load_extension(conn, "ducklake", source)?;
+                load_extension(conn, "ducklake", &display_source)?;
                 loaded_ducklake = true;
             }
             if plan.needs_httpfs && !loaded_httpfs {
-                load_extension(conn, "httpfs", source)?;
+                load_extension(conn, "httpfs", &display_source)?;
                 loaded_httpfs = true;
             }
             let sql = format!(
@@ -984,8 +1027,11 @@ impl<'a> AttachedLakes<'a> {
                 quote(alias)
             );
             conn.execute_batch(&sql).map_err(|e| EnrichError::Lake {
-                lake: source.clone(),
-                message: format!("attaching catalogue: {e}"),
+                lake: display_source.clone(),
+                message: format!(
+                    "attaching catalogue: {}",
+                    e.to_string().replace(source, &display_source)
+                ),
             })?;
             guard.aliases.push(alias.clone());
         }
@@ -1081,9 +1127,11 @@ fn metadata_compatible(source_label: Option<&str>, key: &LakeField) -> bool {
 fn evaluate_candidate(
     conn: &Connection,
     col: &ColumnEvidence,
+    table: &LakeTable,
     key_field: &LakeField,
     sample: &[String],
     min_overlap: f64,
+    warnings: &mut BTreeSet<String>,
 ) -> Result<Option<(MatchBasis, Option<f64>)>, EnrichError> {
     let label_matches = col.label.is_some() && col.label == key_field.finetype_label;
 
@@ -1097,8 +1145,14 @@ fn evaluate_candidate(
                     return Ok(Some((MatchBasis::LabelAndConstraint, Some(fit))));
                 }
                 // An unsupported regex syntax should not discard a confirmed
-                // label match; fall back to the label signal alone.
-                Err(_) => return Ok(Some((MatchBasis::Label, None))),
+                // label match; record a warning and fall back to the label.
+                Err(e) => {
+                    warnings.insert(format!(
+                        "{}.{}.{}: could not evaluate pattern constraint ({e}); falling back to label match",
+                        table.lake_alias, table.table_name, key_field.column_name
+                    ));
+                    return Ok(Some((MatchBasis::Label, None)));
+                }
             }
         }
         return Ok(Some((MatchBasis::Label, None)));
@@ -1117,7 +1171,14 @@ fn evaluate_candidate(
 
     match measure_constraint_fit(conn, sample, &key_field.constraints) {
         Ok(fit) if fit >= min_overlap => Ok(Some((MatchBasis::Constraint, Some(fit)))),
-        Ok(_) | Err(_) => Ok(None),
+        Ok(_) => Ok(None),
+        Err(e) => {
+            warnings.insert(format!(
+                "{}.{}.{}: skipped constraint check because pattern could not be evaluated ({e})",
+                table.lake_alias, table.table_name, key_field.column_name
+            ));
+            Ok(None)
+        }
     }
 }
 
@@ -1550,5 +1611,21 @@ mod tests {
         let empty = FieldConstraints::from_json(&json!({}));
         assert!(!empty.has_restrictive_constraint());
         assert!(!empty.has_any_constraint());
+    }
+
+    #[test]
+    fn redact_source_strips_query_fragment_and_userinfo_from_http_urls() {
+        assert_eq!(
+            redact_source("https://user:secret@example.com/catalog/open.ducklake?token=abc#frag"),
+            "https://example.com/catalog/open.ducklake"
+        );
+        assert_eq!(
+            redact_source("ducklake:https://example.com/open.ducklake?sig=xyz"),
+            "ducklake:https://example.com/open.ducklake"
+        );
+        assert_eq!(
+            redact_source("/local/path/open.ducklake"),
+            "/local/path/open.ducklake"
+        );
     }
 }

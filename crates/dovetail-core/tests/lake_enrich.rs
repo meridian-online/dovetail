@@ -1011,3 +1011,53 @@ fn date_keyed_reference_table_matches_date_column_and_runs_join_sql() {
         .collect();
     assert_eq!(names, ["New Year", "Christmas"]);
 }
+
+#[test]
+fn unsupported_re2_pattern_records_warning_instead_of_failing_silently() {
+    let dir = tempfile::tempdir().unwrap();
+    let lake = dir.path().join("regex.duckdb");
+    Connection::open(&lake)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA meta;
+             CREATE TABLE meta.descriptors (table_name VARCHAR, descriptor JSON);
+             CREATE TABLE meta.fields (
+                 table_name VARCHAR, column_name VARCHAR, ordinal INTEGER,
+                 type VARCHAR, finetype_label VARCHAR, description VARCHAR,
+                 constraints JSON, is_key BOOLEAN
+             );
+             CREATE SCHEMA codes;
+             CREATE TABLE codes.special (code VARCHAR, name VARCHAR);
+             INSERT INTO codes.special VALUES ('10001', 'Alpha'), ('10002', 'Beta');
+             INSERT INTO meta.descriptors VALUES (
+                 'codes.special',
+                 '{\"title\":\"Special\",\"resources\":[{\"name\":\"special\",\"schema\":{\"primaryKey\":\"code\"}}]}'::JSON
+             );
+             INSERT INTO meta.fields VALUES
+                 ('codes.special', 'code', 0, 'string', NULL, 'Code', '{\"pattern\":\"^(?=[0-9])[0-9]{5}$\"}'::JSON, true),
+                 ('codes.special', 'name', 1, 'string', NULL, 'Name', '{}'::JSON, false);",
+        )
+        .unwrap();
+
+    let session = Session::from_sql(
+        "CREATE TABLE items (k VARCHAR); INSERT INTO items VALUES ('10001'), ('10002');",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+
+    let run = enrich_session(
+        &session,
+        &[LakeSpec::parse(lake.to_str().unwrap()).unwrap()],
+        &EnrichOptions::default(),
+    )
+    .unwrap();
+
+    assert!(run.suggestions.is_empty());
+    assert_eq!(run.warnings.len(), 1);
+    assert!(
+        run.warnings[0].contains("codes.special.code")
+            && run.warnings[0].contains("could not be evaluated"),
+        "{:?}",
+        run.warnings
+    );
+}
