@@ -369,9 +369,23 @@ pub struct ColumnEvidence {
 /// order, and write the rows to `memory.column_evidence`.
 pub fn column_evidence(s: &Session) -> Result<Vec<ColumnEvidence>, EvidenceError> {
     let columns = list_columns(s.conn(), "src")?;
-    let mut labels = column_labels_of(s, &columns)?.into_iter();
+    let evidence = measure_columns(s, &columns)?;
+    write_column_evidence(s, &evidence, true, false)?;
+    Ok(evidence)
+}
+
+/// Measure and type `columns` of the session's `src`, without writing
+/// `memory.column_evidence`.
+pub(crate) fn measure_columns(
+    s: &Session,
+    columns: &[ListedColumn],
+) -> Result<Vec<ColumnEvidence>, EvidenceError> {
+    if columns.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut labels = column_labels_of(s, columns)?.into_iter();
     let mut evidence = Vec::with_capacity(columns.len());
-    for (table, cols) in group_by_table(&columns) {
+    for (table, cols) in group_by_table(columns) {
         let names: Vec<&str> = cols.iter().map(|c| c.column.as_str()).collect();
         let counts = measure_counts(s.conn(), SESSION_PREFIX, table, &names)?;
         for (c, (rows, non_null, distinct)) in cols.iter().zip(counts) {
@@ -387,7 +401,6 @@ pub fn column_evidence(s: &Session) -> Result<Vec<ColumnEvidence>, EvidenceError
             });
         }
     }
-    write_column_evidence(s, &evidence, true, false)?;
     Ok(evidence)
 }
 
@@ -406,7 +419,7 @@ fn label_key(c: &ListedColumn) -> LabelKey {
 
 /// A label for each of `columns`, in order: the session's known label where
 /// it has one, else typed under the session's typing.
-fn column_labels_of(
+pub(crate) fn column_labels_of(
     s: &Session,
     columns: &[ListedColumn],
 ) -> Result<Vec<Option<String>>, EvidenceError> {

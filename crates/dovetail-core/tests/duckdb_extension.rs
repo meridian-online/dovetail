@@ -168,3 +168,69 @@ fn the_extension_types_with_finetype_when_it_is_named() {
         .unwrap();
     assert!(typing.starts_with("profiled by finetype "), "{typing}");
 }
+
+#[test]
+fn enrich_function_returns_the_rows_dovetail_computes() {
+    use dovetail_core::sql_tables::enrich_table_for_path;
+
+    let Some(extension) = extension() else { return };
+    let dir = tempfile::tempdir().unwrap();
+    let lake = dir.path().join("open.duckdb");
+    duckdb::Connection::open(&lake)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA meta;
+             CREATE TABLE meta.descriptors (table_name VARCHAR, descriptor JSON);
+             CREATE TABLE meta.fields (
+                 table_name VARCHAR, column_name VARCHAR, ordinal INTEGER,
+                 type VARCHAR, finetype_label VARCHAR, description VARCHAR,
+                 constraints JSON, is_key BOOLEAN
+             );
+             CREATE SCHEMA bls;
+             CREATE TABLE bls.soc_2018 (code VARCHAR, title VARCHAR);
+             INSERT INTO bls.soc_2018 VALUES ('11-1011', 'Chief Executives'), ('13-2011', 'Accountants');
+             INSERT INTO meta.descriptors VALUES (
+                 'bls.soc_2018',
+                 '{\"title\":\"SOC 2018\",\"resources\":[{\"name\":\"soc_2018\",\"schema\":{\"primaryKey\":\"code\"}}]}'::JSON
+             );
+             INSERT INTO meta.fields VALUES
+                 ('bls.soc_2018', 'code', 0, 'string', 'representation.identifier.numeric_code', 'Code', '{\"pattern\":\"^[0-9]{2}-[0-9]{4}$\",\"minLength\":7,\"maxLength\":7}'::JSON, true),
+                 ('bls.soc_2018', 'title', 1, 'string', 'representation.text.plain_text', 'Title', '{}'::JSON, false);",
+        )
+        .unwrap();
+    let db = dir.path().join("jobs.duckdb");
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE jobs (occ VARCHAR);
+             INSERT INTO jobs VALUES ('11-1011'), ('13-2011');",
+        )
+        .unwrap();
+
+    let expected = enrich_table_for_path(&db, lake.to_str().unwrap(), TypingRequest::Best).unwrap();
+    let conn = loaded(&extension);
+    let db_sql = db.display().to_string().replace('\'', "''");
+    let lake_sql = lake.display().to_string().replace('\'', "''");
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT * FROM dovetail_enrich('{db_sql}', '{lake_sql}')"
+        ))
+        .unwrap();
+    let mut rows = stmt.query([]).unwrap();
+    let mut got: Vec<Vec<Cell>> = Vec::new();
+    while let Some(row) = rows.next().unwrap() {
+        got.push(
+            (0..expected.columns.len())
+                .map(|i| cell(row.get::<_, Value>(i).unwrap()))
+                .collect(),
+        );
+    }
+    let names: Vec<String> = stmt.column_names();
+    let want: Vec<String> = expected
+        .columns
+        .iter()
+        .map(|(n, _)| n.to_string())
+        .collect();
+    assert_eq!(names, want);
+    assert_eq!(got, expected.rows);
+}

@@ -1,11 +1,12 @@
 # The DuckDB extension
 
-dovetail ships as a DuckDB extension, so an analyst working in DuckDB, Python or a notebook can ask what `dovetail relate` decides without leaving SQL. `LOAD dovetail`, then five table functions return the column evidence, the candidate joins, and the scored roles, folds and combinations for a DuckDB file's tables:
+dovetail ships as a DuckDB extension, so an analyst working in DuckDB, Python or a notebook can ask what `dovetail relate` and `dovetail enrich` decide without leaving SQL. `LOAD dovetail`, then six table functions return the column evidence, the candidate joins, the scored roles, folds and combinations, and reference-table enrichments across an attached lake:
 
 ```sql
 LOAD 'dovetail.duckdb_extension';   -- the session must allow unsigned extensions
 SELECT table_name, role, score, evidence FROM dovetail_roles('shop.duckdb');
 SELECT * FROM dovetail_relate('shop.duckdb') WHERE status = 'accepted';
+SELECT source_column, target_table, overlap, status FROM dovetail_enrich('shop.duckdb', 'open.ducklake');
 ```
 
 | Function | One row per | Columns |
@@ -15,6 +16,7 @@ SELECT * FROM dovetail_relate('shop.duckdb') WHERE status = 'accepted';
 | `dovetail_roles(path)` | dataset, after combining | `table_name`, `role`, `score` (the chosen role's; NULL for `unclear`), one score column per role, `primary_key`, `time_field`, `audit_time_fields`, `evidence`, `typing` |
 | `dovetail_folds(path)` | lookup proposed folded into the one table that uses it | `reference`, `host`, `child_column`, `parent_column`, `struct_column` |
 | `dovetail_combinations(path)` | set of tables proposed combined | `name`, `kind`, `parts`, `token_column`, `key`, `source_sql`, `evidence` |
+| `dovetail_enrich(path, lake)` | confirmed or suggested reference-table enrichment from a lake catalogue | `source_table`, `source_column`, `source_finetype`, `source_distinct`, `lake_alias`, `target_table`, `target_column`, `target_finetype`, `table_title`, `sole_key`, `enrichment_columns`, `match_basis`, `constraint_fit`, `sample_distinct`, `matched_distinct`, `overlap`, `status`, `join_sql`, `reason`, `typing` |
 
 The extension runs the code the CLI runs and does not fork it. Each call attaches the file read-only to a private in-memory DuckDB, measures and types its columns, finds the joins and combinations and scores the roles, exactly as `dovetail relate` does ([table-roles.md](table-roles.md)). Typing is FineType's extension when `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` name the pinned release (`scripts/fetch-finetype.sh` fetches both), else the model-free floor, and every row's `typing` says which. Writing artefacts (the descriptor, SQL, the Ossie model) stays in the CLI.
 

@@ -11,6 +11,9 @@
 use std::path::Path;
 
 use crate::combine::Combination;
+use crate::enrich::{
+    enrich_path, EnrichError, EnrichOptions, EnrichRun, EnrichSuggestion, LakeSpec,
+};
 use crate::evidence::{ColumnEvidence, EvidenceError, Session};
 use crate::finetype_ext::{TypingRequest, TypingSource};
 use crate::relate::Edge;
@@ -310,9 +313,81 @@ fn kind_name(kind: CombinationKind) -> &'static str {
     }
 }
 
+/// Run lake enrichment over `db` against `lake` (a path, URL, or
+/// `[alias=]path-or-url`) and return the suggestions as a [`SqlTable`] for
+/// `dovetail_enrich(db_path, lake)`.
+pub fn enrich_table_for_path(
+    db: &Path,
+    lake: &str,
+    typing: TypingRequest,
+) -> Result<SqlTable, EnrichError> {
+    let spec = LakeSpec::parse(lake)?;
+    let run = enrich_path(db, &[spec], &EnrichOptions::default(), typing)?;
+    Ok(enrich_table(&run))
+}
+
+/// Convert an [`EnrichRun`] into the rows `dovetail_enrich` returns.
+pub fn enrich_table(run: &EnrichRun) -> SqlTable {
+    use SqlType::*;
+    SqlTable {
+        columns: vec![
+            ("source_table", Varchar),
+            ("source_column", Varchar),
+            ("source_finetype", Varchar),
+            ("source_distinct", Bigint),
+            ("lake_alias", Varchar),
+            ("target_table", Varchar),
+            ("target_column", Varchar),
+            ("target_finetype", Varchar),
+            ("table_title", Varchar),
+            ("sole_key", Boolean),
+            ("enrichment_columns", VarcharList),
+            ("match_basis", Varchar),
+            ("constraint_fit", Double),
+            ("sample_distinct", Bigint),
+            ("matched_distinct", Bigint),
+            ("overlap", Double),
+            ("status", Varchar),
+            ("join_sql", Varchar),
+            ("reason", Varchar),
+            ("typing", Varchar),
+        ],
+        rows: run
+            .suggestions
+            .iter()
+            .map(|s| enrich_row(s, &run.typing))
+            .collect(),
+    }
+}
+
+fn enrich_row(s: &EnrichSuggestion, typing: &str) -> Vec<Cell> {
+    vec![
+        text(&s.source_table),
+        text(&s.source_column),
+        opt_text(s.source_finetype.as_deref()),
+        Cell::Bigint(s.source_distinct),
+        text(&s.lake_alias),
+        text(&s.target_table),
+        text(&s.target_column),
+        opt_text(s.target_finetype.as_deref()),
+        opt_text(s.table_title.as_deref()),
+        Cell::Boolean(s.sole_key),
+        Cell::VarcharList(s.enrichment_columns.clone()),
+        text(s.match_basis.as_str()),
+        s.constraint_fit.map_or(Cell::Null, Cell::Double),
+        Cell::Bigint(i64::try_from(s.sample_distinct).unwrap_or(i64::MAX)),
+        Cell::Bigint(i64::try_from(s.matched_distinct).unwrap_or(i64::MAX)),
+        Cell::Double(s.overlap),
+        text(s.status.as_str()),
+        text(&s.join_sql),
+        text(&s.reason),
+        text(typing),
+    ]
+}
+
 /// `profiled by <version>`, `floor: <reason>` or `packages`, as the role
 /// summary's first line says it.
-fn typing_name(t: &TypingSource) -> String {
+pub(crate) fn typing_name(t: &TypingSource) -> String {
     match t {
         TypingSource::Profiled {
             extension_version, ..

@@ -41,6 +41,10 @@ COMMANDS:
     model --db <duckdb> --pass <sample|full> --out <file>
                                   Write an Ossie semantic model of a loaded
                                   DuckDB: its datasets, fields and joins.
+    enrich <db> --lake <[alias=]path-or-url> [--lake ...]
+                                  Read each lake's meta.descriptors and
+                                  meta.fields and confirm reference-table
+                                  enrichments by sampled semi-join.
 
 OPTIONS:
     -h, --help                    Show this help.
@@ -56,6 +60,7 @@ pub fn cli_main() -> ExitCode {
         Some("jaq") => run_jaq_cmd(args.collect()),
         Some("relate") => run_relate(args.collect()),
         Some("model") => run_model_cmd(args.collect()),
+        Some("enrich") => run_enrich_cmd(args.collect()),
         Some("--help") | Some("-h") | Some("help") => {
             print!("{HELP}");
             ExitCode::SUCCESS
@@ -474,6 +479,167 @@ fn run_model_cmd(args: Vec<String>) -> ExitCode {
         eprintln!("dovetail model: writing {}: {e}", out.display());
         return ExitCode::FAILURE;
     }
+    ExitCode::SUCCESS
+}
+
+const ENRICH_USAGE: &str = "usage: dovetail enrich <duckdb-path> --lake <[alias=]path-or-url> [--lake ...] [--table <name>] [--column <name>] [--sample <n>] [--min-overlap <0..1>] [--json]";
+
+const ENRICH_HELP: &str = "\
+dovetail enrich <duckdb-path> --lake <[alias=]path-or-url> [--lake ...]
+                [--table <name>] [--column <name>]
+                [--sample <n>] [--min-overlap <0..1>] [--json]
+
+Suggest reference tables from one or more DuckLake catalogues that enrich the
+columns of a loaded DuckDB. Reads each lake's meta.descriptors and meta.fields
+read-only, narrows candidate keys by FineType label and field constraints
+before touching lake data, and confirms each candidate with a sampled semi-join.
+
+ARGS:
+    <duckdb-path>           A DuckDB database the analyst has already loaded.
+
+OPTIONS:
+    --lake <[alias=]src>    A lake catalogue file, http(s) URL, or
+                            ducklake:<src> (repeatable). Prefix with `alias=`
+                            to set the SQL catalog name.
+    --table <name>          Check only this table of the database.
+    --column <name>         Check only this column name.
+    --sample <n>            Max distinct non-null values sampled per column
+                            for the semi-join (default: 200).
+    --min-overlap <0..1>    Minimum fraction of sampled distinct values that
+                            must match a lake key (default: 0.5).
+    --json                  Write the full result as JSON to stdout.
+";
+
+fn run_enrich_cmd(args: Vec<String>) -> ExitCode {
+    use dovetail_core::enrich::{
+        enrich_path, render_summary, EnrichOptions, EnrichStatus, LakeSpec,
+    };
+    use dovetail_core::finetype_ext::TypingRequest;
+
+    if wants_help(&args) {
+        print!("{ENRICH_HELP}");
+        return ExitCode::SUCCESS;
+    }
+    let usage = |why: &str| {
+        eprintln!("dovetail enrich: {why}");
+        eprintln!("{ENRICH_USAGE}");
+        ExitCode::from(2)
+    };
+
+    let mut db: Option<PathBuf> = None;
+    let mut lakes: Vec<LakeSpec> = Vec::new();
+    let mut options = EnrichOptions::default();
+    let mut json_output = false;
+
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--lake" => {
+                let Some(val) = iter.next() else {
+                    return usage("--lake requires a path or URL");
+                };
+                match LakeSpec::parse(&val) {
+                    Ok(spec) => lakes.push(spec),
+                    Err(e) => return usage(&e.to_string()),
+                }
+            }
+            "--table" => {
+                let Some(val) = iter.next() else {
+                    return usage("--table requires a table name");
+                };
+                options.table = Some(val);
+            }
+            "--column" => {
+                let Some(val) = iter.next() else {
+                    return usage("--column requires a column name");
+                };
+                options.column = Some(val);
+            }
+            "--sample" => {
+                let Some(val) = iter.next() else {
+                    return usage("--sample requires a positive integer");
+                };
+                match val.parse::<usize>() {
+                    Ok(n) if n > 0 => options.sample_size = n,
+                    _ => {
+                        return usage(&format!("--sample must be a positive integer, got {val:?}"))
+                    }
+                }
+            }
+            "--min-overlap" => {
+                let Some(val) = iter.next() else {
+                    return usage("--min-overlap requires a number in (0, 1]");
+                };
+                match val.parse::<f64>() {
+                    Ok(f) if f.is_finite() && f > 0.0 && f <= 1.0 => options.min_overlap = f,
+                    _ => {
+                        return usage(&format!(
+                            "--min-overlap must be a number in (0, 1], got {val:?}"
+                        ))
+                    }
+                }
+            }
+            "--json" => json_output = true,
+            other if other.starts_with('-') => {
+                return usage(&format!("unexpected option {other:?}"));
+            }
+            path => {
+                if db.is_some() {
+                    return usage(&format!("unexpected extra argument {path:?}"));
+                }
+                db = Some(PathBuf::from(path));
+            }
+        }
+    }
+
+    let Some(db) = db else {
+        return usage("<duckdb-path> is required");
+    };
+    if lakes.is_empty() {
+        return usage("at least one --lake is required");
+    }
+
+    let run = match enrich_path(&db, &lakes, &options, TypingRequest::Best) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("dovetail enrich: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if json_output {
+        match serde_json::to_string_pretty(&run) {
+            Ok(text) => println!("{text}"),
+            Err(e) => {
+                eprintln!("dovetail enrich: serialising JSON: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    let summary = render_summary(&run);
+    if !summary.is_empty() {
+        print!("{summary}");
+    }
+    for warning in &run.warnings {
+        eprintln!("dovetail enrich: warning: {warning}");
+    }
+    let confirmed = run
+        .suggestions
+        .iter()
+        .filter(|s| s.status == EnrichStatus::Confirmed)
+        .count();
+    let suggested = run
+        .suggestions
+        .iter()
+        .filter(|s| s.status == EnrichStatus::Suggested)
+        .count();
+    eprintln!(
+        "dovetail enrich: {confirmed} confirmed, {suggested} suggested \
+         (ran {} semi-join(s) over {} indexed lake key(s) across {} lake(s); {})",
+        run.candidates_checked, run.key_columns_indexed, run.lakes_attached, run.typing
+    );
     ExitCode::SUCCESS
 }
 
