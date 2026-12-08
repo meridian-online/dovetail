@@ -70,6 +70,30 @@ struct InitData {
     next_row: AtomicUsize,
 }
 
+fn bind_sql_table(bind: &BindInfo, table: SqlTable) -> BindData {
+    for (name, ty) in &table.columns {
+        bind.add_result_column(name, logical_type(*ty));
+    }
+    bind.set_cardinality(table.rows.len() as u64, true);
+    BindData { table }
+}
+
+fn emit_sql_chunk(
+    table: &SqlTable,
+    next_row: &AtomicUsize,
+    output: &mut DataChunkHandle,
+) -> Result<(), Box<dyn Error>> {
+    let start = next_row
+        .fetch_add(CHUNK_ROWS, Ordering::Relaxed)
+        .min(table.rows.len());
+    let rows = &table.rows[start..(start + CHUNK_ROWS).min(table.rows.len())];
+    for (col, (_, ty)) in table.columns.iter().enumerate() {
+        write_column(output, col, *ty, rows.iter().map(|r| &r[col]))?;
+    }
+    output.set_len(rows.len());
+    Ok(())
+}
+
 impl<N: Named> VTab for DovetailFunction<N> {
     type BindData = BindData;
     type InitData = InitData;
@@ -93,11 +117,7 @@ impl<N: Named> VTab for DovetailFunction<N> {
         let table = analysis
             .table(N::NAME)
             .ok_or_else(|| format!("{} is not a dovetail table function", N::NAME))?;
-        for (name, ty) in &table.columns {
-            bind.add_result_column(name, logical_type(*ty));
-        }
-        bind.set_cardinality(table.rows.len() as u64, true);
-        Ok(BindData { table })
+        Ok(bind_sql_table(bind, table))
     }
 
     fn init(_: &InitInfo) -> Result<InitData, Box<dyn Error>> {
@@ -110,18 +130,11 @@ impl<N: Named> VTab for DovetailFunction<N> {
         info: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn Error>> {
-        let table = &info.get_bind_data().table;
-        let start = info
-            .get_init_data()
-            .next_row
-            .fetch_add(CHUNK_ROWS, Ordering::Relaxed)
-            .min(table.rows.len());
-        let rows = &table.rows[start..(start + CHUNK_ROWS).min(table.rows.len())];
-        for (col, (_, ty)) in table.columns.iter().enumerate() {
-            write_column(output, col, *ty, rows.iter().map(|r| &r[col]))?;
-        }
-        output.set_len(rows.len());
-        Ok(())
+        emit_sql_chunk(
+            &info.get_bind_data().table,
+            &info.get_init_data().next_row,
+            output,
+        )
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
@@ -167,11 +180,7 @@ impl VTab for EnrichFunction {
         }
         let table = enrich_table_for_path(Path::new(&db_arg), &lake_arg, TypingRequest::Best)
             .map_err(|e| format!("dovetail_enrich: {db_arg}: {e}"))?;
-        for (name, ty) in &table.columns {
-            bind.add_result_column(name, logical_type(*ty));
-        }
-        bind.set_cardinality(table.rows.len() as u64, true);
-        Ok(BindData { table })
+        Ok(bind_sql_table(bind, table))
     }
 
     fn init(_: &InitInfo) -> Result<InitData, Box<dyn Error>> {
@@ -184,18 +193,11 @@ impl VTab for EnrichFunction {
         info: &TableFunctionInfo<Self>,
         output: &mut DataChunkHandle,
     ) -> Result<(), Box<dyn Error>> {
-        let table = &info.get_bind_data().table;
-        let start = info
-            .get_init_data()
-            .next_row
-            .fetch_add(CHUNK_ROWS, Ordering::Relaxed)
-            .min(table.rows.len());
-        let rows = &table.rows[start..(start + CHUNK_ROWS).min(table.rows.len())];
-        for (col, (_, ty)) in table.columns.iter().enumerate() {
-            write_column(output, col, *ty, rows.iter().map(|r| &r[col]))?;
-        }
-        output.set_len(rows.len());
-        Ok(())
+        emit_sql_chunk(
+            &info.get_bind_data().table,
+            &info.get_init_data().next_row,
+            output,
+        )
     }
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {

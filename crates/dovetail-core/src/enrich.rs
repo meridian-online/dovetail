@@ -34,8 +34,8 @@ use serde::Serialize;
 use serde_json::Value;
 
 use crate::evidence::{
-    column_labels_of, group_by_table, is_audit_name, list_columns, measure_counts, ColumnEvidence,
-    EvidenceError, ListedColumn, Session, SESSION_PREFIX,
+    list_columns, measure_columns, ColumnEvidence, EvidenceError, ListedColumn, Session,
+    SESSION_PREFIX,
 };
 use crate::finetype_ext::TypingRequest;
 use crate::relate::{quote, type_family};
@@ -372,7 +372,7 @@ pub fn enrich_session(
     //    do not profile unrelated tables.
     let all_columns = list_columns(session.conn(), "src")?;
     let selected = select_source_columns(&all_columns, options)?;
-    let source_evidence = measure_source_columns(session, &selected)?;
+    let source_evidence = measure_columns(session, &selected)?;
 
     // 2. Attach each lake read-only and read meta.descriptors + meta.fields.
     let resolved = resolve_aliases(lakes)?;
@@ -802,34 +802,6 @@ fn select_source_columns(
     Ok(filtered)
 }
 
-fn measure_source_columns(
-    session: &Session,
-    columns: &[ListedColumn],
-) -> Result<Vec<ColumnEvidence>, EnrichError> {
-    if columns.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut labels = column_labels_of(session, columns)?.into_iter();
-    let mut evidence = Vec::with_capacity(columns.len());
-    for (table, cols) in group_by_table(columns) {
-        let names: Vec<&str> = cols.iter().map(|c| c.column.as_str()).collect();
-        let counts = measure_counts(session.conn(), SESSION_PREFIX, table, &names)?;
-        for (c, (rows, non_null, distinct)) in cols.iter().zip(counts) {
-            evidence.push(ColumnEvidence {
-                table: c.table.clone(),
-                column: c.column.clone(),
-                duckdb_type: c.duckdb_type.clone(),
-                rows,
-                non_null,
-                distinct,
-                label: labels.next().flatten(),
-                audit_name: is_audit_name(&c.column),
-            });
-        }
-    }
-    Ok(evidence)
-}
-
 fn validate_alias(alias: &str) -> Result<(), EnrichError> {
     let valid = !alias.is_empty()
         && alias
@@ -1061,19 +1033,35 @@ fn is_generic_label(label: &str) -> bool {
     GENERIC_LABEL_PREFIXES.iter().any(|p| label.starts_with(p))
 }
 
+fn temporal_sql_type(duckdb_type: &str) -> Option<&'static str> {
+    let upper = duckdb_type.to_ascii_uppercase();
+    if upper == "DATE" {
+        Some("DATE")
+    } else if upper.starts_with("TIMESTAMP WITH TIME ZONE") || upper == "TIMESTAMPTZ" {
+        Some("TIMESTAMPTZ")
+    } else if upper.starts_with("TIMESTAMP") {
+        Some("TIMESTAMP")
+    } else if upper == "TIME" || upper.starts_with("TIME ") {
+        Some("TIME")
+    } else {
+        None
+    }
+}
+
 /// Whether a source column's DuckDB type can sensibly match a lake key's
 /// Frictionless field type.
 fn types_compatible(source_duckdb_type: &str, lake_field_type: &str) -> bool {
     let family = type_family(source_duckdb_type);
+    let temporal = temporal_sql_type(source_duckdb_type).is_some();
     match lake_field_type {
         // Numeric codes (postal codes, FIPS, NAICS) are often loaded as
         // integers locally while published as strings in reference lakes.
         "string" => matches!(family, "text" | "int"),
         "integer" => matches!(family, "int" | "text"),
         "number" => matches!(family, "int" | "float"),
-        "date" | "datetime" | "time" => family == "date",
+        "date" | "datetime" | "time" => temporal || family == "text",
         "boolean" => family == "bool",
-        "any" => family != "other",
+        "any" => temporal || family != "other",
         _ => family == "text",
     }
 }
@@ -1312,6 +1300,22 @@ fn sampled_semi_join(
         for v in parsed {
             insert.execute([v])?;
         }
+    } else if let Some(temporal) = temporal_sql_type(target_sql_type) {
+        conn.execute_batch(&format!(
+            "CREATE OR REPLACE TEMP TABLE _dovetail_enrich_probe (v {temporal})"
+        ))?;
+        let mut insert = conn.prepare(&format!(
+            "INSERT INTO temp.main._dovetail_enrich_probe \
+             SELECT TRY_CAST(? AS {temporal}) WHERE TRY_CAST(? AS {temporal}) IS NOT NULL"
+        ))?;
+        let mut inserted = 0usize;
+        for v in sample {
+            inserted += insert.execute([v.as_str(), v.as_str()])?;
+        }
+        if inserted == 0 {
+            let _ = conn.execute_batch("DROP TABLE IF EXISTS temp.main._dovetail_enrich_probe");
+            return Ok(0);
+        }
     } else {
         conn.execute_batch("CREATE OR REPLACE TEMP TABLE _dovetail_enrich_probe (v VARCHAR)")?;
         let mut insert = conn.prepare("INSERT INTO temp.main._dovetail_enrich_probe VALUES (?)")?;
@@ -1353,7 +1357,15 @@ fn build_join_sql(
 
     let src_fam = type_family(source_duckdb_type);
     let dst_fam = type_family(target_sql_type);
-    let lhs = if src_fam == dst_fam {
+    let src_temporal = temporal_sql_type(source_duckdb_type);
+    let dst_temporal = temporal_sql_type(target_sql_type);
+    let lhs = if let Some(dt) = dst_temporal {
+        if src_temporal == Some(dt) {
+            format!("s.{src_c}")
+        } else {
+            format!("TRY_CAST(s.{src_c} AS {dt})")
+        }
+    } else if src_fam == dst_fam {
         format!("s.{src_c}")
     } else if dst_fam == "int" {
         format!("TRY_CAST(s.{src_c} AS BIGINT)")
@@ -1366,12 +1378,7 @@ fn build_join_sql(
     let select_extra = if enrichment_columns.is_empty() {
         String::new()
     } else {
-        let cols: Vec<String> = enrichment_columns
-            .iter()
-            .take(5)
-            .map(|c| format!("r.{}", quote(c)))
-            .collect();
-        format!(", {}", cols.join(", "))
+        format!(", r.* EXCLUDE ({dst_c})")
     };
 
     format!("SELECT s.*{select_extra} FROM {src_t} s LEFT JOIN {dst_rel} r ON {lhs} = r.{dst_c}")

@@ -634,7 +634,7 @@ fn run_enrich_cmd(args: Vec<String>) -> ExitCode {
         .count();
     eprintln!(
         "dovetail enrich: {confirmed} confirmed, {suggested} suggested \
-         (checked {} candidate keys of {} indexed across {} lake(s); {})",
+         (ran {} semi-join(s) over {} indexed lake key(s) across {} lake(s); {})",
         run.candidates_checked, run.key_columns_indexed, run.lakes_attached, run.typing
     );
     ExitCode::SUCCESS

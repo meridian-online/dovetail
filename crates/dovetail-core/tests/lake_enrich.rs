@@ -928,3 +928,86 @@ fn sampled_runs_are_deterministic_byte_for_byte() {
     .unwrap();
     assert_eq!(a, b);
 }
+
+#[test]
+fn date_keyed_reference_table_matches_date_column_and_runs_join_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let lake = dir.path().join("cal.duckdb");
+    Connection::open(&lake)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA meta;
+             CREATE TABLE meta.descriptors (table_name VARCHAR, descriptor JSON);
+             CREATE TABLE meta.fields (
+                 table_name VARCHAR, column_name VARCHAR, ordinal INTEGER,
+                 type VARCHAR, finetype_label VARCHAR, description VARCHAR,
+                 constraints JSON, is_key BOOLEAN
+             );
+             CREATE SCHEMA calendar;
+             CREATE TABLE calendar.holidays (holiday_date DATE, holiday_name VARCHAR);
+             INSERT INTO calendar.holidays VALUES
+                 (DATE '2026-01-01', 'New Year'),
+                 (DATE '2026-07-04', 'Independence Day'),
+                 (DATE '2026-12-25', 'Christmas');
+             INSERT INTO meta.descriptors VALUES (
+                 'calendar.holidays',
+                 '{\"title\":\"Holidays\",\"resources\":[{\"name\":\"holidays\",\"schema\":{\"primaryKey\":\"holiday_date\"}}]}'::JSON
+             );
+             INSERT INTO meta.fields VALUES
+                 ('calendar.holidays', 'holiday_date', 0, 'date', 'datetime.date.iso', 'Holiday date', '{}'::JSON, true),
+                 ('calendar.holidays', 'holiday_name', 1, 'string', 'representation.text.plain_text', 'Name', '{}'::JSON, false);",
+        )
+        .unwrap();
+
+    let mut session = Session::from_sql(
+        "CREATE TABLE events (event_day DATE);
+         INSERT INTO events VALUES (DATE '2026-01-01'), (DATE '2026-12-25');",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let mut known = BTreeMap::new();
+    known.insert(
+        (
+            "events".to_string(),
+            "event_day".to_string(),
+            "DATE".to_string(),
+        ),
+        Some("datetime.date.iso".to_string()),
+    );
+    session.set_known_labels(known);
+
+    let run = enrich_session(
+        &session,
+        &[LakeSpec::parse(lake.to_str().unwrap()).unwrap()],
+        &EnrichOptions::default(),
+    )
+    .unwrap();
+
+    assert_eq!(run.suggestions.len(), 1);
+    let s = &run.suggestions[0];
+    assert_eq!(s.target_table, "calendar.holidays");
+    assert_eq!(s.status, EnrichStatus::Confirmed);
+    assert!(
+        s.join_sql.contains("r.* EXCLUDE (\"holiday_date\")"),
+        "{}",
+        s.join_sql
+    );
+
+    let verify = Connection::open_in_memory().unwrap();
+    verify
+        .execute_batch(&format!(
+            "ATTACH '{}' AS cal (READ_ONLY);
+             CREATE TABLE events (event_day DATE);
+             INSERT INTO events VALUES (DATE '2026-01-01'), (DATE '2026-12-25');",
+            lake.display()
+        ))
+        .unwrap();
+    let names: Vec<String> = verify
+        .prepare(&s.join_sql)
+        .unwrap()
+        .query_map([], |r| r.get::<_, String>(1))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    assert_eq!(names, ["New Year", "Christmas"]);
+}
