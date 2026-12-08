@@ -26,8 +26,9 @@ use std::marker::PhantomData;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use dovetail_core::enrich::LakeSpec;
 use dovetail_core::finetype_ext::TypingRequest;
-use dovetail_core::sql_tables::{Analysis, Cell, SqlTable, SqlType};
+use dovetail_core::sql_tables::{enrich_table_for_path, Analysis, Cell, SqlTable, SqlType};
 use duckdb::core::{DataChunkHandle, Inserter, LogicalTypeHandle, LogicalTypeId};
 use duckdb::ffi;
 use duckdb::vtab::{BindInfo, InitInfo, TableFunctionInfo, VTab};
@@ -125,6 +126,83 @@ impl<N: Named> VTab for DovetailFunction<N> {
 
     fn parameters() -> Option<Vec<LogicalTypeHandle>> {
         Some(vec![LogicalTypeHandle::from(LogicalTypeId::Varchar)])
+    }
+}
+
+struct EnrichFunction;
+
+impl VTab for EnrichFunction {
+    type BindData = BindData;
+    type InitData = InitData;
+
+    fn bind(bind: &BindInfo) -> Result<BindData, Box<dyn Error>> {
+        let db_param = bind.get_parameter(0);
+        if db_param.is_null() {
+            return Err("dovetail_enrich: the database path is NULL".into());
+        }
+        let lake_param = bind.get_parameter(1);
+        if lake_param.is_null() {
+            return Err("dovetail_enrich: the lake path is NULL".into());
+        }
+        let db_arg = db_param.to_string();
+        let lake_arg = lake_param.to_string();
+        if open_in_this_process(Path::new(&db_arg)) {
+            return Err(format!(
+                "dovetail_enrich: {db_arg} is open in this process, and reading it here would \
+                 release DuckDB's lock on it; detach it, or pass a copy"
+            )
+            .into());
+        }
+        let spec =
+            LakeSpec::parse(&lake_arg).map_err(|e| format!("dovetail_enrich: {lake_arg}: {e}"))?;
+        if let Some(local_lake) = spec.local_path() {
+            if open_in_this_process(local_lake) {
+                return Err(format!(
+                    "dovetail_enrich: {} is open in this process, and reading it here would \
+                     release DuckDB's lock on it; detach it, or pass a copy",
+                    local_lake.display()
+                )
+                .into());
+            }
+        }
+        let table = enrich_table_for_path(Path::new(&db_arg), &lake_arg, TypingRequest::Best)
+            .map_err(|e| format!("dovetail_enrich: {db_arg}: {e}"))?;
+        for (name, ty) in &table.columns {
+            bind.add_result_column(name, logical_type(*ty));
+        }
+        bind.set_cardinality(table.rows.len() as u64, true);
+        Ok(BindData { table })
+    }
+
+    fn init(_: &InitInfo) -> Result<InitData, Box<dyn Error>> {
+        Ok(InitData {
+            next_row: AtomicUsize::new(0),
+        })
+    }
+
+    fn func(
+        info: &TableFunctionInfo<Self>,
+        output: &mut DataChunkHandle,
+    ) -> Result<(), Box<dyn Error>> {
+        let table = &info.get_bind_data().table;
+        let start = info
+            .get_init_data()
+            .next_row
+            .fetch_add(CHUNK_ROWS, Ordering::Relaxed)
+            .min(table.rows.len());
+        let rows = &table.rows[start..(start + CHUNK_ROWS).min(table.rows.len())];
+        for (col, (_, ty)) in table.columns.iter().enumerate() {
+            write_column(output, col, *ty, rows.iter().map(|r| &r[col]))?;
+        }
+        output.set_len(rows.len());
+        Ok(())
+    }
+
+    fn parameters() -> Option<Vec<LogicalTypeHandle>> {
+        Some(vec![
+            LogicalTypeHandle::from(LogicalTypeId::Varchar),
+            LogicalTypeHandle::from(LogicalTypeId::Varchar),
+        ])
     }
 }
 
@@ -241,6 +319,7 @@ fn register(con: &duckdb::Connection) -> duckdb::Result<()> {
     con.register_table_function::<DovetailFunction<Roles>>(Roles::NAME)?;
     con.register_table_function::<DovetailFunction<Folds>>(Folds::NAME)?;
     con.register_table_function::<DovetailFunction<Combinations>>(Combinations::NAME)?;
+    con.register_table_function::<EnrichFunction>("dovetail_enrich")?;
     Ok(())
 }
 

@@ -406,7 +406,7 @@ fn label_key(c: &ListedColumn) -> LabelKey {
 
 /// A label for each of `columns`, in order: the session's known label where
 /// it has one, else typed under the session's typing.
-fn column_labels_of(
+pub(crate) fn column_labels_of(
     s: &Session,
     columns: &[ListedColumn],
 ) -> Result<Vec<Option<String>>, EvidenceError> {

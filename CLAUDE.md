@@ -44,10 +44,18 @@ brightfield (insight — interactive visualisation).
   measured facts. Paths are explicit and the output is a proposal file written
   atomically, never the analyst's model. The design, its rulings and the
   hand-off contract with Brightfield are in `docs/ossie-model.md`.
+- `dovetail enrich <db> --lake <[alias=]path-or-url> [--lake ...]` — read each
+  DuckLake catalogue's `meta.descriptors` and `meta.fields`, narrow candidate
+  reference keys by FineType label and field constraints before reading lake
+  data, confirm matches with a sampled semi-join, and report the suggested
+  `LEFT JOIN` and enrichment columns (`--table`, `--column`, `--sample`,
+  `--min-overlap`, `--json`). Read `docs/lake-enrichment.md` before changing
+  how lake metadata is read or scored.
 - DuckDB extension — `LOAD dovetail`, then `dovetail_columns`,
-  `dovetail_relate`, `dovetail_roles`, `dovetail_folds` and
-  `dovetail_combinations`, each over a DuckDB file's path, return what
-  `relate` measures and decides as rows, from the same code. Built by
+  `dovetail_relate`, `dovetail_roles`, `dovetail_folds`,
+  `dovetail_combinations` and `dovetail_enrich`, over a DuckDB file's path
+  (and lake path/URL for `dovetail_enrich`), return what `relate` and `enrich`
+  measure and decide as rows, from the same code. Built by
   `scripts/build-extension.sh`; read `docs/duckdb-extension.md` before
   changing it or what those functions return.
 - Transform shim — pinned access to bundled tools so emitted scripts call
@@ -72,9 +80,9 @@ brightfield (insight — interactive visualisation).
 
 Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 
-- `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`, the
-  plan model, `emit`, `eval`, and `sql_tables` (the rows the DuckDB extension
-  returns). Unit-testable; leaves room for an MCP server later.
+- `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`,
+  `enrich`, the plan model, `emit`, `eval`, and `sql_tables` (the rows the
+  DuckDB extension returns). Unit-testable; leaves room for an MCP server later.
 - `crates/dovetail` (bin) — thin CLI over the core.
 - `crates/dovetail-duckdb` (cdylib) — the DuckDB extension, a Cargo workspace
   of its own (the root lists it under `exclude`), because it calls the DuckDB

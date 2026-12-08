@@ -137,3 +137,61 @@ fn the_tables_say_what_the_run_decided() {
         Cell::VarcharList(vec!["suppliers_north".into(), "suppliers_south".into()])
     );
 }
+
+#[test]
+fn enrich_table_matches_columns_and_types() {
+    use dovetail_core::sql_tables::{enrich_table_for_path, SqlType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let lake = dir.path().join("open.duckdb");
+    duckdb::Connection::open(&lake)
+        .unwrap()
+        .execute_batch(
+            "CREATE SCHEMA meta;
+             CREATE TABLE meta.descriptors (table_name VARCHAR, descriptor JSON);
+             CREATE TABLE meta.fields (
+                 table_name VARCHAR, column_name VARCHAR, ordinal INTEGER,
+                 type VARCHAR, finetype_label VARCHAR, description VARCHAR,
+                 constraints JSON, is_key BOOLEAN
+             );
+             CREATE SCHEMA bls;
+             CREATE TABLE bls.soc_2018 (code VARCHAR, title VARCHAR);
+             INSERT INTO bls.soc_2018 VALUES ('11-1011', 'Chief Executives'), ('13-2011', 'Accountants');
+             INSERT INTO meta.descriptors VALUES (
+                 'bls.soc_2018',
+                 '{\"title\":\"SOC 2018\",\"resources\":[{\"name\":\"soc_2018\",\"schema\":{\"primaryKey\":\"code\"}}]}'::JSON
+             );
+             INSERT INTO meta.fields VALUES
+                 ('bls.soc_2018', 'code', 0, 'string', 'representation.identifier.numeric_code', 'Code', '{\"pattern\":\"^[0-9]{2}-[0-9]{4}$\",\"minLength\":7,\"maxLength\":7}'::JSON, true),
+                 ('bls.soc_2018', 'title', 1, 'string', 'representation.text.plain_text', 'Title', '{}'::JSON, false);",
+        )
+        .unwrap();
+    let db = dir.path().join("work.duckdb");
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE jobs (occ VARCHAR);
+             INSERT INTO jobs VALUES ('11-1011'), ('13-2011');",
+        )
+        .unwrap();
+
+    let t = enrich_table_for_path(&db, lake.to_str().unwrap(), TypingRequest::Floor).unwrap();
+    assert_eq!(t.rows.len(), 1);
+    for row in &t.rows {
+        assert_eq!(row.len(), t.columns.len());
+        for (cell, (col, ty)) in row.iter().zip(&t.columns) {
+            let fits = matches!(
+                (cell, ty),
+                (Cell::Null, _)
+                    | (Cell::Varchar(_), SqlType::Varchar)
+                    | (Cell::Bigint(_), SqlType::Bigint)
+                    | (Cell::Double(_), SqlType::Double)
+                    | (Cell::Boolean(_), SqlType::Boolean)
+                    | (Cell::VarcharList(_), SqlType::VarcharList)
+            );
+            assert!(fits, "dovetail_enrich.{col}: {cell:?} is not {ty:?}");
+        }
+    }
+    assert_eq!(text(&t.rows[0][column(&t, "target_table")]), "bls.soc_2018");
+    assert_eq!(text(&t.rows[0][column(&t, "status")]), "confirmed");
+}
