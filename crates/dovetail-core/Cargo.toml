@@ -25,9 +25,9 @@ sha2 = "0.10"
 # relate reads and queries DuckDB in-process for discovery:
 # schema introspection, value-overlap/cardinality evidence, referential-integrity
 # verification. Read-only discovery — execution is always an emitted
-# artifact. DuckDB 2.0.1, the same spec as Brightfield's, because FineType's
-# community extension is only current on 2.0. The library names no way to reach
-# DuckDB: the CLI and this crate's tests build it in (`bundled`), and the DuckDB
+# artifact. DuckDB 2.0.1, because FineType's community extension is only
+# current on 2.0. Brightfield links dovetail, so it must pin this same spec.
+# The library names no way to reach DuckDB: the CLI and this crate's tests build it in (`bundled`), and the DuckDB
 # extension in crates/dovetail-duckdb calls the DuckDB that loads it. The two
 # cannot share one build, so the extension is a workspace of its own.
 duckdb = { version = "=1.20001.0", default-features = false }

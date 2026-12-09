@@ -91,7 +91,7 @@ Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 Bundled transform crates: `jaq` (JSON/YAML/TOML/XML), `calamine` (Excel),
 `calcard` (.ics/.vcf).
 
-DuckDB is 2.0.1, through the `duckdb` crate at `=1.20001.0`, the same spec as Brightfield's. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. The bundled build must report `v2.0.1`, since DuckDB fetches extensions from a path named after its version string; `the_bundled_duckdb_is_2_0_1` in `tests/duckdb_engine.rs` checks it. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
+DuckDB is 2.0.1, through the `duckdb` crate at `=1.20001.0`. Brightfield links dovetail and must pin the same spec, since Cargo cannot link two `libduckdb-sys` versions, so its next dovetail bump moves its own pin to `=1.20001.0` with it. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. The bundled build must report `v2.0.1`, since DuckDB fetches extensions from a path named after its version string; `the_bundled_duckdb_is_2_0_1` in `tests/duckdb_engine.rs` checks it. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
 
 ## Build and test
 
