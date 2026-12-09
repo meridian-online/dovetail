@@ -78,6 +78,11 @@ and date, then open a fresh `[Unreleased]` above it.
 
 ### Changed
 
+- **DuckDB 2.0.1.** dovetail now builds against DuckDB 2.0.1 (the `duckdb`
+  crate at `=1.20001.0`), and the DuckDB extension is built against it too. The
+  bundled build reports its own version, `v2.0.1`, so the workspace no longer
+  sets `CXXFLAGS` to name it.
+
 - The shipped `dovetail survey` now runs the FineType-guided typer by default
   (previously library-only, behind `default-features = false`): a normal survey
   assigns semantic field types via the neural classifier when a model directory
