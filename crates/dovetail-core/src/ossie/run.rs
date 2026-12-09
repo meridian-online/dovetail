@@ -233,7 +233,7 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
         .find(|(what, held)| !covered(&current, what, held))
     {
         return Err(stale(format!(
-            "its {what} was decided by the analyst and the current base does not hold it as it is"
+            "its {what} was decided by the explorer and the current base does not hold it as it is"
         )));
     }
     Ok(model)

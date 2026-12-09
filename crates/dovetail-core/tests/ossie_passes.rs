@@ -722,7 +722,7 @@ fn full_pass_discovers_afresh_when_the_analyst_has_undone_something() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("decided by the analyst") && w.contains("dataset stores")),
+            .any(|w| w.contains("decided by the explorer") && w.contains("dataset stores")),
         "{warnings:?}"
     );
 }

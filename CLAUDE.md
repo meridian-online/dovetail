@@ -37,12 +37,12 @@ brightfield (insight — interactive visualisation).
   Apache Ossie model across a DuckDB's tables: datasets, keys, typed fields,
   and relationships, with each table's role and each join's grade and evidence
   in Meridian's vendor extension. `--packages` names the datasets and types the
-  fields from FineType's data packages; `--base` carries an analyst's decisions
+  fields from FineType's data packages; `--base` carries an explorer's decisions
   through untouched; `--verify` names the sample proposal the full pass
   verifies. The sample pass proposes from a bounded sample, quickly; the full
   pass re-measures on every row and rewrites only grades, evidence and
   measured facts. Paths are explicit and the output is a proposal file written
-  atomically, never the analyst's model. The design, its rulings and the
+  atomically, never the explorer's model. The design, its rulings and the
   hand-off contract with Brightfield are in `docs/ossie-model.md`.
 - `dovetail enrich <db> --lake <[alias=]path-or-url> [--lake ...]` — read each
   DuckLake catalogue's `meta.descriptors` and `meta.fields`, narrow candidate
