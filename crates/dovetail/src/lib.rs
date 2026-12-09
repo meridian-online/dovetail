@@ -160,7 +160,7 @@ status and constraint DDL for the accepted edges, then what each table is for
 into the one table using them, and the tables that combine into one dataset.
 
 ARGS:
-    <duckdb-path>           A DuckDB database the analyst has already loaded.
+    <duckdb-path>           A DuckDB database the explorer has already loaded.
 
 OPTIONS:
     --out <path>            Also write a datapackage.json with the discovered
@@ -371,7 +371,7 @@ OPTIONS:
     --packages <dir>        A directory of data packages that name and type the
                             datasets. Without it every table of the database is
                             a dataset, typed by FineType when it is available.
-    --base <file>           The analyst's model, whose decisions are carried
+    --base <file>           The explorer's model, whose decisions are carried
                             through. It is never written.
     --verify <file>         For the full pass, the sample pass's model to check.
     --name <name>           The model's name. Defaults to the database file's
@@ -495,7 +495,7 @@ read-only, narrows candidate keys by FineType label and field constraints
 before touching lake data, and confirms each candidate with a sampled semi-join.
 
 ARGS:
-    <duckdb-path>           A DuckDB database the analyst has already loaded.
+    <duckdb-path>           A DuckDB database the explorer has already loaded.
 
 OPTIONS:
     --lake <[alias=]src>    A lake catalogue file, http(s) URL, or

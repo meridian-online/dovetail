@@ -1,6 +1,6 @@
 # The DuckDB extension
 
-dovetail ships as a DuckDB extension, so an analyst working in DuckDB, Python or a notebook can ask what `dovetail relate` and `dovetail enrich` decide without leaving SQL. `LOAD dovetail`, then six table functions return the column evidence, the candidate joins, the scored roles, folds and combinations, and reference-table enrichments across an attached lake:
+dovetail ships as a DuckDB extension, so an explorer working in DuckDB, Python or a notebook can ask what `dovetail relate` and `dovetail enrich` decide without leaving SQL. `LOAD dovetail`, then six table functions return the column evidence, the candidate joins, the scored roles, folds and combinations, and reference-table enrichments across an attached lake:
 
 ```sql
 LOAD 'dovetail.duckdb_extension';   -- the session must allow unsigned extensions
@@ -39,6 +39,6 @@ On macOS the system linker can leave the library's symbol string table at an off
 
 - **A file path, not an attached database's name.** The first shape had the functions run over a session's attached databases. A table function gets no connection to the database that called it, and the database handle DuckDB gives an extension is valid only while it loads: connecting through it from a function fails. So each function takes the path of a DuckDB file, as the CLI does. A file this process already has open is refused: DuckDB locks a database file with POSIX record locks, which belong to the process, and the run's own open and close of the file would release the session's lock and let another process write to it. Detach it first, or pass a copy. A database held only in memory has no file to read.
 - **Each call is one full run.** The run happens when the query is bound and its rows are held until the query ends. Calling two functions on one file runs twice; nothing is cached between calls, so nothing can be stale.
-- **Brightfield's boundary is unchanged.** Brightfield runs dovetail as a child process over files, for crash isolation and with the Ossie model as the contract. The extension is for analysts in DuckDB, Python and notebooks.
+- **Brightfield's boundary is unchanged.** Brightfield runs dovetail as a child process over files, for crash isolation and with the Ossie model as the contract. The extension is for explorers in DuckDB, Python and notebooks.
 - **Distribution is still open.** The build is local and unsigned, so it loads only where unsigned extensions are allowed. Whether dovetail goes to DuckDB's community extension repository or ships as Meridian's own signed builds is not decided here. The community repository builds one version per DuckDB release and never rebuilds an older one, which matters for a pinned FineType version.
 - **Tested on DuckDB 2.0.** The extension asks for the stable C API at `v1.2.0`, but it is built and tested only against DuckDB 2.0 (the pinned 2.0.0 in tests, 2.0.1 by hand). How far one build carries across DuckDB versions is unmeasured.
