@@ -692,7 +692,7 @@ fn full_pass_discovers_afresh_when_the_analyst_has_undone_something() {
     assert!(
         warnings
             .iter()
-            .any(|w| w.contains("discovering afresh") && w.contains("analyst")),
+            .any(|w| w.contains("discovering afresh") && w.contains("explorer")),
         "{warnings:?}"
     );
 
