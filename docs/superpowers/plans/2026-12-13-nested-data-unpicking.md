@@ -573,7 +573,7 @@ pub struct NestedResult {
     pub kept_retained: (usize, usize),      // kept_nested columns not extracted, of all
     pub simplified_right: (usize, usize),
     pub keys_right: (usize, usize),         // over matched tables
-    pub pointers_right: (usize, usize),     // over matched tables' points_at, by target table
+    pub pointers_right: (usize, usize),     // over matched tables' points_at: the extraction reaches the target table and the model accepted that join, one proposed column per pointer
     pub roles_right: (usize, usize),        // over matched tables
     pub extra_tables: Vec<String>,          // proposed, in no key
     pub missed_tables: Vec<String>,
@@ -584,7 +584,7 @@ pub fn score_nested(run: &UnpickRun, model: &RoleModel, key: &NestedKey, roles: 
 pub fn render_nested(results: &[NestedResult]) -> String;   // a Markdown table, one row per set
 ```
 
-A key table whose `unpicks.paths` is empty is a landed table and is not counted in `tables`. A key column `position` matches a proposed `position`; other key columns match by position in the key after the parent pointer, not by name, since the scorer cannot expect the answer's names.
+A key table whose `unpicks.paths` is empty is a landed table and is not counted in `tables`. A key column `position` matches the proposal's own place column (`Extraction::position_column()`, which is `position_2` for a table unpicked from one unpicking made); other key columns match by position in the key after the parent pointer, not by name, since the scorer cannot expect the answer's names. An answer parent with no key counts as one pointer column when the proposal points by `parent_row`. When two proposals match one key table, the one with the right key wins, then the right role, then the name that sorts first, and the other is an extra.
 
 - [ ] **Step 1:** Write unit tests in `nested_eval.rs` over hand-built `UnpickRun`s (`an_exact_run_scores_full`, `an_extra_table_costs_precision_twice`, `an_over_split_kept_column_is_named`, `a_partly_matched_combination_is_a_miss`) and `tests/nested_eval.rs`: `the_orders_fixture_scores_exactly` asserts `tables` precision and recall 1.0, `kept_retained == (2, 2)`, `simplified_right == (3, 3)`, `keys_right == (2, 2)`, `pointers_right == (4, 4)`, `roles_right == (2, 2)`, and empty `extra_tables`, `missed_tables` and `over_split`.
 - [ ] **Step 2:** `cargo test -p dovetail-core --no-default-features nested_eval`. Expected: fails to compile.
