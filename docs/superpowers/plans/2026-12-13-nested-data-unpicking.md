@@ -295,7 +295,7 @@ pub const REPACK_STRUCT_MAX_KEYS: i64 = 20;   // spec 6.1
 pub const TUPLE_MAX_LEN: i64 = 4;             // fixed-length numeric lists up to this are tuples
 pub const INVERTED_INDEX_MIN_KEYS: i64 = 100;
 // weights, each a pub const with a doc line: EXTRACT_KEYS, EXTRACT_RECORDS, EXTRACT_INNER_ID,
-// EXTRACT_MULTIPLE, EXTRACT_VALUE_NAMES, SIMPLIFY_WRAPPER, SIMPLIFY_SINGLETON, SIMPLIFY_KEY_VALUE,
+// EXTRACT_MULTIPLE, EXTRACT_VALUE_NAMES, EXTRACT_PARALLEL (lists that zip), SIMPLIFY_WRAPPER, SIMPLIFY_SINGLETON, SIMPLIFY_KEY_VALUE,
 // KEEP_GUARD (added to keep when a guard fires; large enough that no extract score beats it)
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -309,6 +309,12 @@ pub enum SimplifyKind { UnwrapStruct, UnwrapText, CollapseSingleton, RepackStruc
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Scores { pub extract: f64, pub simplify: f64, pub keep: f64 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Target {
+    pub column: String,                   // the extracted table's column that points
+    pub table: String,                    // the table it points at
+    pub key: String,                      // that table's key column
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extraction {
     pub name: String,                     // the proposed table, before collision renaming
@@ -316,7 +322,8 @@ pub struct Extraction {
     pub parent: String,
     pub paths: Vec<String>,               // every column_path it consumes, sorted
     pub key: Vec<String>,                 // parent pointer column(s), then the item key or "position"
-    pub target: Option<(String, String)>, // the table and key column the items point at
+    pub targets: Vec<Target>,             // every pointing column, sorted by column: a list of keys' item,
+                                          // a list of records' pointing fields, every member's when zipped or combined
     pub item_column: Option<String>,      // the name the item takes: the singular of the path's last segment
     pub source_column: Option<String>,    // combined siblings: the column naming the source list
     pub filter: Option<String>,           // subtype arrays: the discriminator column
@@ -342,12 +349,14 @@ Rules:
 - Names: `<parent>_<last segment>` for a single path (`orders_line_items`); for combined siblings, `<parent>_<the segments' longest common suffix word, singular>` or `<parent>_<parent path's last segment, singular>` when the lists share a struct (`formula_vulnerability`). The scorer matches by `unpicks`, never by name.
 - Guards, each setting `guard` to its name and adding `KEEP_GUARD`: `no_populated_rows`, `bounded`, `singleton_list` (`lengths.max <= 1`; scores simplify `CollapseSingleton` instead when the element is a struct), `numeric_tuple` (list or array of a numeric type, `fixed` in `2..=TUPLE_MAX_LEN`), `text_struct` (scores simplify `UnwrapText`), `inverted_index` (map to an integer list with `distinct_elements >= INVERTED_INDEX_MIN_KEYS`), `code_bag` (scalar list, best overlap below `KEY_OVERLAP_MIN`), `small_pair` (key-value shaped or two-field list of structs with no inner id pointing at a table; scores simplify by the repack rule), `attribute_struct` (a struct that is not `field_names_look_like_values`; a one-field struct scores simplify `UnwrapStruct`), `discriminated_union` (`Variant`, or a struct with a discriminator and no list beneath it), `rejected`.
 - Repack: `RepackStruct` when `distinct_keys <= REPACK_STRUCT_MAX_KEYS`, `max_duplicate_keys_per_row <= 1` and `key_reuse >= 0.5`; else `RepackMap`.
-- A parallel group of two or more extractable lists becomes one `ZippedArrays` extraction; a sibling group of two or more `ListOfKeys` or `ListOfRecords` extractions becomes one `CombinedSiblings` with `source_column: Some("kind")`. Zipping is decided before combining.
+- A parallel group zips into one `ZippedArrays` extraction when one member makes a table alone (a list of keys or of records clearing its margin), or when the group has at least two lists, a 95th-percentile length above one, and is not all fixed-length tuples of at most `TUPLE_MAX_LEN`. Members that zip shed the `code_bag` guard and gain `EXTRACT_PARALLEL` (and `EXTRACT_MULTIPLE` where absent); a `SubtypeArray` never zips. A zipped table is keyed `[parent key..., "position"]` and keeps every member's targets. A sibling group of two or more `ListOfKeys` or `ListOfRecords` extractions becomes one `CombinedSiblings` with `source_column: Some("kind")`, keeping every member's targets. Zipping is decided before combining.
 - A list of records under a path with a discriminator becomes `SubtypeArray` with `filter` set.
-- `key` for a list of records is `[parent key..., inner id]` when an `InnerId` is `unique_in_parent`, `[inner id]` alone when `unique_overall`, else `[parent key..., "position"]`. For a list of keys, `[parent key..., item_column]`. For map keys and homogeneous structs, `[parent key..., "key"]` with `item_column` naming the key column.
-- A table with no `TableKey` gives its children the parent pointer `parent_row`.
+- A list of records scores `EXTRACT_RECORDS` when its element has two or more fields, or an inner id that is unique or a real pointer.
+- Integer overlaps are pointers only when the name shares a whole `_`-separated word (singular, less `id`, `ids`, `key`, `keys`, `code`, `no`, `num`) with the target key column or table name.
+- `key` for a list of records is `[parent key..., inner id]` when an `InnerId` is `unique_in_parent`, `[inner id]` alone when `unique_overall`, else `[parent key..., "position"]`. For a list of keys, `[parent key..., item_column]` (its SQL is `SELECT DISTINCT`, so the pair stays a key). For map keys and homogeneous structs, `[parent key..., "key"]` with `item_column` naming the key column.
+- A table's parent key is its `TableKey` whose column name sorts first; a table with no `TableKey` gives its children the parent pointer `parent_row`.
 
-- [ ] **Step 1:** Write the unit tests, each over hand-built rows from a `row(shape) -> NestedColumnEvidence` helper with neutral defaults. One test per guard, named for the spec's example and asserting `action`, `guard` and that `scores.keep` is the largest: `fhir_telecom_singleton_list_is_collapsed_not_split`, `coordinates_stay_a_list`, `pmid_text_struct_is_unwrapped`, `abstract_inverted_index_stays_a_map`, `package_ndc_code_bag_stays_a_list`, `otel_attributes_are_repacked_not_split`, `versions_attribute_struct_stays`, `ruby_source_checksum_one_field_struct_is_unwrapped`, `github_payload_variant_stays`, `an_empty_column_is_kept`, `a_bounded_column_is_kept`. Then: `a_list_of_keys_becomes_a_bridge` (path `formula.versioned_formulae` with overlap 0.95 on `formula.name` → `ListOfKeys`, name `formula_versioned_formulae`, `item_column` `versioned_formula`, key `["name", "versioned_formula"]`, target `(formula, name)`), `a_list_of_records_becomes_a_child_keyed_by_position`, `an_inner_id_unique_overall_is_the_key`, `value_named_struct_fields_become_rows`, `a_map_becomes_rows`, `parallel_lists_zip_into_one_table`, `sibling_lists_combine_with_a_kind_column`, `a_subtype_array_is_filtered_by_its_discriminator`, `twenty_keys_repack_to_a_struct_twenty_one_to_a_map`, `a_marginal_lead_keeps_nested` (extract leading keep by less than `EXTRACT_MARGIN`), `a_rejected_extraction_is_kept_and_says_so`, `a_keyless_parent_points_by_row`, `decisions_are_sorted_and_deterministic` (shuffled input, same output), `singular_handles_ies_es_s`.
+- [ ] **Step 1:** Write the unit tests, each over hand-built rows from a `row(shape) -> NestedColumnEvidence` helper with neutral defaults. One test per guard, named for the spec's example and asserting `action`, `guard` and that `scores.keep` is the largest: `fhir_telecom_singleton_list_is_collapsed_not_split`, `coordinates_stay_a_list`, `pmid_text_struct_is_unwrapped`, `abstract_inverted_index_stays_a_map`, `package_ndc_code_bag_stays_a_list`, `otel_attributes_are_repacked_not_split`, `versions_attribute_struct_stays`, `ruby_source_checksum_one_field_struct_is_unwrapped`, `github_payload_variant_stays`, `an_empty_column_is_kept`, `a_bounded_column_is_kept`. Then: `a_list_of_keys_becomes_a_bridge` (path `formula.versioned_formulae` with overlap 0.95 on `formula.name` → `ListOfKeys`, name `formula_versioned_formulae`, `item_column` `versioned_formula`, key `["name", "versioned_formula"]`, targets `[{versioned_formula → formula.name}]`), `a_list_of_records_becomes_a_child_keyed_by_position`, `an_inner_id_unique_overall_is_the_key`, `value_named_struct_fields_become_rows`, `a_map_becomes_rows`, `parallel_lists_zip_into_one_table`, `sibling_lists_combine_with_a_kind_column`, `a_subtype_array_is_filtered_by_its_discriminator`, `twenty_keys_repack_to_a_struct_twenty_one_to_a_map`, `a_marginal_lead_keeps_nested` (extract leading keep by less than `EXTRACT_MARGIN`), `a_rejected_extraction_is_kept_and_says_so`, `a_keyless_parent_points_by_row`, `decisions_are_sorted_and_deterministic` (shuffled input, same output), `singular_handles_ies_es_s`.
 - [ ] **Step 2:** `cargo test -p dovetail-core --no-default-features unpick::`. Expected: fails to compile.
 - [ ] **Step 3:** Implement `propose` as: score every row alone, then group (zip, combine), then apply the margins. Every score change pushes its sentence onto `evidence`.
 - [ ] **Step 4:** Same command. Expected: 25 passed.

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     group_word, key_then, last_segment, multiple, single, singular, ExtractKind, Extraction,
-    Scored, Shape, EXTRACT_PARALLEL, KEEP_GUARD, POSITION, SOURCE_COLUMN, TUPLE_MAX_LEN,
+    Scored, Shape, Target, EXTRACT_PARALLEL, KEEP_GUARD, POSITION, SOURCE_COLUMN, TUPLE_MAX_LEN,
 };
 use crate::nested_evidence::NestedColumnEvidence;
 
@@ -15,9 +15,12 @@ use crate::nested_evidence::NestedColumnEvidence;
 const CODE_BAG: &str = "code_bag";
 
 /// Whether a list can ride in a zipped table: a list of values or records
-/// with no guard but [`CODE_BAG`].
+/// with no guard but [`CODE_BAG`]. A subtype's child list extracts alone,
+/// since zipping would lose its filter.
 fn rides(s: &Scored) -> bool {
-    matches!(s.guard.map(|(name, _)| name), None | Some(CODE_BAG))
+    let subtype = s.candidate.as_ref().map(|c| c.kind) == Some(ExtractKind::SubtypeArray);
+    !subtype
+        && matches!(s.guard.map(|(name, _)| name), None | Some(CODE_BAG))
         && matches!(
             s.ev.shape,
             Shape::ListScalar | Shape::ListJson | Shape::ListStruct | Shape::ListMap
@@ -78,14 +81,13 @@ pub(super) fn align<'a>(scored: &mut [Scored<'a>]) {
                 .copied()
                 .filter(|p| *p != s.ev.column_path)
                 .collect();
-            if let Some((CODE_BAG, at)) = s.guard {
+            if let Some((CODE_BAG, _)) = s.guard {
                 s.scores.keep -= KEEP_GUARD;
                 s.guard = None;
-                s.evidence[at] = format!(
-                    "{}; but it zips with {}, so the code-bag guard does not apply",
-                    s.evidence[at],
+                s.evidence.push(format!(
+                    "it rides with its aligned list {}, so the code-bag guard does not apply",
                     others.join(", ")
-                );
+                ));
             }
             s.extract(
                 EXTRACT_PARALLEL,
@@ -97,11 +99,17 @@ pub(super) fn align<'a>(scored: &mut [Scored<'a>]) {
             let lengths = s.ev.lengths.clone().expect("a list that rides has lengths");
             multiple(s, lengths.max, lengths.median);
             if !anchor {
+                // It rides as columns, keeping any pointers its fields hold.
+                let targets = s
+                    .candidate
+                    .as_ref()
+                    .map(|c| c.targets.clone())
+                    .unwrap_or_default();
                 s.candidate = Some(single(
                     s.ev,
                     ExtractKind::ZippedArrays,
                     Vec::new(),
-                    None,
+                    targets,
                     None,
                 ));
             }
@@ -120,39 +128,50 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
     // Lists sharing neither a struct nor a word take the first list's name.
     let word = group_word(&paths).unwrap_or_else(|| singular(last_segment(&paths[0])));
     let list = paths.join(", ");
-    let (key, target, item_column, source_column, sentence) = if kind == ExtractKind::ZippedArrays {
-        // The first list that makes a table alone gives the target, and its
-        // items the key when it is a list of keys.
-        let anchor = members.iter().find_map(|m| {
-            m.candidate
-                .as_ref()
-                .filter(|c| c.kind != ExtractKind::ZippedArrays)
-        });
-        let item = anchor
-            .filter(|c| c.kind == ExtractKind::ListOfKeys)
-            .and_then(|c| c.item_column.clone());
+    let candidates: Vec<&Extraction> = members
+        .iter()
+        .filter_map(|m| m.candidate.as_ref())
+        .collect();
+    let (key, targets, item_column, source_column, sentence) = if kind == ExtractKind::ZippedArrays
+    {
+        // Riders make rows distinct, so only the position keys a zipped
+        // table; each member's pointers stay pointers.
+        let anchors: Vec<&&Extraction> = candidates
+            .iter()
+            .filter(|c| c.kind != ExtractKind::ZippedArrays)
+            .collect();
+        let item = match anchors[..] {
+            [one] => one.item_column.clone(),
+            _ => None,
+        };
+        let targets: BTreeSet<Target> = candidates
+            .iter()
+            .flat_map(|c| c.targets.iter().cloned())
+            .collect();
         (
-            key_then(parent_key, item.as_deref().unwrap_or(POSITION)),
-            anchor.and_then(|c| c.target.clone()),
+            key_then(parent_key, POSITION),
+            targets,
             item,
             None,
             format!("zipped with {list}: their lengths agree row for row"),
         )
     } else {
-        let targets: BTreeSet<_> = members
-            .iter()
-            .map(|m| m.candidate.as_ref().and_then(|c| c.target.clone()))
-            .collect();
-        let target = match targets.into_iter().collect::<Vec<_>>()[..] {
-            [Some(ref t)] => Some(t.clone()),
-            _ => None,
-        };
         let item = (first.kind == ExtractKind::ListOfKeys).then(|| word.clone());
+        // Each list of keys' items land in the one item column.
+        let targets: BTreeSet<Target> = candidates
+            .iter()
+            .flat_map(|c| {
+                c.targets.iter().map(|t| Target {
+                    column: item.clone().unwrap_or_else(|| t.column.clone()),
+                    ..t.clone()
+                })
+            })
+            .collect();
         let mut key = key_then(parent_key, SOURCE_COLUMN);
         key.push(item.clone().unwrap_or_else(|| POSITION.to_string()));
         (
             key,
-            target,
+            targets,
             item,
             Some(SOURCE_COLUMN.to_string()),
             format!(
@@ -166,7 +185,7 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
         parent: first.parent.clone(),
         paths,
         key,
-        target,
+        targets: targets.into_iter().collect(),
         item_column,
         source_column,
         filter: None,
