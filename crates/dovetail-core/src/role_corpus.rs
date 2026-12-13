@@ -74,8 +74,8 @@ pub fn profile_cache_stamp(typing: &TypingSource) -> Option<String> {
 }
 
 /// The bundled DuckDB's version and the commit it was built from, read once.
-/// The commit matters: the workspace's `CXXFLAGS` fixes the version string,
-/// so it alone would not change with the DuckDB source.
+/// The commit matters: a build can name its version string, so that alone
+/// does not pin the DuckDB source.
 fn duckdb_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
     VERSION.get_or_init(|| {

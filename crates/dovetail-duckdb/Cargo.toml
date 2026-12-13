@@ -25,7 +25,7 @@ crate-type = ["cdylib"]
 dovetail-core = { path = "../dovetail-core", default-features = false }
 # The pin dovetail-core holds, calling DuckDB through the table the loading
 # DuckDB hands over.
-duckdb = { version = "=1.20000.0", default-features = false, features = ["loadable-extension"] }
+duckdb = { version = "=1.20001.0", default-features = false, features = ["loadable-extension"] }
 
 [target.'cfg(unix)'.dependencies]
 # fstat over the process's open files, to refuse a file the session holds open.

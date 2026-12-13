@@ -36,7 +36,7 @@ and date, then open a fresh `[Unreleased]` above it.
   sample, measuring a parent's whole key on the full table; `--pass full`
   re-measures on every row and rewrites only grades, evidence and measured
   facts, weakening a join with a warning rather than removing it. `--packages`
-  types fields from FineType's data packages, `--base` carries an analyst's
+  types fields from FineType's data packages, `--base` carries an explorer's
   decisions through byte for byte, and the `dovetail` crate gains a library
   entry point, `cli_main`. See `docs/ossie-model.md`.
 - **Table roles** — `dovetail relate` calls each table an entity, event,
@@ -77,6 +77,11 @@ and date, then open a fresh `[Unreleased]` above it.
   `dmy_slash` date).
 
 ### Changed
+
+- **DuckDB 2.0.1.** dovetail now builds against DuckDB 2.0.1 (the `duckdb`
+  crate at `=1.20001.0`), and the DuckDB extension is built against it too. The
+  bundled build reports its own version, `v2.0.1`, so the workspace no longer
+  sets `CXXFLAGS` to name it.
 
 - The shipped `dovetail survey` now runs the FineType-guided typer by default
   (previously library-only, behind `default-features = false`): a normal survey

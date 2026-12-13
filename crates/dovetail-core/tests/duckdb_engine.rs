@@ -4,15 +4,15 @@
 //! anything else cannot install them.
 
 #[test]
-fn the_bundled_duckdb_is_2_0_0() {
+fn the_bundled_duckdb_is_2_0_1() {
     let conn = duckdb::Connection::open_in_memory().unwrap();
     let version: String = conn
         .query_row("SELECT version()", [], |row| row.get(0))
         .unwrap();
     assert_eq!(
-        version, "v2.0.0",
-        "the bundled DuckDB reports {version}; .cargo/config.toml names the build v2.0.0, \
-         and a CXXFLAGS set in the shell replaces it"
+        version, "v2.0.1",
+        "the bundled DuckDB reports {version}, not the release dovetail pins; a CXXFLAGS \
+         in the environment that defines DUCKDB_VERSION renames the build"
     );
 }
 
