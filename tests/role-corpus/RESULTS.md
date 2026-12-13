@@ -825,7 +825,7 @@ The test asserts that every landing and derived SQL ran, that unpicking ran to t
 
 Kept retained is a lower bound. The scorer finds a kept column by the key's table name, so it cannot see one split inside a second-round table whose proposed name differs from the key's, and it never checks the kept columns of a key table no proposal matches. In this run, the tables made in a second round that the key does not have are `cask_language_variations_artifacts` (from `cask_language_variations.artifacts`).
 
-Stamp: fetched 2026-12-13, floor typing, dovetail 3f12139
+Stamp: fetched 2026-12-13, floor typing, dovetail 075d65d
 
 | set | tables P / R | F | kept retained | simplified | keys | pointers | roles | extra | missed | over-split |
 |---|---|---|---|---|---|---|---|---|---|---|
