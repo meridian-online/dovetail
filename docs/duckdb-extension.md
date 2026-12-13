@@ -1,26 +1,28 @@
 # The DuckDB extension
 
-dovetail ships as a DuckDB extension, so an explorer working in DuckDB, Python or a notebook can ask what `dovetail relate` and `dovetail enrich` decide without leaving SQL. `LOAD dovetail`, then six table functions return the column evidence, the candidate joins, the scored roles, folds and combinations, and reference-table enrichments across an attached lake:
+dovetail ships as a DuckDB extension, so an explorer working in DuckDB, Python or a notebook can ask what `dovetail relate` and `dovetail enrich` decide without leaving SQL. `LOAD dovetail`, then seven table functions return the column evidence, the candidate joins, the scored roles, folds and combinations, what was decided for each nested column, and reference-table enrichments across an attached lake:
 
 ```sql
 LOAD 'dovetail.duckdb_extension';   -- the session must allow unsigned extensions
 SELECT table_name, role, score, evidence FROM dovetail_roles('shop.duckdb');
 SELECT * FROM dovetail_relate('shop.duckdb') WHERE status = 'accepted';
+SELECT column_path, action, proposed_table, sql FROM dovetail_unpick('shop.duckdb');
 SELECT source_column, target_table, overlap, status FROM dovetail_enrich('shop.duckdb', 'open.ducklake');
 ```
 
 | Function | One row per | Columns |
 |---|---|---|
-| `dovetail_columns(path)` | column of the file's tables | `table_name`, `column_name`, `duckdb_type`, `row_count`, `non_null`, `distinct_values`, `finetype`, `audit_name`, `typing` |
-| `dovetail_relate(path)` | candidate join between the file's own tables, every status | `child_table`, `child_column`, `parent_table`, `parent_column`, `status`, `confidence`, `name_similarity`, `semantic_similarity`, `value_overlap`, `parent_key_likeness`, `child_finetype`, `parent_finetype`, `semantic_mismatch`, `orphan_rows`, `child_rows`, `parent_unique`, `reason` |
+| `dovetail_columns(path)` | column of the tables the run read: the file's, and those unpicking made | `table_name`, `column_name`, `duckdb_type`, `row_count`, `non_null`, `distinct_values`, `finetype`, `audit_name`, `typing`, `derived` |
+| `dovetail_relate(path)` | candidate join between the tables the run read, every status | `child_table`, `child_column`, `parent_table`, `parent_column`, `status`, `confidence`, `name_similarity`, `semantic_similarity`, `value_overlap`, `parent_key_likeness`, `child_finetype`, `parent_finetype`, `semantic_mismatch`, `orphan_rows`, `child_rows`, `parent_unique`, `reason`, `derived` |
 | `dovetail_roles(path)` | dataset, after combining | `table_name`, `role`, `score` (the chosen role's; NULL for `unclear`), one score column per role, `primary_key`, `time_field`, `audit_time_fields`, `evidence`, `typing` |
 | `dovetail_folds(path)` | lookup proposed folded into the one table that uses it | `reference`, `host`, `child_column`, `parent_column`, `struct_column` |
 | `dovetail_combinations(path)` | set of tables proposed combined | `name`, `kind`, `parts`, `token_column`, `key`, `source_sql`, `evidence` |
+| `dovetail_unpick(path)` | nested column decision, every round, sorted by table and path; none for a file with no nested column | `table_name`, `column_path`, `duckdb_type`, `action` (`extract_table`, `simplify_or_repack` or `keep_nested`), `proposed_table` (NULL unless extracted), `kind` (the extraction or neatening kind, or how the column is kept), `score` (the chosen action's), `extract_score`, `simplify_score`, `keep_score`, `evidence`, `sql` (the proposed table's query over the file's own tables, or the expression neatening the column; NULL when kept), `typing` (how nested leaves were typed) |
 | `dovetail_enrich(path, lake)` | confirmed or suggested reference-table enrichment from a lake catalogue | `source_table`, `source_column`, `source_finetype`, `source_distinct`, `lake_alias`, `target_table`, `target_column`, `target_finetype`, `table_title`, `sole_key`, `enrichment_columns`, `match_basis`, `constraint_fit`, `sample_distinct`, `matched_distinct`, `overlap`, `status`, `join_sql`, `reason`, `typing` |
 
-The extension runs the code the CLI runs and does not fork it. Each call attaches the file read-only to a private in-memory DuckDB, measures and types its columns, finds the joins and combinations and scores the roles, exactly as `dovetail relate` does ([table-roles.md](table-roles.md)). Typing is FineType's extension when `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` name the pinned release (`scripts/fetch-finetype.sh` fetches both), else the model-free floor, and every row's `typing` says which. Writing artefacts (the descriptor, SQL, the Ossie model) stays in the CLI.
+The extension runs the code the CLI runs and does not fork it. Each call attaches the file read-only to a private in-memory DuckDB, unpicks its nested columns, measures and types its columns, finds the joins and combinations and scores the roles, exactly as `dovetail relate` does ([table-roles.md](table-roles.md)). On a file with a `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column the rows of `dovetail_columns` and `dovetail_relate` cover the tables unpicking proposed and the file's tables as it rewrote them. `derived` tells them apart: it is true on a column unpicking made (every column of a proposed table, and a column it added to or neatened in one of the file's tables) and on a join with such a column at either end, and false on every row for a file with no nested column, whose rows are otherwise those of a run that never unpicks. A join unpicking measured says so in its `reason`: a pointer to the table a row was unpicked from is `unpicked from <table>`, and a column unpicked from a list of another table's key values ends `unpicked from a list of <table>.<column> values`. Typing is FineType's extension when `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` name the pinned release (`scripts/fetch-finetype.sh` fetches both), else the model-free floor, and every row's `typing` says which. Writing artefacts (the descriptor, SQL, the Ossie model) stays in the CLI.
 
-What each function returns is decided in `crates/dovetail-core/src/sql_tables.rs`, which the core's tests check over the retail role fixture; `crates/dovetail-duckdb` only registers the functions and copies those rows into DuckDB's vectors.
+What each function returns is decided in `crates/dovetail-core/src/sql_tables.rs`, which the core's tests check over the retail role fixture and the nested orders fixture; `crates/dovetail-duckdb` only registers the functions and copies those rows into DuckDB's vectors.
 
 ## Building it
 
@@ -29,7 +31,7 @@ scripts/build-extension.sh            # prints the path of dovetail.duckdb_exten
 DOVETAIL_EXTENSION=<that path> cargo test -p dovetail-core --test duckdb_extension
 ```
 
-The script builds `crates/dovetail-duckdb` in release and appends the footer DuckDB reads from an extension file: platform, extension version, the C API version (`v1.2.0`, the stable API, as FineType's extension asks for) and an empty signature. Keep the file name `dovetail.duckdb_extension`, since DuckDB derives the entry point (`dovetail_init_c_api`) from it. The test loads the file into the DuckDB the workspace pins and checks that every function returns exactly the rows `sql_tables` computes; CI builds the extension on Linux and runs it.
+The script builds `crates/dovetail-duckdb` in release and appends the footer DuckDB reads from an extension file: platform, extension version, the C API version (`v1.2.0`, the stable API, as FineType's extension asks for) and an empty signature. Keep the file name `dovetail.duckdb_extension`, since DuckDB derives the entry point (`dovetail_init_c_api`) from it. The test loads the file into the DuckDB the workspace pins and checks that every function returns exactly the rows `sql_tables` computes, over a flat file and a nested one; CI builds the extension on Linux and runs it.
 
 `crates/dovetail-duckdb` is a Cargo workspace of its own, listed under the root workspace's `exclude`. It builds `duckdb` with `loadable-extension`, which calls the DuckDB that loads it, and that cannot share a build with the `bundled` DuckDB the CLI and tests compile in. So dovetail-core names no way to reach DuckDB: the `dovetail` crate and dovetail-core's own tests bring `bundled`, and the extension brings `loadable-extension`. Its `Cargo.lock` must resolve finetype to the same commit as the root's; the script builds `--locked`, so a stale lock fails.
 

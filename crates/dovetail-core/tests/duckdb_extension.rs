@@ -3,6 +3,8 @@
 //! database. Build it with `scripts/build-extension.sh` and point
 //! `DOVETAIL_EXTENSION` at the file it prints to run these.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
 use dovetail_core::finetype_ext::TypingRequest;
@@ -72,9 +74,18 @@ fn cell(v: Value) -> Cell {
 fn each_function_returns_the_rows_dovetail_computes() {
     let Some(extension) = extension() else { return };
     let dir = tempfile::tempdir().unwrap();
-    let db = retail_db(dir.path());
     let conn = loaded(&extension);
-    let analysis = Analysis::run(&db, TypingRequest::Best).unwrap();
+    // A flat database, and one whose nested columns are unpicked.
+    let retail = retail_db(dir.path());
+    let orders = common::nested_orders_db(dir.path());
+    for db in [retail, orders] {
+        assert_rows_match(&conn, &db);
+    }
+}
+
+/// Each function over `db` returns exactly the rows `sql_tables` computes.
+fn assert_rows_match(conn: &duckdb::Connection, db: &Path) {
+    let analysis = Analysis::run(db, TypingRequest::Best).unwrap();
     let path = db.display().to_string().replace('\'', "''");
     for name in FUNCTIONS {
         let expected = analysis.table(name).unwrap();
@@ -96,8 +107,8 @@ fn each_function_returns_the_rows_dovetail_computes() {
             .iter()
             .map(|(n, _)| n.to_string())
             .collect();
-        assert_eq!(names, want, "{name}'s columns");
-        assert_eq!(got, expected.rows, "{name}'s rows");
+        assert_eq!(names, want, "{name}'s columns over {path}");
+        assert_eq!(got, expected.rows, "{name}'s rows over {path}");
     }
 }
 

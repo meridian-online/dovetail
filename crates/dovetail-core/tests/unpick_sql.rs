@@ -16,7 +16,7 @@ use dovetail_core::unpick::{
 };
 use dovetail_core::unpick_sql::{
     extraction_sql, numbered_sql, parent_sql, repack_duplicates_sql, repack_keys_sql,
-    simplify_expr, Template,
+    row_numbering, rowid_numbered_sql, simplify_expr, RowNumbering, Template,
 };
 
 fn quote(ident: &str) -> String {
@@ -1209,4 +1209,27 @@ fn a_combined_record_field_named_kind_is_renamed() {
                 v(match_id, kind, position, kind_2, minute)",
         &["match_id", "kind", "position", "kind_2", "minute"],
     );
+}
+
+#[test]
+fn a_query_says_how_it_numbers_a_parents_rows() {
+    let cols = vec![("label".to_string(), NestedType::Scalar("VARCHAR".into()))];
+    let afresh = numbered_sql("t", &cols).unwrap();
+    let rowid = rowid_numbered_sql("t", &cols).unwrap();
+    assert_eq!(row_numbering(&afresh), Some(RowNumbering::Afresh));
+    assert_eq!(row_numbering(&rowid), Some(RowNumbering::Rowid));
+    // Inlined into a child's query, the numbering is still read.
+    let child = Template {
+        text: "SELECT \"parent_row\", 1 FROM {{t}} AS x".into(),
+    };
+    assert_eq!(row_numbering(&child), None);
+    assert_eq!(
+        row_numbering(&child.inline(&|_| Some(rowid.clone()))),
+        Some(RowNumbering::Rowid)
+    );
+    // Both at once is a numbering made afresh.
+    let both = Template {
+        text: format!("{} UNION ALL {}", afresh.text, rowid.text),
+    };
+    assert_eq!(row_numbering(&both), Some(RowNumbering::Afresh));
 }

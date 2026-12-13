@@ -110,8 +110,8 @@ pub struct UnpickRun {
     /// must print this when it is set.
     pub leaves_not_typed: Option<String>,
     /// Why `memory.nested_evidence` was not written, when it was not; the
-    /// rewrite stands either way. Nothing renders a run yet: every caller
-    /// that renders or summarises one must print this when it is set, so a
+    /// rewrite stands either way. Every caller that renders or summarises a
+    /// run must print this when it is set ([`UnpickRun::warnings`]), so a
     /// missing record is never reported as success.
     pub evidence_not_written: Option<String>,
 }
@@ -124,6 +124,27 @@ impl UnpickRun {
             .iter()
             .find(|d| d.name == name)
             .map(|d| d.sql.render(relation))
+    }
+
+    /// What went wrong in the run, as plain sentences, one per field set of
+    /// [`UnpickRun::failed`], [`UnpickRun::leaves_not_typed`] and
+    /// [`UnpickRun::evidence_not_written`]; empty when none is.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if let Some(why) = &self.failed {
+            out.push(format!(
+                "unpicking stopped short, and what it would have changed stays nested: {why}"
+            ));
+        }
+        if let Some(why) = &self.leaves_not_typed {
+            out.push(format!(
+                "the nested columns' text leaves were not typed: {why}"
+            ));
+        }
+        if let Some(why) = &self.evidence_not_written {
+            out.push(format!("the nested evidence was not recorded: {why}"));
+        }
+        out
     }
 }
 
@@ -1003,6 +1024,26 @@ fn key_holds(s: &Session, relation: &str, key: &[String]) -> Result<bool, Eviden
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_warns_of_each_thing_that_went_wrong() {
+        assert!(UnpickRun::default().warnings().is_empty());
+        let run = UnpickRun {
+            failed: Some("a round was rolled back: boom".into()),
+            leaves_not_typed: Some("no types".into()),
+            evidence_not_written: Some("no room".into()),
+            ..UnpickRun::default()
+        };
+        assert_eq!(
+            run.warnings(),
+            [
+                "unpicking stopped short, and what it would have changed stays nested: \
+                 a round was rolled back: boom",
+                "the nested columns' text leaves were not typed: no types",
+                "the nested evidence was not recorded: no room",
+            ]
+        );
+    }
 
     fn rows_of(s: &Session, sql: &str) -> Vec<String> {
         let mut stmt = s.conn().prepare(sql).unwrap();

@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::combine::{run_combined_with, Combination};
+use crate::derived::DerivedRelations;
 use crate::evidence::{
     column_evidence, is_audit_name, is_lifecycle_name, ColumnEvidence, DerivedShape, EvidenceError,
     KnownPointer, Session,
@@ -946,15 +947,63 @@ pub fn run_path_with(
     typing: TypingRequest,
     unpick: bool,
 ) -> Result<RoleModel, EvidenceError> {
-    let s = Session::attach(path, typing)?;
-    if !unpick || !has_nested(&s)? {
-        return run_session(&s);
+    let attached = Attached::open(path, typing, unpick)?;
+    let parts = attached.parts()?;
+    attached.roles(parts)
+}
+
+/// A DuckDB file attached for a run, unpicked first unless asked not to be:
+/// the one way in for [`run_path`], `dovetail relate` and the table
+/// functions, so each says the same of one file.
+pub struct Attached {
+    pub session: Session,
+    /// What unpicking decided and made; empty when it did not run.
+    pub unpick: UnpickRun,
+    /// What of the session the file does not hold as it is.
+    pub derived: DerivedRelations,
+}
+
+impl Attached {
+    /// Attach the DuckDB at `path` read-only under `typing` and, unless
+    /// `unpick` is false, unpick its nested columns. A database with no
+    /// nested column stays attached as `src` itself, as without unpicking.
+    pub fn open(
+        path: &Path,
+        typing: TypingRequest,
+        unpick: bool,
+    ) -> Result<Attached, EvidenceError> {
+        let s = Session::attach(path, typing)?;
+        if !unpick || !has_nested(&s)? {
+            return Ok(Attached {
+                session: s,
+                unpick: UnpickRun::default(),
+                derived: DerivedRelations::default(),
+            });
+        }
+        let mut s = s.into_unpicked()?;
+        let run = apply(&mut s, &UnpickOptions::default())?;
+        let derived = DerivedRelations::of(&s, &run)?;
+        Ok(Attached {
+            session: s,
+            unpick: run,
+            derived,
+        })
     }
-    let mut s = s.into_unpicked()?;
-    let run = apply(&mut s, &UnpickOptions::default())?;
-    let mut model = run_session(&s)?;
-    model.unpick = run;
-    Ok(model)
+
+    /// [`run_parts`] over the session, its descriptor marking each resource
+    /// the file does not hold as it is ([`DerivedRelations::mark_descriptor`]).
+    pub fn parts(&self) -> Result<PartsRun, EvidenceError> {
+        let mut parts = run_parts(&self.session)?;
+        self.derived.mark_descriptor(&mut parts.relate.descriptor);
+        Ok(parts)
+    }
+
+    /// [`run_roles`] from `parts`, carrying what unpicking decided.
+    pub fn roles(&self, parts: PartsRun) -> Result<RoleModel, EvidenceError> {
+        let mut model = run_roles(&self.session, parts)?;
+        model.unpick = self.unpick.clone();
+        Ok(model)
+    }
 }
 
 impl RoleModel {
@@ -1027,8 +1076,45 @@ impl RoleModel {
                 c.parts.join(", ")
             ));
         }
+        if !self.unpick.decisions.is_empty() {
+            out.push_str("\nNested columns:\n");
+            out.push_str(&render_decisions(&self.unpick));
+        }
         out
     }
+}
+
+/// One line per decision of `run`, in its order: the column, what was done
+/// with it and the first sentence of its evidence.
+fn render_decisions(run: &UnpickRun) -> String {
+    use crate::unpick::Action;
+    let mut out = String::new();
+    for d in &run.decisions {
+        let what = match d.action {
+            Action::ExtractTable => {
+                let (name, kind) = d
+                    .extraction
+                    .as_ref()
+                    .map_or(("?", "?"), |x| (x.name.as_str(), x.kind.as_str()));
+                format!("extract → {name} ({kind})")
+            }
+            Action::SimplifyOrRepack => match d.simplify {
+                Some(k) => format!("simplify ({})", k.as_str()),
+                None => "simplify".to_string(),
+            },
+            Action::KeepNested => match d.kept_as {
+                Some(k) => format!("keep ({})", k.as_str()),
+                None => "keep".to_string(),
+            },
+        };
+        let why = d
+            .evidence
+            .first()
+            .map(|w| format!("  {w}"))
+            .unwrap_or_default();
+        out.push_str(&format!("{}.{}  {what}{why}\n", d.table, d.column_path));
+    }
+    out
 }
 
 #[cfg(test)]

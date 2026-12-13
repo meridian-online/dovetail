@@ -11,6 +11,8 @@ and date, then open a fresh `[Unreleased]` above it.
 
 ### Added
 
+- **`dovetail relate` unpicks nested columns** - on a database with a `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column, `relate`, the role scoring and the DuckDB extension first decide for each nested column whether to extract it into a table, neaten it in place or keep it nested, and relate and score the proposed tables with the rest. The report gains a `Nested columns:` section, one line per decision; the printed SQL makes each proposed table as a view over the file's own tables before the constraints, and a join of a proposed table is a comment rather than a constraint. In the descriptor, a table unpicking made has no path into the file and carries the SQL that makes it in `x-dovetailDerived`. `--no-unpick` relates the tables as they landed. The extension gains `dovetail_unpick`, one row per decision, and `dovetail_columns` and `dovetail_relate` gain a last column, `derived`. A database with no nested column gives the same output as before, `derived` false on every row.
+
 - **A DuckDB extension** — `LOAD dovetail` adds five table functions over a
   DuckDB file: `dovetail_columns` (each column measured and typed),
   `dovetail_relate` (each candidate join with its evidence, confidence and

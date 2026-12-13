@@ -65,6 +65,26 @@ pub fn build_raw_retail_db(dir: &Path) -> PathBuf {
     build_raw_db_from(dir, &retail_build_sql())
 }
 
+/// The nested orders fixture's `build.sql`.
+pub fn nested_orders_build_sql() -> String {
+    std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/role-fixtures/nested-orders/build.sql"),
+    )
+    .unwrap()
+}
+
+/// The nested orders fixture as it landed, in a new file `orders.duckdb` in
+/// `dir`.
+pub fn nested_orders_db(dir: &Path) -> PathBuf {
+    let path = dir.join("orders.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch(&nested_orders_build_sql())
+        .unwrap();
+    path
+}
+
 /// Every base table of the DuckDB file at `db`, sorted.
 pub fn table_names(db: &Path) -> Vec<String> {
     dovetail_core::packages::all_tables(db)

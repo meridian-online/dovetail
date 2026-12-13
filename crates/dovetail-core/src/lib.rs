@@ -7,6 +7,7 @@
 
 pub mod combine;
 pub mod datapackage;
+pub mod derived;
 pub mod detect;
 pub mod emit;
 pub mod enrich;

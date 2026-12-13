@@ -55,6 +55,18 @@ pub enum KeptAs {
     Variant,
 }
 
+impl KeptAs {
+    /// Its name as the answer keys spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeptAs::Struct => "struct",
+            KeptAs::List => "list",
+            KeptAs::Map => "map",
+            KeptAs::Variant => "variant",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeptNested {
     pub table: String,
