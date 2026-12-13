@@ -14,9 +14,9 @@
 
 - All reading and shredding runs in DuckDB SQL. No JSON or XML parser in Rust.
 - `KeepNested` wins every tie and every marginal lead. Weights and margins are named `pub const`s at the top of `unpick.rs`, unit-tested on hand-built evidence rows, and are not tuned against brewtrend in this build.
-- A database with no `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column produces byte-identical output to `main` from every command, table function and golden file.
+- A database with no `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column produces byte-identical output to `main` from every command and golden file, and from every table function but for the new `derived` column on `dovetail_columns` and `dovetail_relate`, false on every row.
 - Every emitted SQL statement runs in the bundled DuckDB 2.0.1 and keeps row lineage: the parent's key, or the parent's key plus a 1-based `position`.
-- Discovery never installs a DuckDB extension. `json` and `parquet` are compiled in. `.xml` routes to `SuggestConfirm`.
+- Discovery never installs a DuckDB extension. Task 2 compiles `json` and `parquet` into the bundled engine (today it has neither, and `nested_corpus.rs` installs `json`). `.xml` routes to `SuggestConfirm`.
 - Deterministic output: no `HashMap` on an order-bearing path; decisions sort by `(table, column_path)`.
 - An error is never reported as empty state: a failed measurement is an `EvidenceError`, not zero rows.
 - No test skips silently in CI. A test that needs fetched data says so on stderr and is named in the plan as local-only; everything else runs in `cargo test --workspace`.
@@ -50,7 +50,7 @@
 | `tests/role-fixtures/nested-orders/{build.sql,answer.sql,answer-key.json}` (new) | The Tier 1 fixture. |
 | `tests/fixtures/nested/*` (new) | Small landing inputs. |
 
-Task order: 1 → 2 → 3 → 4 → 5 → 6 → 7, then 8, 9 and 10 in any order (each needs 6; 9 also needs 8's `UnpickRun` rows), then 11.
+Task order: 1 to 11 in sequence. What each needs: 3 needs 1 and 2; 4 needs 3; 5 needs 4; 6 needs 3, 4 and 5; 7 needs 2 and 6; 8, 9 and 10 each need 6; 9 follows 8 because both edit `crates/dovetail/src/lib.rs` and the changelog; 11 needs 7 and 10.
 
 ---
 
@@ -394,7 +394,7 @@ SQL per kind (the implementer writes the exact text; each must run on DuckDB 2.0
 - [ ] **Step 1:** Write `tests/unpick_sql.rs`. Each test builds a small table in an in-memory DuckDB, renders the template with `|t| quote(t)`, runs it and compares rows with the hand-written equivalent using `EXCEPT` both ways (zero rows each way and equal counts): one per `ExtractKind` (except `Envelope`, Task 6) and per `SimplifyKind`; `parent_sql_drops_extracted_fields_and_keeps_the_rest` (a struct `bottle` losing `stable.files` keeps `stable.rebuild`); `identifiers_needing_quotes_survive` (table `"my orders"`, columns `"from"`, `"#text"`, `"a ""b"`, a key value `it's`); `a_composite_parent_key_is_carried`; `template_names_and_renders_its_tables`.
 - [ ] **Step 2:** `cargo test -p dovetail-core --no-default-features --test unpick_sql`. Expected: fails to compile.
 - [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Same command. Expected: 17 passed.
+- [ ] **Step 4:** Same command. Expected: 16 passed.
 - [ ] **Step 5:** fmt, clippy, commit `Emit the SQL that unpicks or neatens a nested column`.
 
 ---
@@ -547,7 +547,7 @@ impl Analysis {
 
 CLI: `dovetail relate <db> [--out …] [--no-unpick]`. With unpicking, the report gains a section after the combinations, `Nested columns:` with one line per decision (`orders.line_items  extract → orders_line_items (list_of_records)  <first evidence sentence>`), and the printed DDL is preceded by a `CREATE OR REPLACE VIEW` for each derived table (rendered over the file's own names) and emits no `ALTER TABLE` whose table is derived: such a constraint is printed as a comment line naming the join.
 
-- [ ] **Step 1:** Tests. In `tests/sql_tables.rs`: `unpick_table_over_the_orders_fixture` (9 rows, one per nested column of `orders`; the `line_items` row has action `extract_table`, proposed table `orders_line_items`, kind `list_of_records`, and `sql` that runs against the file and returns the fixture's line items), `columns_and_relate_mark_derived_rows` (rows for `orders_line_items` are `derived = true`, rows for `customers` false), `the_retail_tables_gain_only_the_derived_column` (every existing column and row of the retail tables is unchanged, `derived` false, and `unpick_table` is empty). In `tests/duckdb_extension.rs`: extend the existing rows-match loop to the sixth function over the orders fixture. In `crates/dovetail/tests/` (follow the existing CLI tests there): `relate_reports_nested_decisions_and_runnable_sql` (run the binary on the fixture, pipe the printed SQL into a DuckDB opened on the file, expect success and the view `orders_line_items` to exist), `no_unpick_matches_the_flat_report` (`--no-unpick` output has no `Nested columns:` section and lists `orders` with its `line_items` column).
+- [ ] **Step 1:** Tests. In `tests/sql_tables.rs`: `unpick_table_over_the_orders_fixture` (7 rows, one per nested column of `orders`: `line_items`, `shipping_address`, `tags`, `attributes`, `billing_contacts`, `related_skus`, `note`; the `line_items` row has action `extract_table`, proposed table `orders_line_items`, kind `list_of_records`, and `sql` that runs against the file and returns the fixture's line items), `columns_and_relate_mark_derived_rows` (rows for `orders_line_items` are `derived = true`, rows for `customers` false), `the_retail_tables_gain_only_the_derived_column` (every existing column and row of the retail tables is unchanged, `derived` false, and `unpick_table` is empty). In `tests/duckdb_extension.rs`: extend the existing rows-match loop to the sixth function over the orders fixture. In `crates/dovetail/tests/` (follow the existing CLI tests there): `relate_reports_nested_decisions_and_runnable_sql` (run the binary on the fixture, pipe the printed SQL into a DuckDB opened on the file, expect success and the view `orders_line_items` to exist), `no_unpick_matches_the_flat_report` (`--no-unpick` output has no `Nested columns:` section and lists `orders` with its `line_items` column).
 - [ ] **Step 2:** `cargo test -p dovetail-core --no-default-features --test sql_tables && cargo test -p dovetail`. Expected: FAIL.
 - [ ] **Step 3:** Implement; register `Unpick` in the extension as the other five are; update the docs table, the "six table functions" count to seven, and the description of `dovetail_relate` and `dovetail_columns` rows; add a CHANGELOG `[Unreleased]` entry.
 - [ ] **Step 4:** Same commands, then `cargo clippy --manifest-path crates/dovetail-duckdb/Cargo.toml -- -D warnings` and, with the FineType files fetched as `scripts/fetch-finetype.sh` prints, `DOVETAIL_EXTENSION="$(scripts/build-extension.sh)" cargo test -p dovetail-core --test duckdb_extension`. Expected: all pass.
