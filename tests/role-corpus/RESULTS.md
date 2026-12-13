@@ -821,6 +821,10 @@ Tables and databases that could not be loaded or scored, and why.
 
 brewtrend landed by survey, unpicked with the proposer's weights as built (not tuned against this set) and scored against `nested/brewtrend.json`. Written by the `nested_corpus_eval` test's `brewtrend_baseline` with `DOVETAIL_UPDATE_RESULTS=1`; Homebrew publishes only the current day's files, so a later fetch may move the counts.
 
+The test asserts that every landing and derived SQL ran, that unpicking ran to the end, that at least one proposed table matched the key and that nothing the scorer can see is over-split; precision, recall and the rest are recorded, not asserted, since the key's own grouping caps precision.
+
+Kept retained is a lower bound. The scorer finds a kept column by the key's table name, so it cannot see one split inside a second-round table whose proposed name differs from the key's (in the recorded run, `cask_language_variation.artifacts` is split as `cask_language_variations_artifacts` and is not counted), and it never checks the kept columns of the two install tables, which no proposal matches.
+
 Stamp: fetched 2026-12-13, floor typing, dovetail ae8476e
 
 | set | tables P / R | F | kept retained | simplified | keys | pointers | roles | extra | missed | over-split |
