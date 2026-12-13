@@ -24,8 +24,8 @@ use crate::nested_evidence::{KEY_VALUE_EXTRA_NAMES, KEY_VALUE_KEY_NAMES, KEY_VAL
 use crate::nested_type::{path_text, NestedType};
 use crate::relate::quote;
 use crate::unpick::{
-    item_column_for, pointer_name, singular, Action, Decision, ExtractKind, Extraction,
-    SimplifyKind, KEY_COLUMN, PARENT_ROW, POSITION, SOURCE_COLUMN,
+    item_column_for, singular, Action, Decision, ExtractKind, Extraction, SimplifyKind, KEY_COLUMN,
+    PARENT_ROW, SOURCE_COLUMN,
 };
 
 /// The column a map's or a struct's values land in when they are not a
@@ -74,6 +74,30 @@ impl Template {
             Piece::Relation(name) => out.push_str(&relation(name)),
         });
         out
+    }
+
+    /// A template with each relation `with` names replaced by that template,
+    /// in parentheses, as a subquery: `FROM {{t}} AS x` becomes `FROM (...) AS
+    /// x`. A relation `with` leaves alone stays a placeholder, and literal
+    /// braces stay escaped, so the result is a template too.
+    pub fn inline(&self, with: &dyn Fn(&str) -> Option<Template>) -> Template {
+        let mut text = String::with_capacity(self.text.len());
+        self.walk(&mut |piece| match piece {
+            Piece::Text(t) => text.push_str(&escaped(t)),
+            Piece::Relation(name) => match with(name) {
+                Some(inner) => {
+                    text.push('(');
+                    text.push_str(&inner.text);
+                    text.push(')');
+                }
+                None => {
+                    text.push_str("{{");
+                    text.push_str(name);
+                    text.push_str("}}");
+                }
+            },
+        });
+        Template { text }
     }
 
     fn walk<'a>(&'a self, visit: &mut dyn FnMut(Piece<'a>)) {
@@ -241,6 +265,9 @@ fn spread(
 /// What every SELECT of one proposed table shares.
 struct Child<'a> {
     parent: &'a str,
+    /// The name of an element's place in its list; see
+    /// [`Extraction::position_column`].
+    position: String,
     /// Each pointer column: the parent's column it reads, and its name here.
     pointers: Vec<(String, String)>,
     /// The key and pointing columns besides the pointers, lower-cased.
@@ -249,14 +276,13 @@ struct Child<'a> {
 
 impl<'a> Child<'a> {
     fn new(e: &'a Extraction) -> Child<'a> {
-        let pointers: Vec<(String, String)> = if e.parent_key.is_empty() {
-            vec![(PARENT_ROW.to_string(), PARENT_ROW.to_string())]
+        let sources = if e.parent_key.is_empty() {
+            vec![PARENT_ROW.to_string()]
         } else {
-            e.parent_key
-                .iter()
-                .map(|k| (k.clone(), pointer_name(&e.parent, k)))
-                .collect()
+            e.parent_key.clone()
         };
+        let pointers: Vec<(String, String)> =
+            sources.into_iter().zip(e.pointer_columns()).collect();
         let own: BTreeSet<String> = pointers.iter().map(|(_, n)| n.to_lowercase()).collect();
         let fixed = e
             .key
@@ -267,6 +293,7 @@ impl<'a> Child<'a> {
             .collect();
         Child {
             parent: &e.parent,
+            position: e.position_column(),
             pointers,
             fixed,
         }
@@ -327,9 +354,11 @@ impl<'a> Child<'a> {
 /// The child table of an extraction: a SELECT over the parent.
 ///
 /// Every child row carries the parent's pointer first: each of the parent's
-/// `parent_key` columns, named by [`pointer_name`] (`orders.id` becomes
+/// `parent_key` columns, named as [`Extraction::pointer_columns`] says
+/// (by [`pointer_name`](crate::unpick::pointer_name) unless `pointers` names them: `orders.id` becomes
 /// `order_id`), or [`PARENT_ROW`] when `parent_key` is empty, read from the
-/// relation [`numbered_sql`] made. `path_types` holds the type of each path
+/// relation [`numbered_sql`] made. An element's place is named by
+/// [`Extraction::position_column`]. `path_types` holds the type of each path
 /// the extraction consumes, by its dotted `column_path`.
 ///
 /// An element column whose name another column already has takes `_2`, `_3`
@@ -481,7 +510,7 @@ fn list_of_records(
     let mut names = child.names();
     let (mut inner, mut outer) = child.lead(tag, &mut names)?;
     let list = expr(&parts(path));
-    let position = q(&names.generate(POSITION)?);
+    let position = q(&names.generate(&child.position)?);
     inner.push(format!("generate_subscripts({list}, 1) AS {position}"));
     outer.push(position);
     let mut only_filled = String::new();
@@ -587,7 +616,7 @@ fn unpivoted(
 /// spreads.
 fn zipped(child: &Child, lists: &[(&str, &NestedType)]) -> Result<String, String> {
     let mut names = child.names();
-    let position = q(&names.generate(POSITION)?);
+    let position = q(&names.generate(&child.position)?);
     let pointers: Vec<String> = child.pointers.iter().map(|(_, n)| n.clone()).collect();
     let lengths: Vec<String> = lists
         .iter()

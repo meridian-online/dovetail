@@ -7,14 +7,15 @@
 //! how full it is, how long its lists run, whether its elements point at a
 //! table's key, whether its siblings line up with it, and what explains when it
 //! is empty. Only these rows leave DuckDB; the proposer that reads them is pure
-//! Rust. Measurement reads the session's relations through `SESSION_PREFIX`
-//! only, so a sampled session measures its sample.
+//! Rust. Measurement reads the session's relations through `SESSION_PREFIX`,
+//! so a sampled session measures its sample; only the key a list is matched
+//! against is read from its table's full relation there.
 //!
 //! Elements are read whole up to [`ELEMENT_SAMPLE`] per path; past that they
 //! are drawn by a reservoir sample at a fixed seed on one thread. Sampling a
 //! long list is ordinary estimation, so it does not set `bounded`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use duckdb::Connection;
 
@@ -265,14 +266,43 @@ pub fn nested_evidence(
     s: &Session,
     keys: &[TableKey],
 ) -> Result<Vec<NestedColumnEvidence>, EvidenceError> {
+    let out = measure_nested(s, keys, None)?;
+    write_nested_evidence(s, &out)?;
+    Ok(out)
+}
+
+/// As [`nested_evidence`], without writing `memory.nested_evidence`, and over
+/// only the tables `only` names when it is given (every table's keys are still
+/// candidates for overlap). In a sampled session a key's values are read from
+/// its table's full relation, so a list drawn from a sample of its parent is
+/// matched against the whole key rather than a sample of it.
+pub fn measure_nested(
+    s: &Session,
+    keys: &[TableKey],
+    only: Option<&BTreeSet<String>>,
+) -> Result<Vec<NestedColumnEvidence>, EvidenceError> {
     let columns = list_columns(s.conn(), "src")?;
+    let key_relations = keys
+        .iter()
+        .map(|k| {
+            let relation = match s.sampled().and(s.full_relation(&k.table)) {
+                Some(full) => full.to_string(),
+                None => format!("{SESSION_PREFIX}{}", quote(&k.table)),
+            };
+            (k.table.clone(), relation)
+        })
+        .collect();
     let mut measurer = Measurer {
         conn: s.conn(),
         keys,
+        key_relations,
         key_labels: BTreeMap::new(),
     };
     let mut out = Vec::new();
     for (table, cols) in group_by_table(&columns) {
+        if only.is_some_and(|only| !only.contains(table)) {
+            continue;
+        }
         let typed = cols
             .iter()
             .map(|c| Ok((c, column_type(c)?)))
@@ -283,8 +313,12 @@ pub fn nested_evidence(
         }
     }
     out.sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
-    write_nested_evidence(s, &out)?;
     Ok(out)
+}
+
+/// Replace `memory.nested_evidence` with `rows`.
+pub fn write_nested(s: &Session, rows: &[NestedColumnEvidence]) -> Result<(), EvidenceError> {
+    write_nested_evidence(s, rows)
 }
 
 fn column_type(c: &ListedColumn) -> Result<NestedType, EvidenceError> {
@@ -399,6 +433,8 @@ type SiblingKey<'a> = (&'a [String], Option<String>, Option<(String, String)>);
 struct Measurer<'a> {
     conn: &'a Connection,
     keys: &'a [TableKey],
+    /// Where each key's table is read from, by table name.
+    key_relations: BTreeMap<String, String>,
     /// The floor's label of each key column, by `(table, column)`.
     key_labels: BTreeMap<(String, String), Option<String>>,
 }
@@ -783,9 +819,9 @@ impl Measurer<'_> {
         let mut select = vec!["(SELECT count(*) FROM d)".to_string()];
         for k in &keys {
             select.push(format!(
-                "(SELECT count(*) FROM d WHERE v IN (SELECT {} FROM {SESSION_PREFIX}{}))",
+                "(SELECT count(*) FROM d WHERE v IN (SELECT {} FROM {}))",
                 quote(&k.column),
-                quote(&k.table)
+                self.key_relations[&k.table]
             ));
         }
         let sql = format!(

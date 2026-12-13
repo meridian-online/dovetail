@@ -45,7 +45,8 @@ mod names;
 
 use names::key_rank;
 pub use names::{
-    is_generated, is_real_pointer, item_column_for, pointer_name, renamed_item, singular,
+    is_generated, is_real_pointer, item_column_for, pointer_name, position_name, renamed_item,
+    singular,
 };
 
 // --- Thresholds and margins --------------------------------------------------
@@ -211,6 +212,12 @@ pub struct Extraction {
     /// The parent table's own key column(s) the pointer reads from; empty
     /// when the parent has no key and children point by [`PARENT_ROW`].
     pub parent_key: Vec<String>,
+    /// The child's name for each `parent_key` column, when it is not the one
+    /// [`pointer_name`] gives: a table unpicking made keeps its key columns'
+    /// own names (`order_id`, `position`), since they already say what they
+    /// point at. Empty for every table the proposer makes; see
+    /// [`Extraction::pointer_columns`].
+    pub pointers: Vec<String>,
     /// Every column that points at a table's key, sorted by column: a list of
     /// keys' item column, a list of records' pointing fields, and every
     /// member's for a zipped or combined table.
@@ -222,6 +229,31 @@ pub struct Extraction {
     pub source_column: Option<String>,
     /// Subtype arrays: the discriminator column.
     pub filter: Option<String>,
+}
+
+impl Extraction {
+    /// The child's parent pointer columns: [`PARENT_ROW`] when the parent
+    /// has no key, else one per `parent_key` column, named by `pointers` when
+    /// it is set and by [`pointer_name`] otherwise.
+    pub fn pointer_columns(&self) -> Vec<String> {
+        if self.parent_key.is_empty() {
+            vec![PARENT_ROW.to_string()]
+        } else if self.pointers.len() == self.parent_key.len() {
+            self.pointers.clone()
+        } else {
+            self.parent_key
+                .iter()
+                .map(|k| pointer_name(&self.parent, k))
+                .collect()
+        }
+    }
+
+    /// The column holding an element's place in its list: [`POSITION`], or
+    /// `position_2`, `position_3` and so on when a pointer already has that
+    /// name (see [`position_name`]).
+    pub fn position_column(&self) -> String {
+        position_name(&self.pointer_columns())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -815,6 +847,7 @@ fn single(
         paths: vec![ev.column_path.clone()],
         key,
         parent_key: Vec::new(),
+        pointers: Vec::new(),
         targets,
         item_column,
         source_column: None,
@@ -962,8 +995,10 @@ fn decide(s: Scored, passes: bool, group: Option<(Extraction, String)>) -> Decis
 }
 
 /// Keep what an extraction carries or holds consistent: a path inside an
-/// extracted path travels with that table, and a struct holding an extracted
-/// path is not neatened. Both are kept nested and say why.
+/// extracted path travels with that table, a struct holding an extracted
+/// path is not neatened, and a path inside a neatened path is not neatened
+/// again, since the outer neatening rewrites the whole value. All are kept
+/// nested and say why.
 fn settle_nesting(decisions: &mut [Decision], shapes: &[Shape]) {
     let extracted = |decisions: &[Decision]| -> Vec<(String, String)> {
         decisions
@@ -998,6 +1033,22 @@ fn settle_nesting(decisions: &mut [Decision], shapes: &[Shape]) {
             .find(|(t, p)| *t == d.table && p.starts_with(&format!("{}.", d.column_path)));
         if let (Some((_, p)), Action::SimplifyOrRepack) = (holds, d.action) {
             let why = format!("holds {p}, which is extracted as a table, so it is not neatened");
+            keep(d, shape, why);
+        }
+    }
+    let neatened: Vec<(String, String)> = decisions
+        .iter()
+        .filter(|d| d.action == Action::SimplifyOrRepack)
+        .map(|d| (d.table.clone(), d.column_path.clone()))
+        .collect();
+    for (d, &shape) in decisions.iter_mut().zip(shapes) {
+        let inside = neatened
+            .iter()
+            .find(|(t, p)| *t == d.table && d.column_path.starts_with(&format!("{p}.")));
+        if let (Some((_, p)), Action::SimplifyOrRepack) = (inside, d.action) {
+            let why = format!(
+                "sits inside {p}, which is neatened as a whole, so it is kept as it lands there"
+            );
             keep(d, shape, why);
         }
     }
@@ -1811,6 +1862,24 @@ mod tests {
         let x = d.extraction.unwrap();
         assert_eq!(x.key, vec!["order_id", "position"]);
         assert_eq!(x.targets, vec![t("sku", "products", "sku")]);
+    }
+
+    #[test]
+    fn a_wrapper_inside_a_wrapper_is_neatened_once() {
+        // STRUCT(meta STRUCT(total INTEGER)): both are structs of one field.
+        let mut outer = at(row(Shape::Struct), "t", "header");
+        outer.fields = fields(&[("meta", "STRUCT(total INTEGER)")]);
+        let mut inner = at(row(Shape::Struct), "t", "header.meta");
+        inner.fields = fields(&[("total", "INTEGER")]);
+        let out = propose(&[outer, inner], &[], &[]);
+        assert_eq!(out[0].simplify, Some(SimplifyKind::UnwrapStruct));
+        assert_eq!(out[1].action, Action::KeepNested, "{:?}", out[1].evidence);
+        assert_eq!(out[1].simplify, None);
+        assert!(
+            out[1].evidence[0].contains("inside header"),
+            "{:?}",
+            out[1].evidence
+        );
     }
 
     #[test]

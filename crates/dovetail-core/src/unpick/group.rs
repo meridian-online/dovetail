@@ -204,6 +204,7 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
         paths,
         key,
         parent_key: first.parent_key.clone(),
+        pointers: Vec::new(),
         targets: targets.into_iter().collect(),
         item_column,
         source_column,

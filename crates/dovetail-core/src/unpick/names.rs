@@ -89,6 +89,21 @@ pub fn pointer_name(parent: &str, key: &str) -> String {
     }
 }
 
+/// The name a child's own list position takes: [`POSITION`], or the first of
+/// `position_2`, `position_3` and so on that none of `pointers` has, case
+/// ignored. A child of a table unpicking made points by that table's own
+/// `position`, so its elements' places take the next name.
+pub fn position_name(pointers: &[String]) -> String {
+    let taken = |name: &str| pointers.iter().any(|p| p.eq_ignore_ascii_case(name));
+    if !taken(POSITION) {
+        return POSITION.to_string();
+    }
+    (2..)
+        .map(|n| format!("{POSITION}_{n}"))
+        .find(|name| !taken(name))
+        .expect("an unbounded range holds a free name")
+}
+
 /// Whether `name` is one of the columns a proposed table adds besides its
 /// elements' own: `generated` (its position, source column, ...) or one of
 /// `pointers`, the parent pointers. Case is ignored, as DuckDB ignores it.
@@ -191,6 +206,20 @@ mod tests {
         assert_eq!(split_words("HTTPServer-name"), ["http", "server", "name"]);
         assert_eq!(split_words("order_ids"), ["order", "ids"]);
         assert_eq!(split_words("sha256"), ["sha256"]);
+    }
+
+    #[test]
+    fn a_position_takes_the_next_free_name() {
+        let names = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(position_name(&names(&["order_id"])), "position");
+        assert_eq!(
+            position_name(&names(&["order_id", "position"])),
+            "position_2"
+        );
+        assert_eq!(
+            position_name(&names(&["order_id", "Position", "position_2"])),
+            "position_3"
+        );
     }
 
     #[test]

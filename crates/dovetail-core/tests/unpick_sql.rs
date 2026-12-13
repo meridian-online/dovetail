@@ -102,6 +102,7 @@ fn extraction(kind: ExtractKind, parent: &str, paths: &[&str], key: &[&str]) -> 
         paths: strings(paths),
         key: strings(key),
         parent_key: Vec::new(),
+        pointers: Vec::new(),
         targets: Vec::new(),
         item_column: None,
         source_column: None,
@@ -821,6 +822,54 @@ fn a_keyless_parent_and_its_children_share_one_numbering() {
         &["label", "a"],
     );
     assert_eq!(count(&conn, &par), 3);
+}
+
+#[test]
+fn a_template_inlines_another_as_a_subquery() {
+    let outer = Template {
+        text: "SELECT * FROM {{a}} AS x JOIN {{b}} AS y USING (k) WHERE s = '{{}}'".into(),
+    };
+    let inner = Template {
+        text: "SELECT k, '{{}}' AS s FROM {{c}}".into(),
+    };
+    let both = outer.inline(&|n| (n == "a").then(|| inner.clone()));
+    assert_eq!(
+        both.text,
+        "SELECT * FROM (SELECT k, '{{}}' AS s FROM {{c}}) AS x JOIN {{b}} AS y USING (k) WHERE s = '{{}}'"
+    );
+    assert_eq!(both.tables(), ["b", "c"]);
+    assert_eq!(
+        both.render(&|n| quote(n)),
+        "SELECT * FROM (SELECT k, '{' AS s FROM \"c\") AS x JOIN \"b\" AS y USING (k) WHERE s = '{'"
+    );
+}
+
+#[test]
+fn a_child_of_a_made_table_keeps_its_pointers_names() {
+    // A table unpicking made, keyed by its pointer and its position: a list
+    // inside its rows points back by both, and its own places take the next
+    // name.
+    let conn = db("CREATE TABLE orders_line_items AS SELECT * FROM (VALUES
+            (1, 1, [{'code': 'A', 'amount': 2}, {'code': 'B', 'amount': 3}]),
+            (1, 2, NULL), (2, 1, [{'code': 'C', 'amount': 4}]))
+            v(order_id, position, discounts);");
+    let mut x = extraction(
+        ExtractKind::ListOfRecords,
+        "orders_line_items",
+        &["discounts"],
+        &["order_id", "position", "position_2"],
+    );
+    x.parent_key = strings(&["order_id", "position"]);
+    x.pointers = strings(&["order_id", "position"]);
+    assert_eq!(x.pointer_columns(), ["order_id", "position"]);
+    assert_eq!(x.position_column(), "position_2");
+    let types = path_types(&conn, "orders_line_items", &["discounts"]);
+    assert_same(
+        &conn,
+        &rendered(&extraction_sql(&x, &types).unwrap()),
+        "VALUES (1, 1, 1, 'A', 2), (1, 1, 2, 'B', 3), (2, 1, 1, 'C', 4)",
+        &["order_id", "position", "position_2", "code", "amount"],
+    );
 }
 
 #[test]
