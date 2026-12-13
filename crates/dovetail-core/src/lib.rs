@@ -31,6 +31,7 @@ pub mod survey;
 pub mod transform;
 pub mod typing;
 pub mod unpick;
+pub mod unpick_sql;
 
 pub use detect::{Detector, SampledInput, ShapeHeuristicDetector};
 pub use nominations::{Nomination, Nominations};
