@@ -1,6 +1,6 @@
 # Role corpus
 
-The tables dovetail's role calls are scored against, in three tiers, and the nested sets that unpicking nested data will be scored against. Only the answer keys and the eval record are committed here; the data of tiers 2 and 3 is fetched, because its licences vary and some sets are large.
+The tables dovetail's role calls are scored against, in three tiers, and the nested sets unpicking nested data is scored against. Only the answer keys and the eval record are committed here; the data of tiers 2 and 3 is fetched, because its licences vary and some sets are large.
 
 | Tier | What | Where the data is | Scored |
 |---|---|---|---|
@@ -8,7 +8,7 @@ The tables dovetail's role calls are scored against, in three tiers, and the nes
 | 2 | 25 business-shaped databases from the CTU Prague Relational Dataset Repository, with their declared keys | Fetched into `$DOVETAIL_CORPUS/ctu/` | Roles, folds and combinations against `ctu/<db>.json`, and join recall against the declared keys |
 | 3 | A seeded sample of 2,000 single tables from GitTables, stratified by topic | Drawn into `$DOVETAIL_CORPUS/gittables/sample/` from a local GitTables copy | Each table alone: the spread of roles, the unclear rate, and how often a table is called a reference |
 
-`RESULTS.md` is the eval record: the report of each run, which changes only when the scorer's calls change.
+`RESULTS.md` is the eval record: the report of each run, which changes only when the scorer's calls change. Its last section, `# Nested baseline`, is the nested sets' score, written by `nested_corpus_eval`; the corpus baseline keeps it when it rewrites the section before it.
 
 ## Running the eval
 
@@ -18,7 +18,7 @@ Tier 1 is `role_eval_harness`, which CI runs; its part of `RESULTS.md` ends at t
 DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --test role_corpus_eval -- --nocapture
 ```
 
-It scores every database and every sampled table floor-only and profiled. A table or database that fails to load or score is listed under the record's `Skipped` heading rather than failing the run. FineType's profile is cached beside the data, in `ctu/<db>/.profile.json` and `.<file>.profile.json` beside each GitTables file, stamped with the extension's version, the model's SHA-256 and the finetype commit dovetail builds against; a cache with another stamp is profiled again. The eval reads the Parquet files through DuckDB's parquet extension, which dovetail's build does not compile in, so DuckDB installs it from its extension repository on the first run; neither stamp records that extension's build. The same test file's `answer_keys_are_consistent` checks the answer keys against themselves and against the fetch script's list, with no data.
+It scores every database and every sampled table floor-only and profiled. A table or database that fails to load or score is listed under the record's `Skipped` heading rather than failing the run. FineType's profile is cached beside the data, in `ctu/<db>/.profile.json` and `.<file>.profile.json` beside each GitTables file, stamped with the extension's version, the model's SHA-256 and the finetype commit dovetail builds against; a cache with another stamp is profiled again. The eval reads the Parquet files through DuckDB's parquet extension, which dovetail's build compiles in, so nothing is installed and the extension is the engine's own version. The same test file's `answer_keys_are_consistent` checks the answer keys against themselves and against the fetch script's list, with no data.
 
 ## Fetching
 
@@ -54,9 +54,9 @@ GitTables has no answer keys: its tables have no relationships, and tier 3 measu
 
 ## Nested sets
 
-`nested/` holds answer keys for nested data: files whose rows hide further tables in their structs, maps and lists. dovetail does not unpick nested data yet; these keys are the target it will be scored against. Each set is two files:
+`nested/` holds answer keys for nested data: files whose rows hide further tables in their structs, maps and lists. Each set is two files:
 
-- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list` or `map`, with why. `source` says where the data comes from.
+- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `unpicks` names the landed table a table's rows come from and the column paths they are unpicked from, empty for the landed table itself; the scorer matches proposals by it, never by name. `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list`, `map` or `variant`, with why, and `simplified` lists the columns neatened in place, each with its `action`. `source` says where the data comes from.
 - `<set>.sql` is the reference unpicking in DuckDB SQL: it builds every table of the key, and no other, from paths relative to the set's data directory.
 
 The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcform's brewtrend example loads them: two entities (`formula`, `cask`) with 20 tables under them, among them bridges hidden in dependency lists, per-platform files held as one struct field per platform, and install counts sitting inside a map from name to a list. The tables follow these conventions:
@@ -75,7 +75,13 @@ DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend
 DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --no-default-features --test nested_corpus -- --nocapture
 ```
 
-Homebrew publishes only the current day's files, so the counts move between fetches; the key's claims are the ones that should not. The pointers short of 100% name aliases (`openssl` for `openssl@3`), packages in other taps, or libraries macOS provides that are not formulae. DuckDB installs its json extension from its repository on the first run.
+Homebrew publishes only the current day's files, so the counts move between fetches; the key's claims are the ones that should not. The pointers short of 100% name aliases (`openssl` for `openssl@3`), packages in other taps, or libraries macOS provides that are not formulae. DuckDB's json extension is compiled into dovetail's build, so nothing is installed.
+
+`nested_corpus_eval`'s `brewtrend_baseline` scores unpicking itself: it lands the six files with survey's landing into one DuckDB file, unpicks and relates them under the floor's typing, scores the result against the key and, with `DOVETAIL_UPDATE_RESULTS=1`, rewrites the record's `# Nested baseline` section. It skips without `DOVETAIL_CORPUS`. It asserts that every landing and derived SQL runs, that no kept column is split out and that table precision is at least 0.8; recall is recorded, not asserted. What the scores mean is in `docs/nested-unpicking.md`.
+
+```bash
+DOVETAIL_CORPUS=/path/to/corpus DOVETAIL_UPDATE_RESULTS=1 cargo test -p dovetail-core --no-default-features --test nested_corpus_eval -- --nocapture
+```
 
 ## Licences
 

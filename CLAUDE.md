@@ -20,6 +20,9 @@ brightfield (insight — interactive visualisation).
   where DuckDB can do it natively, or an arcform `.yaml` where a non-SQL step
   (jaq conversion, .ics parse, dedupe) is unavoidable. SQL is preferred; the
   fallback ladder escalates only when needed.
+  A wrapped or nested JSON, NDJSON, GeoJSON or Parquet file is landed as rows
+  through a bounded DuckDB probe; XML is held. Read `docs/nested-unpicking.md`
+  before changing how files are landed.
 - `dovetail relate` — run relationship discovery across DuckDB tables to find
   candidate joins. Each edge carries evidence (value overlap, cardinality,
   finetype semantic-type agreement, name similarity), a confidence score, and a
@@ -36,6 +39,8 @@ brightfield (insight — interactive visualisation).
   proposes which hide tables of their own, which to neaten in place and which
   to keep, reports each decision, and prints a view for each proposed table
   ahead of the constraints; `--no-unpick` measures the tables as they are.
+  Read `docs/nested-unpicking.md` before changing how nested columns are
+  measured, proposed or rewritten.
 - `dovetail model --db <duckdb> --pass sample|full --out <file>` — write one
   Apache Ossie model across a DuckDB's tables: datasets, keys, typed fields,
   and relationships, with each table's role and each join's grade and evidence
@@ -85,7 +90,10 @@ Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 
 - `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`,
   `enrich`, the plan model, `emit`, `eval`, and `sql_tables` (the rows the
-  DuckDB extension returns). Unit-testable; leaves room for an MCP server later.
+  DuckDB extension returns). Nested data: `landing` (survey's probe),
+  `nested_type`, `nested_evidence`, `unpick` (the proposer), `unpick_sql`,
+  `unpick_run` (the rewrite), `derived` and `nested_eval`. Unit-testable;
+  leaves room for an MCP server later.
 - `crates/dovetail` (bin) — thin CLI over the core.
 - `crates/dovetail-duckdb` (cdylib) — the DuckDB extension, a Cargo workspace
   of its own (the root lists it under `exclude`), because it calls the DuckDB

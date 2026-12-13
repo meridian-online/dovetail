@@ -92,7 +92,7 @@ Brightfield does not yet read combinations or the fold column; see *What Brightf
 
 ## Nested columns
 
-A database with a `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column is unpicked before discovery, as `dovetail relate` unpicks it (see [table-roles.md](table-roles.md)): each nested column is extracted into a table of its own, neatened in place, or kept nested, and roles and joins are then found over the result. The model shows the result:
+A database with a `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column is unpicked before discovery, as `dovetail relate` unpicks it (see [nested-unpicking.md](nested-unpicking.md)): each nested column is extracted into a table of its own, neatened in place, or kept nested, and roles and joins are then found over the result. The model shows the result:
 
 - A **table unpicking proposed** is a dataset like any other, with its role, key, fields and joins. Its `source` is its query over the database's own tables, named as the database names them and quoted, as a combination's is, so it runs against the database alone; a table made from another proposed table reads the database's tables too. `extracted_from`, `extraction_evidence` and `extraction_scores` say where it came from and why. Its `source_file` is the file of the table it was ultimately made from.
 - A **table unpicking rewrote** (one that lost a column to an extraction or had one neatened) keeps its name; its `source` is its query, and its fields are the rewritten columns. An envelope (a one-row table holding one long list) is rewritten into its elements under its own name, with `extracted_from` naming itself.

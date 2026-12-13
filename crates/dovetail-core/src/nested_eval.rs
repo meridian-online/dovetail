@@ -30,11 +30,13 @@
 //!   columns.
 //! - A role matches when the model's call for the proposed table's name is
 //!   the answer's role for the key table.
-//! - A kept column is retained when no extraction of its table consumes it or
-//!   a path beneath it; one that was is over-split. An envelope's paths are
-//!   not checked: the key's table names are the session's, so an envelope's
-//!   table is the one its rows replaced, and a kept column of it is a column
-//!   of those rows, never the landed column the envelope read.
+//! - A kept column is retained when no extraction of its table that matched
+//!   no key table consumes it or a path beneath it; one that was is
+//!   over-split. A key may keep a struct and expect a table from beneath it.
+//!   An envelope's paths are not checked: the key's table names are the
+//!   session's, so an envelope's table is the one its rows replaced, and a
+//!   kept column of it is a column of those rows, never the landed column the
+//!   envelope read.
 //! - A simplified column is right when the run decided that column as
 //!   `simplify_or_repack` of the kind the key names.
 
@@ -50,6 +52,11 @@ use crate::unpick_run::UnpickRun;
 
 /// How many times precision counts against recall in [`NestedResult::tables_f`].
 pub const TABLE_PRECISION_WEIGHT: f64 = 2.0;
+
+/// The heading the eval record's nested section starts at: the last section
+/// of `tests/role-corpus/RESULTS.md`, which the corpus baseline keeps when it
+/// rewrites the section before it.
+pub const NESTED_HEADING: &str = "# Nested baseline";
 
 /// The place column in an answer's key.
 const POSITION: &str = "position";
@@ -237,12 +244,16 @@ pub fn score_nested(
         false_neg: missed_tables.len(),
     };
 
-    // Kept columns: retained unless an extraction consumes them.
+    // Kept columns: retained unless an extraction the key does not expect
+    // consumes them. A key may keep a struct and expect a table from a path
+    // beneath it (a kept `bottle`, and a table from `bottle.stable.files`).
+    let matched_names: BTreeSet<&str> = matched.iter().map(|(_, p)| p.name).collect();
     let consumed = |table: &str, column: &str| {
         let table = table.to_lowercase();
         let below = format!("{column}.");
         proposed.iter().any(|p| {
-            p.extraction.parent.to_lowercase() == table
+            !matched_names.contains(p.name)
+                && p.extraction.parent.to_lowercase() == table
                 && p.extraction
                     .paths
                     .iter()
@@ -679,6 +690,46 @@ mod tests {
         );
         assert_eq!(r.over_split, ["orders.tags"]);
         assert_eq!(r.kept_retained, (0, 1));
+    }
+
+    #[test]
+    fn an_expected_table_beneath_a_kept_struct_is_not_over_split() {
+        // The key keeps `shipping` as a struct and expects a table from
+        // `shipping.parcels` beneath it: proposing that table matches and
+        // retains `shipping`. Another table from beneath it is over-split.
+        let mut k = key();
+        k.kept_nested.push(KeptNested {
+            table: "orders".into(),
+            column: "shipping".into(),
+            kept_as: KeptAs::Struct,
+            why: "a named group".into(),
+        });
+        k.tables.insert(
+            "order_parcels".into(),
+            key_table(
+                Some(("orders", &["shipping.parcels"])),
+                &["order_id", "position"],
+                &[],
+            ),
+        );
+        let m = model(&[("order_items", Role::Bridge)], ITEM_EDGES);
+        let parcels = derived(extraction(
+            "orders_parcels",
+            &["shipping.parcels"],
+            &["order_id", "position"],
+        ));
+        let r = score_nested(&run(vec![items(), parcels.clone()]), &m, &k, &roles());
+        assert!(r.over_split.is_empty(), "{:?}", r.over_split);
+        assert_eq!(r.kept_retained, (2, 2));
+
+        let stops = derived(extraction(
+            "orders_stops",
+            &["shipping.stops"],
+            &["order_id", "position"],
+        ));
+        let r = score_nested(&run(vec![items(), parcels, stops]), &m, &k, &roles());
+        assert_eq!(r.over_split, ["orders.shipping"]);
+        assert_eq!(r.extra_tables, ["orders_stops"]);
     }
 
     #[test]

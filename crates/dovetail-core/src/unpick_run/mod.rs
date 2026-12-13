@@ -10,7 +10,7 @@
 //! A second round looks inside the tables the first made, up to
 //! [`UNPICK_ROUNDS`].
 //!
-//! Before proposing, a table of a few rows holding one long list, map or
+//! Before proposing, a table of one row holding one long list, map or
 //! struct of values is an envelope: it is replaced under its own name by those
 //! elements as rows, with the rest of the table folded onto every row as one
 //! struct column, [`HEADER_COLUMN`].

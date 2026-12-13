@@ -1,4 +1,4 @@
-//! Envelopes: a table of a few rows holding one long list, map or struct of
+//! Envelopes: a table of one row holding one long list, map or struct of
 //! values, unwrapped into those elements as rows.
 
 use std::collections::{BTreeMap, BTreeSet};
