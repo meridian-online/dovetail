@@ -36,7 +36,7 @@ fn evidence_columns() -> Vec<(&'static str, String)> {
         ("distinct_elements", "BIGINT"),
         ("fixed", "BIGINT"),
         ("top_key_share", "DOUBLE"),
-        ("value_kinds", "BIGINT"),
+        ("value_kinds", "VARCHAR[]"),
         ("few_aligned_rows", "BIGINT"),
         ("apart_from", "VARCHAR[]"),
     ]);
@@ -157,7 +157,13 @@ fn row_literals(r: &NestedColumnEvidence) -> Vec<String> {
                     l.top_key_share
                         .map_or_else(|| "NULL".to_string(), lit::float),
                 ),
-                ("value_kinds", lit::opt_int(l.value_kinds)),
+                (
+                    "value_kinds",
+                    l.value_kinds.as_ref().map_or_else(
+                        || "NULL".to_string(),
+                        |k| lit::list(k.iter().map(|k| lit::text(k))),
+                    ),
+                ),
                 ("few_aligned_rows", lit::opt_int(l.few_aligned_rows)),
                 (
                     "apart_from",

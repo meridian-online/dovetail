@@ -179,25 +179,30 @@ pub(super) fn key_rank(table: &str, column: &str) -> u8 {
     }
 }
 
-/// Words ending in `s` that are singular, kept small and general: English
-/// and computing words whose `-us`, `-os` or `-is` is part of the word. The
-/// rules of [`singular`] handle `-ss`, `-sis`, `-xis` and `-ous` without it.
+/// Singular words of four letters or more that [`singular`]'s rules would
+/// strip: English and computing words whose final `s` (`-us`, `-os`, `-es`,
+/// `-ns`, `-ws`, `-as`) is part of the word. Kept small and general; the
+/// rules leave short words and `-is`, `-ss` and `-ous` endings alone without
+/// it.
 pub const SINGULAR_WORDS: &[&str] = &[
-    "bonus", "campus", "census", "chaos", "corpus", "focus", "ios", "kudos", "macos", "nexus",
-    "radius", "status", "virus",
+    "bonus", "cactus", "campus", "canvas", "census", "chaos", "corpus", "ethos", "focus", "genus",
+    "kudos", "lens", "macos", "news", "nexus", "radius", "series", "species", "status", "virus",
 ];
 
 /// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
 /// `formulae` → `formula`, `files` → `file`, `photos` → `photo`, `skus` →
 /// `sku`, `line_items` → `line_item`. The last `_`-separated word is left as
-/// it is when it ends in `ss` (`address`), `sis` or `xis` (`analysis`,
-/// `axis`) or `ous` (`various`), or is one of [`SINGULAR_WORDS`] (`status`,
-/// `macos`). Joins do not hang on this rule: [`is_real_pointer`] and the
-/// parent key's rank also compare a word with its `s` stripped.
+/// it is when it has three letters or fewer (`os`, `gas`, `ids`), ends in
+/// `is` (`analysis`, `tennis`), `ss` (`address`) or `ous` (`various`), or is
+/// one of [`SINGULAR_WORDS`] (`status`, `macos`). The cost is plurals in
+/// `-is` (`taxis`, `apis`) keeping their `s` in names. Joins do not hang on
+/// this rule: [`is_real_pointer`] and the parent key's rank also compare a
+/// word with its `s` stripped.
 pub fn singular(word: &str) -> String {
     let last = word.rsplit('_').next().unwrap_or(word).to_ascii_lowercase();
-    let kept = SINGULAR_WORDS.contains(&last.as_str())
-        || ["ss", "sis", "xis", "ous"]
+    let kept = last.len() <= 3
+        || SINGULAR_WORDS.contains(&last.as_str())
+        || ["is", "ss", "ous"]
             .iter()
             .any(|ending| last.ends_with(ending));
     if kept {
@@ -285,17 +290,32 @@ mod tests {
 
     #[test]
     fn singular_leaves_true_singulars_alone() {
-        // Words whose -os, -us or -is is part of the word, not a plural.
+        // Short words, -is, -ss and -ous endings, and the general list.
         for word in [
+            "os",
+            "us",
+            "is",
+            "ios",
+            "gas",
+            "bus",
             "macos",
             "uses_from_macos",
             "status",
             "address",
             "analysis",
             "axis",
+            "tennis",
+            "iris",
             "census",
             "various",
-            "ios",
+            "cactus",
+            "genus",
+            "ethos",
+            "lens",
+            "news",
+            "series",
+            "species",
+            "canvas",
         ] {
             assert_eq!(singular(word), word, "{word}");
         }
@@ -303,10 +323,7 @@ mod tests {
         assert_eq!(singular("orders"), "order");
         assert_eq!(singular("boxes"), "box");
         assert_eq!(singular("categories"), "category");
-        // An ending after a stem with no vowel is a plural of an initialism.
-        assert_eq!(singular("related_skus"), "related_sku");
-        assert_eq!(singular("cpus"), "cpu");
-        // Plurals in -os, -us and -is lose their s by default.
+        // Plurals in -os and -us lose their s by default.
         for (plural, one) in [
             ("photos", "photo"),
             ("videos", "video"),
@@ -314,11 +331,14 @@ mod tests {
             ("ratios", "ratio"),
             ("scenarios", "scenario"),
             ("menus", "menu"),
-            ("uris", "uri"),
-            ("apis", "api"),
-            ("emojis", "emoji"),
+            ("related_skus", "related_sku"),
+            ("cpus", "cpu"),
         ] {
             assert_eq!(singular(plural), one, "{plural}");
+        }
+        // The cost: plurals in -is keep their s.
+        for word in ["taxis", "apis", "uris", "emojis"] {
+            assert_eq!(singular(word), word, "{word}");
         }
     }
 

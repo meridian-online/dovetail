@@ -159,11 +159,10 @@ fn parallel_and_sibling_lists() {
     }
 }
 
-/// The parallel group of list `a`, and the rows it was aligned on when they
-/// were too few to rule out chance, in a table whose first `both` rows fill
-/// lists `a` and `b` with equal lengths of one or two, and whose next
-/// `only_a` rows fill `a` alone.
-fn parallel_group_of(both: i64, only_a: i64) -> (Vec<String>, Option<i64>) {
+/// The parallel group of list `a` in a table whose first `both` rows fill
+/// lists `a` and `b` with equal lengths and whose next `only_a` rows fill
+/// `a` alone.
+fn parallel_group_of(both: i64, only_a: i64) -> Vec<String> {
     let ev = by_path(&run(&format!(
         "CREATE TABLE t AS SELECT
              i AS id,
@@ -172,11 +171,7 @@ fn parallel_group_of(both: i64, only_a: i64) -> (Vec<String>, Option<i64>) {
          FROM range({}) r(i);",
         both + only_a
     )));
-    let a = &ev["t.a"];
-    (
-        a.parallel_group.clone(),
-        a.lengths.as_ref().unwrap().few_aligned_rows,
-    )
+    ev["t.a"].parallel_group.clone()
 }
 
 #[test]
@@ -184,25 +179,20 @@ fn lists_filled_together_on_enough_rows_are_parallel() {
     let pair = vec!["a".to_string(), "b".to_string()];
     let rows = PARALLEL_MIN_COFILLED_ROWS;
     // Always filled together, on just enough rows.
-    assert_eq!(parallel_group_of(rows, 0), (pair.clone(), None));
+    assert_eq!(parallel_group_of(rows, 0), pair);
     // Filled together on enough rows, with one more filling only one list.
-    assert_eq!(parallel_group_of(rows, 1), (pair.clone(), None));
-    // One row fewer, with lengths of one or two (chance agreement a row of
-    // a half, a sixteenth over four rows): aligned only on few rows, left to
-    // the proposer.
-    assert_eq!(
-        parallel_group_of(rows - 1, 1),
-        (pair.clone(), Some(rows - 1))
-    );
-    assert_eq!(
-        parallel_group_of(rows - 1, 0),
-        (pair.clone(), Some(rows - 1))
-    );
+    assert_eq!(parallel_group_of(rows, 1), pair);
+    // One row fewer filling both is too few to show their lengths agree by
+    // more than chance, when more rows than that fill either.
+    assert!(parallel_group_of(rows - 1, 1).is_empty());
+    // A table with fewer rows filling either list than the least asks every
+    // one of them to fill both.
+    assert_eq!(parallel_group_of(rows - 1, 0), pair);
     // Filled together on exactly the least share of the rows filling either.
     let alone = (rows as f64 * (1.0 / PARALLEL_MIN_COFILLED_SHARE - 1.0)).round() as i64;
-    assert_eq!(parallel_group_of(rows, alone), (pair, None));
+    assert_eq!(parallel_group_of(rows, alone), pair);
     // One more row filling only one list takes them under it.
-    assert!(parallel_group_of(rows, alone + 1).0.is_empty());
+    assert!(parallel_group_of(rows, alone + 1).is_empty());
 }
 
 /// Two lists with the given lengths, filled together on every row; `keys`
@@ -277,9 +267,46 @@ fn four_rows_align_when_chance_is_ruled_out_or_a_list_is_a_table() {
     );
     let (_, kind, _) = zipped(&equal_lists(&[2, 3, 2, 3], true));
     assert_eq!(kind, Some(ExtractKind::ZippedArrays));
-    // Every list one long: agreement is certain, so it shows nothing.
-    let (_, kind, _) = zipped(&equal_lists(&[1, 1, 1, 1], true));
+    // Every list three long: agreement is certain, so chance is not ruled
+    // out and the rows are left to the anchor rule.
+    let s = session(&equal_lists(&[3, 3, 3, 3], false));
+    let keys = table_keys(&s).unwrap();
+    let rows = nested_evidence(&s, &keys).unwrap();
+    let ev = by_path(&rows);
+    assert_eq!(ev["t.b"].parallel_group, ["a", "b"]);
+    assert_eq!(
+        ev["t.b"].lengths.as_ref().unwrap().few_aligned_rows,
+        Some(4)
+    );
+    let (_, kind, evidence) = zipped(&equal_lists(&[3, 3, 3, 3], false));
     assert_ne!(kind, Some(ExtractKind::ZippedArrays));
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e.contains("which chance could explain")),
+        "{evidence:?}"
+    );
+}
+
+#[test]
+fn a_bag_of_codes_beside_a_table_needs_every_row_filled_by_both() {
+    // A list of keys on three rows; a bag of codes of the same lengths on
+    // two of them. Two of three is half the rows, but below the minimum
+    // every row filling either must fill both, so the bag is never zipped.
+    let sql = "CREATE TABLE k AS SELECT 'k' || i AS code FROM range(10) r(i);
+         CREATE TABLE t AS SELECT * FROM (VALUES
+             (0, ['k1'], ['x']),
+             (1, ['k2'], ['y']),
+             (2, ['k3'], NULL)) v(id, a, b);";
+    let (group, kind, evidence) = zipped(sql);
+    assert!(group.is_empty());
+    assert_ne!(kind, Some(ExtractKind::ZippedArrays));
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e.contains("too few rows fill both")),
+        "{evidence:?}"
+    );
 }
 
 #[test]
@@ -382,12 +409,21 @@ fn a_json_map_counts_the_kinds_of_its_values() {
                   'retries': CAST(CAST(i AS VARCHAR) AS JSON),
                   'ratio': CAST('0.5' AS JSON)} AS mixed,
              MAP {'linux': CAST('{"url": "u"}' AS JSON),
-                  'macos': CAST('{"url": "v", "size": 2}' AS JSON)} AS uniform
+                  'macos': CAST('{"url": "v", "size": 2}' AS JSON)} AS uniform,
+             MAP {'linux': CAST('{"url": "u"}' AS JSON),
+                  'macos': CAST('null' AS JSON)} AS nulls,
+             MAP {'user_agent': CAST(CAST('"ua"' AS JSON) AS VARIANT),
+                  'cookies': CAST(CAST('{"a": 1}' AS JSON) AS VARIANT),
+                  'retries': CAST(i AS VARIANT)} AS variant
          FROM range(5) r(i);"#));
-    let kinds = |p: &str| ev[p].lengths.as_ref().unwrap().value_kinds;
+    let kinds = |p: &str| ev[p].lengths.clone().unwrap().value_kinds.unwrap();
     // Text, object and number (integer and decimal are one kind).
-    assert_eq!(kinds("t.mixed"), Some(3));
-    assert_eq!(kinds("t.uniform"), Some(1));
+    assert_eq!(kinds("t.mixed"), ["NUMBER", "OBJECT", "TEXT"]);
+    assert_eq!(kinds("t.uniform"), ["OBJECT"]);
+    // A JSON null is no kind.
+    assert_eq!(kinds("t.nulls"), ["OBJECT"]);
+    // VARIANT values are counted the same way.
+    assert_eq!(kinds("t.variant"), ["NUMBER", "OBJECT", "TEXT"]);
 }
 
 #[test]

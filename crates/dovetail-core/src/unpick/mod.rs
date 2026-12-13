@@ -596,7 +596,8 @@ fn score_map(s: &mut Scored, cx: &Context) {
 ///
 /// - `JSON` or `VARIANT` values of more than one kind (text, object, array,
 ///   number) are the measured evidence of a bag: settings vary in shape,
-///   data keyed by name does not;
+///   data keyed by name does not; values all text are judged as text values
+///   are, and values all of one other kind are no bag;
 /// - text values are a judgement: settings and translations (`{"en": ...,
 ///   "fr": ...}`) look alike, and keeping is the cheaper error, so the map is
 ///   kept and the sentence says it is a likely bag the explorer may overrule;
@@ -618,16 +619,21 @@ fn option_bag(ev: &NestedColumnEvidence, lengths: &Lengths, value: &str) -> Opti
         percent(top),
         lengths.median
     );
-    match parse_type(value).ok()? {
-        NestedType::Json | NestedType::Variant => {
-            let kinds = lengths.value_kinds.filter(|&k| k > 1)?;
-            Some(format!(
-                "a bag of options: values of {kinds} kinds, {measures}"
-            ))
-        }
-        NestedType::Scalar(t) if type_family(&t) == "text" => Some(format!(
+    let text = || {
+        format!(
             "kept as a likely bag of options: text values, {measures}; settings and translations look alike, so overrule it if its keys are data"
-        )),
+        )
+    };
+    match parse_type(value).ok()? {
+        NestedType::Json | NestedType::Variant => match lengths.value_kinds.as_deref()? {
+            [only] if only == "TEXT" => Some(text()),
+            kinds if kinds.len() > 1 => Some(format!(
+                "a bag of options: values of {} kinds, {measures}",
+                kinds.len()
+            )),
+            _ => None,
+        },
+        NestedType::Scalar(t) if type_family(&t) == "text" => Some(text()),
         _ => None,
     }
 }
@@ -1369,8 +1375,9 @@ mod tests {
         assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::MapKeys);
     }
 
-    fn with_kinds(mut r: NestedColumnEvidence, kinds: i64) -> NestedColumnEvidence {
-        r.lengths.as_mut().unwrap().value_kinds = Some(kinds);
+    fn with_kinds(mut r: NestedColumnEvidence, kinds: &[&str]) -> NestedColumnEvidence {
+        r.lengths.as_mut().unwrap().value_kinds =
+            Some(kinds.iter().map(|k| k.to_string()).collect());
         r
     }
 
@@ -1378,8 +1385,14 @@ mod tests {
     fn a_small_bag_of_options_stays_a_map() {
         // Download options: seven keys, the commonest on most rows, two a
         // row, values of mixed kinds (text and objects).
-        option_bag_kept(&one(with_kinds(keyed_map("JSON", 7, 0.85, 2.0), 2)));
-        option_bag_kept(&one(with_kinds(keyed_map("VARIANT", 7, 0.85, 2.0), 3)));
+        option_bag_kept(&one(with_kinds(
+            keyed_map("JSON", 7, 0.85, 2.0),
+            &["OBJECT", "TEXT"],
+        )));
+        option_bag_kept(&one(with_kinds(
+            keyed_map("VARIANT", 7, 0.85, 2.0),
+            &["ARRAY", "NUMBER", "TEXT"],
+        )));
         // Environment variables: text values, one setting most rows carry.
         // Kept, but as a judgement the explorer may overrule.
         let d = one(keyed_map("VARCHAR", 38, 0.55, 1.0));
@@ -1389,12 +1402,24 @@ mod tests {
             "{:?}",
             d.evidence
         );
+        // The same text values typed JSON are judged the same way.
+        for value in ["JSON", "VARIANT"] {
+            let d = one(with_kinds(keyed_map(value, 38, 0.55, 1.0), &["TEXT"]));
+            option_bag_kept(&d);
+            assert!(
+                d.evidence[0].starts_with("kept as a likely bag of options"),
+                "{:?}",
+                d.evidence
+            );
+        }
     }
 
     #[test]
     fn a_map_of_values_of_one_kind_is_no_bag_of_options() {
-        // The same size and recurrence, but every value an object.
-        map_extracted(&one(with_kinds(keyed_map("JSON", 7, 0.85, 2.0), 1)));
+        // The same size and recurrence, but every value an object, or a number.
+        for kind in ["OBJECT", "NUMBER"] {
+            map_extracted(&one(with_kinds(keyed_map("JSON", 7, 0.85, 2.0), &[kind])));
+        }
         // A JSON map whose kinds were not measured is not guarded.
         map_extracted(&one(keyed_map("JSON", 7, 0.85, 2.0)));
         // Counts per date, weights and flags by key are data.
@@ -1414,7 +1439,7 @@ mod tests {
 
     #[test]
     fn a_map_whose_keys_point_at_a_table_is_no_bag_of_options() {
-        let mut r = with_kinds(keyed_map("JSON", 7, 0.85, 2.0), 2);
+        let mut r = with_kinds(keyed_map("JSON", 7, 0.85, 2.0), &["OBJECT", "TEXT"]);
         r.key_overlaps = vec![overlap("languages", "code", 1.0)];
         map_extracted(&one(r));
         let mut r = keyed_map("VARCHAR", 7, 0.85, 2.0);

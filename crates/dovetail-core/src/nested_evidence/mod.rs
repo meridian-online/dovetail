@@ -37,15 +37,19 @@ pub const ELEMENT_SAMPLE: u64 = 100_000;
 /// The share of rows on which sibling lists must have one length to be
 /// parallel.
 pub const PARALLEL_MIN_AGREEMENT: f64 = 0.98;
+/// Tolerance for comparing measured shares and probabilities with a bound.
+const EPS: f64 = 1e-9;
+
 /// The fewest rows filling both of two sibling lists before their lengths can
 /// count as agreeing. A row filling one list says nothing of alignment, and
 /// short lists agree by chance: two lists of one or two elements match on a
 /// row about half the time, so five rows agreeing by chance alone happens
 /// about once in thirty-two (0.5^5). Fewer rows align two lists only when
-/// chance agreement is ruled out from the lengths seen (see
-/// [`chance_ruled_out`]), or, on at least two rows, when a list of the group
-/// makes a table alone (the proposer's call, from
-/// [`Lengths::few_aligned_rows`]). One row never aligns.
+/// every row filling either fills both, and then only when chance agreement
+/// is ruled out from the lengths seen (see [`chance_ruled_out`]), or, on at
+/// least two rows, when a list of the group makes a table alone (the
+/// proposer's call, from [`Lengths::few_aligned_rows`]). One row never
+/// aligns.
 pub const PARALLEL_MIN_COFILLED_ROWS: i64 = 5;
 /// The least share of the rows filling either of two sibling lists that must
 /// fill both. Lists storing one list of records column by column are filled
@@ -152,10 +156,11 @@ pub struct Lengths {
     /// counted over every row, never a sample: near 1 when every row sets one
     /// key, low when each row's keys are its own values. `None` for a list.
     pub top_key_share: Option<f64>,
-    /// For a map of `JSON` or `VARIANT` values, how many kinds of value its
-    /// non-null values hold (object, array, text, number, boolean), counted
-    /// over every row. `None` for a list and for a map of any other values.
-    pub value_kinds: Option<i64>,
+    /// For a map of `JSON` or `VARIANT` values, the kinds of value its values
+    /// hold, sorted, counted over every row: `ARRAY`, `BOOLEAN`, `NUMBER`,
+    /// `OBJECT` or `TEXT`. SQL and JSON nulls are no kind. `None` for a list
+    /// and for a map of any other values.
+    pub value_kinds: Option<Vec<String>>,
     /// For a list that joined its parallel group on fewer than
     /// [`PARALLEL_MIN_COFILLED_ROWS`] rows filling both, with chance agreement
     /// not ruled out: the fewest such rows. A group holding such a list zips
@@ -492,19 +497,26 @@ impl PairCounts {
 
     /// How aligned the lists are, given `chance`, the probability that two
     /// independent lists with the lengths seen on the rows filling both agree
-    /// on one row. Aligned when their lengths agree, at least
-    /// [`PARALLEL_MIN_COFILLED_SHARE`] of the rows filling either fill both,
-    /// and either at least [`PARALLEL_MIN_COFILLED_ROWS`] rows fill both or
-    /// [`chance_ruled_out`]; on two or more rows otherwise, [`Alignment::Few`].
+    /// on one row. Their lengths must agree. Aligned when at least
+    /// [`PARALLEL_MIN_COFILLED_ROWS`] rows fill both and they are at least
+    /// [`PARALLEL_MIN_COFILLED_SHARE`] of the rows filling either. Below that,
+    /// every row filling either must fill both: then aligned when
+    /// [`chance_ruled_out`], and otherwise, on two or more rows,
+    /// [`Alignment::Few`].
     fn alignment(&self, chance: f64) -> Alignment {
         if !self.agree() {
             return Alignment::None;
         }
         let together = share(self.cofilled, self.either) >= PARALLEL_MIN_COFILLED_SHARE;
-        let enough = self.cofilled >= PARALLEL_MIN_COFILLED_ROWS;
-        if together && (enough || chance_ruled_out(chance, self.cofilled)) {
+        if together && self.cofilled >= PARALLEL_MIN_COFILLED_ROWS {
+            return Alignment::Full;
+        }
+        // Below the minimum, every row filling either list must fill both.
+        if self.cofilled < self.either {
+            Alignment::Apart
+        } else if chance_ruled_out(chance, self.cofilled) {
             Alignment::Full
-        } else if together && self.cofilled >= 2 {
+        } else if self.cofilled >= 2 {
             Alignment::Few
         } else {
             Alignment::Apart
@@ -515,10 +527,10 @@ impl PairCounts {
 /// Whether agreement on `rows` rows, each agreeing by chance with probability
 /// `chance`, is unlikely to be chance: `chance^rows` at most the
 /// `0.5^PARALLEL_MIN_COFILLED_ROWS` the constant's reasoning accepts. One row
-/// never qualifies: its lengths are the only ones seen, so `chance` is 1.
+/// never qualifies: its lengths are the only ones seen, so they show nothing.
 pub fn chance_ruled_out(chance: f64, rows: i64) -> bool {
     let bound = 0.5_f64.powi(PARALLEL_MIN_COFILLED_ROWS as i32);
-    rows >= 1 && chance.powi(rows as i32) <= bound + 1e-12
+    rows >= 2 && chance.powi(rows as i32) <= bound + EPS
 }
 
 /// A table's rows, what each path counted, and how each pair of sibling
@@ -831,7 +843,7 @@ impl Measurer<'_> {
         table: &str,
         p: &Probe,
         value: &NestedType,
-    ) -> Result<(i64, Option<i64>), EvidenceError> {
+    ) -> Result<(i64, Option<Vec<String>>), EvidenceError> {
         let from = from_sql(table);
         let top: i64 = self.conn.query_row(
             &format!(
@@ -847,17 +859,22 @@ impl Measurer<'_> {
         if !matches!(value, NestedType::Json | NestedType::Variant) {
             return Ok((top, None));
         }
-        let kinds: i64 = self.conn.query_row(
-            &format!(
-                "SELECT count(DISTINCT CASE WHEN k IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN 'NUMBER' ELSE k END)
-                 FROM (SELECT json_type(CAST(v AS JSON)) AS k FROM
-                          (SELECT unnest(map_values({})) AS v FROM {from})
-                       WHERE v IS NOT NULL)",
-                p.expr
-            ),
-            [],
-            |r| r.get(0),
-        )?;
+        let sql = format!(
+            "SELECT DISTINCT CASE
+                    WHEN k IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN 'NUMBER'
+                    WHEN k = 'VARCHAR' THEN 'TEXT'
+                    ELSE k END AS kind
+             FROM (SELECT json_type(CAST(v AS JSON)) AS k FROM
+                      (SELECT unnest(map_values({})) AS v FROM {from})
+                   WHERE v IS NOT NULL)
+             WHERE k <> 'NULL'
+             ORDER BY kind",
+            p.expr
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let kinds = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
         Ok((top, Some(kinds)))
     }
 
@@ -1295,6 +1312,53 @@ use write::write_nested_evidence;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The rule before chance and the anchor: lengths agree, at least
+    /// `min(5, either)` rows fill both, and they are at least half the rows
+    /// filling either.
+    fn every_row_rule(cofilled: i64, either: i64) -> bool {
+        cofilled >= PARALLEL_MIN_COFILLED_ROWS.min(either)
+            && share(cofilled, either) >= PARALLEL_MIN_COFILLED_SHARE
+    }
+
+    fn pair(cofilled: i64, either: i64) -> PairCounts {
+        PairCounts {
+            compared: either,
+            agree: either,
+            cofilled,
+            either,
+        }
+    }
+
+    #[test]
+    fn alignment_is_never_looser_than_every_row_filling_both() {
+        for cofilled in 1..=5 {
+            for either in cofilled..=8 {
+                for chance in [0.0, 0.25, 0.5, 1.0] {
+                    let now = pair(cofilled, either).alignment(chance);
+                    if matches!(now, Alignment::Full | Alignment::Few) {
+                        assert!(
+                            every_row_rule(cofilled, either),
+                            "({cofilled}, {either}) at chance {chance}: {now:?}"
+                        );
+                    }
+                }
+            }
+        }
+        // One row never aligns, whatever the lengths.
+        assert_eq!(pair(1, 1).alignment(0.0), Alignment::Apart);
+        assert_eq!(pair(1, 1).alignment(1.0), Alignment::Apart);
+        // Two of three rows, even beside a table: apart.
+        assert_eq!(pair(2, 3).alignment(1.0), Alignment::Apart);
+        assert_eq!(pair(4, 5).alignment(0.0), Alignment::Apart);
+        // Every row filling both, below the minimum.
+        assert_eq!(pair(4, 4).alignment(0.25), Alignment::Full);
+        assert_eq!(pair(4, 4).alignment(0.5), Alignment::Few);
+        assert_eq!(pair(2, 2).alignment(1.0), Alignment::Few);
+        // Enough rows: as before.
+        assert_eq!(pair(5, 8).alignment(1.0), Alignment::Full);
+        assert_eq!(pair(5, 11).alignment(0.0), Alignment::Apart);
+    }
 
     fn fields(names: &[&str]) -> Vec<(String, NestedType)> {
         names
