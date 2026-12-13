@@ -31,7 +31,8 @@
 //! the probe's columns, and the header and the report say the table may hold
 //! more, and that a column's type may differ. The VARIANT read pins only the
 //! union column, as `JSON`, in a second read of the file joined by position,
-//! so its other columns infer over the whole file too. A probe that cannot
+//! so its other columns infer over the whole file too; that load sets
+//! `preserve_insertion_order = true` first, and its header says so. A probe that cannot
 //! read every row it reads tries again with `ignore_errors = true`, drops the
 //! all-NULL rows that leaves, and says so; the load never ignores errors. The
 //! probe never installs or autoloads an extension. XML is held: [`land`] refuses it
@@ -173,9 +174,17 @@ fn notes(steps: &[LandingStep], skipped: bool) -> Vec<String> {
     let mut out = vec![format!(
         "the descriptor lists the columns DuckDB found in the first {PROBE_ROWS} rows; the load infers over and reads every row, so the table may hold columns or fields the descriptor does not list, and a column's type may differ from the descriptor's"
     )];
+    if steps
+        .iter()
+        .any(|s| matches!(s, LandingStep::Variant { .. }))
+    {
+        out.push(
+            "the file is read twice, once inferring every column and once taking the union columns as JSON, and each payload is joined to its row by position, with preserve_insertion_order set so both reads keep the file's order".to_string(),
+        );
+    }
     if skipped {
         out.push(
-            "some rows DuckDB read while probing could not be read with the types it inferred, so the probe skipped them; the load never skips a row, and stops on any it still cannot read".to_string(),
+            format!("while probing, DuckDB met rows that did not fit the shape of the first {PROBE_ROWS} rows or could not be parsed, and the probe skipped them; the load skips no row, infers over the whole file, and stops only on a row that cannot be parsed"),
         );
     }
     out
@@ -223,11 +232,12 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
     match land_as(path, table, kind, false) {
         // A row the reader cannot read stops the strict probe. Probe again
         // skipping such rows, and say so; the load never skips them.
-        // A lenient probe that finds nothing to land leaves the strict error
-        // standing, so survey can say the probe could not read the file.
+        // A lenient probe that finds the file flat leaves it to the detector
+        // as before; only when it fails too does the strict error stand, so
+        // survey can say the probe could not read the file.
         Err(strict @ LandingError::Duckdb(_)) if kind.is_json() => {
             match land_as(path, table, kind, true) {
-                Ok(None) | Err(_) => Err(strict),
+                Err(_) => Err(strict),
                 landed => landed,
             }
         }
@@ -560,7 +570,10 @@ impl Probe {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_, _>>()?;
         // A row a lenient read could not read comes back NULL in every
-        // column; it is no row of the file, so it does not count.
+        // column; it is no row of the file, so it does not count. A real
+        // empty object (`{}`) reads the same and is dropped with them: DuckDB
+        // gives no cheap way to tell the two apart, and an empty row carries
+        // nothing the probe measures but NULL shares.
         if plan.read.lenient && !rows.is_empty() {
             let all_null: Vec<String> = rows
                 .iter()
@@ -888,7 +901,9 @@ impl Probe {
                 };
                 populated += filled;
                 explained += most;
-                if filled > 0 {
+                // A kind owns a field only when it populates it; what rows
+                // without a kind populate stays in the denominator alone.
+                if most > 0 {
                     owners.insert(owner);
                 }
             }
@@ -1021,6 +1036,9 @@ fn render_sql(
         sql.push_str(&format!("-- note: {note}\n"));
     }
     sql.push('\n');
+    if !plan.variants.is_empty() {
+        sql.push_str("SET preserve_insertion_order = true;\n");
+    }
     sql.push_str(&format!(
         "CREATE OR REPLACE TABLE {} AS\n{};\n",
         quote(table),
@@ -1110,5 +1128,31 @@ mod tests {
         );
         plan.read.kind = Kind::Parquet;
         assert_eq!(plan.read.call(Mode::Load), "read_parquet('it''s.json')");
+    }
+
+    /// A field populated only in rows without a kind gives no kind a second
+    /// shape: one kind's struct beside it is not a union.
+    #[test]
+    fn rows_without_a_kind_own_no_field() {
+        let probe = Probe::open().unwrap();
+        probe
+            .conn
+            .execute_batch(
+                "CREATE TEMP TABLE probe AS
+                 SELECT 'a' AS kind, {'x': NULL::INTEGER, 'y': NULL::INTEGER} AS s FROM range(20)
+                 UNION ALL
+                 SELECT 'b', {'x': 1, 'y': NULL::INTEGER} FROM range(20)
+                 UNION ALL
+                 SELECT NULL, {'x': NULL::INTEGER, 'y': 1};",
+            )
+            .unwrap();
+        let kind = "kind".to_string();
+        let exprs = ["x", "y"].map(|f| format!("struct_extract(\"s\", '{f}')"));
+        assert_eq!(
+            probe
+                .best_discriminator(&[&kind], &exprs, 41, false)
+                .unwrap(),
+            None
+        );
     }
 }

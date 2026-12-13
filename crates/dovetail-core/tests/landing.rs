@@ -8,7 +8,7 @@
 use std::path::{Path, PathBuf};
 
 use dovetail_core::datapackage::assemble;
-use dovetail_core::emit::DuplicatePolicy;
+use dovetail_core::emit::{emit_sql, DuplicatePolicy};
 use dovetail_core::eval::load_corpus;
 use dovetail_core::landing::{land, Landing, LandingError, LandingStep};
 use dovetail_core::survey::{survey_file, Outcome};
@@ -679,6 +679,18 @@ fn a_late_struct_field_beside_a_variant_payload_is_loaded() {
     assert!(
         landing
             .sql
+            .contains("\nSET preserve_insertion_order = true;\nCREATE OR REPLACE TABLE"),
+        "{}",
+        landing.sql
+    );
+    assert!(
+        landing.sql.contains("joined to its row by position"),
+        "{}",
+        landing.sql
+    );
+    assert!(
+        landing
+            .sql
             .contains("a column's type may differ from the descriptor's"),
         "{}",
         landing.sql
@@ -724,7 +736,7 @@ fn a_malformed_row_in_the_probed_sample_is_noted() {
     assert!(
         landing
             .sql
-            .contains("-- note: some rows DuckDB read while probing could not be read"),
+            .contains("-- note: while probing, DuckDB met rows that did not fit"),
         "{}",
         landing.sql
     );
@@ -739,7 +751,7 @@ fn a_malformed_row_in_the_probed_sample_is_noted() {
     .unwrap();
     assert!(report
         .render()
-        .contains("  note: some rows DuckDB read while probing"));
+        .contains("  note: while probing, DuckDB met rows"));
 }
 
 /// Only a .json file that is one document opening with `{` is an envelope.
@@ -828,23 +840,81 @@ fn the_map_step_names_every_column_whose_shape_changed() {
 }
 
 /// When the probe cannot read a file, survey says so in one line and the
-/// detector's outcome is what it was.
+/// detector surveys it as it always has.
 #[test]
 fn a_file_the_probe_cannot_read_is_left_to_the_detector_with_a_note() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write(&dir, "broken.json", "{\"a\": 1,,}\n");
+    let path = write(&dir, "broken.parquet", "not a parquet file\n");
     let detector = ShapeHeuristicDetector::new();
     let report = survey_file(&path, &detector, DuplicatePolicy::default(), None, None).unwrap();
     assert!(report.landing.is_none());
     assert!(report.probe_error.is_some());
-    assert!(matches!(report.outcome, Outcome::SuggestConfirm { .. }));
     let rendered = report.render();
-    assert!(rendered.contains("probe could not read it"), "{rendered}");
     assert_eq!(
-        rendered.lines().filter(|l| l.contains("probe")).count(),
+        rendered
+            .lines()
+            .filter(|l| l.contains("probe could not read it"))
+            .count(),
         1,
         "{rendered}"
     );
+}
+
+/// A flat file the strict probe trips on, whose shape grows just past the
+/// probed rows or which holds a malformed line, is still flat to the lenient
+/// probe: survey reports it exactly as the detector does, with no landing line.
+#[test]
+fn a_flat_file_the_strict_probe_trips_on_is_the_detectors() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut grows = String::new();
+    for i in 0..10_000 {
+        grows.push_str(&format!("{{\"id\":{i},\"name\":\"n{i}\"}}\n"));
+    }
+    grows.push_str("{\"id\":10000,\"name\":\"n\",\"late\":1}\n");
+    let malformed = "{\"id\":1,\"name\":\"a\"}\n{\"id\": 2, \"name\":\n{\"id\":3,\"name\":\"c\"}\n";
+    let detector = ShapeHeuristicDetector::new();
+    for (name, text) in [
+        ("grows.ndjson", grows.as_str()),
+        ("malformed.ndjson", malformed),
+    ] {
+        let path = write(&dir, name, text);
+        assert!(land(&path, "t").unwrap().is_none(), "{name}");
+        let report = survey_file(&path, &detector, DuplicatePolicy::default(), None, None).unwrap();
+        assert!(
+            report.landing.is_none() && report.probe_error.is_none(),
+            "{name}"
+        );
+        let rendered = report.render();
+        assert!(!rendered.contains("landing:"), "{rendered}");
+        let Outcome::Emitted {
+            sql, descriptor, ..
+        } = &report.outcome
+        else {
+            panic!("{name} was not emitted");
+        };
+        let detection = detector.detect(&SampledInput::from_path(&path).unwrap());
+        let stem = path.file_stem().unwrap().to_str().unwrap();
+        let source = path.to_string_lossy();
+        assert_eq!(
+            sql,
+            &emit_sql(&detection, &source, stem, DuplicatePolicy::default()),
+            "{name}"
+        );
+        let expected = assemble(
+            &detection,
+            &path,
+            stem,
+            Some(&format!("{stem}.sql")),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(descriptor).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "{name}"
+        );
+    }
 }
 
 /// A Parquet column the detector does not sample is typed from the probe's
@@ -884,4 +954,79 @@ fn a_parquet_scalar_the_detector_does_not_sample_is_typed_from_the_probe() {
     assert!(email["x-dovetailSemanticType"].is_string(), "{email}");
     #[cfg(not(feature = "finetype-guided"))]
     assert!(email["x-dovetailSemanticType"].is_null(), "{email}");
+}
+
+/// Only the VARIANT load sets `preserve_insertion_order`.
+#[test]
+fn only_the_variant_load_sets_insertion_order() {
+    for name in [
+        "envelope.json",
+        "map-of-maps.json",
+        "places.json",
+        "places.geojson",
+        "nested.parquet",
+    ] {
+        let landing = landed(&nested(name), "t");
+        assert!(
+            !landing.sql.contains("preserve_insertion_order"),
+            "{name}: {}",
+            landing.sql
+        );
+    }
+    let events = landed(&nested("events.ndjson"), "events");
+    assert_eq!(
+        events
+            .sql
+            .matches("SET preserve_insertion_order = true;")
+            .count(),
+        1
+    );
+}
+
+/// A top-level column the detector's head sample leaves untyped (NULL in every
+/// row it reads) is typed from the probe's values by the detector's own
+/// typing. Without the classifier feature nothing is typed.
+#[test]
+fn a_column_the_detector_saw_but_could_not_type_is_typed_from_the_probe() {
+    #[cfg(feature = "finetype-guided")]
+    let detector = dovetail_core::FinetypeGuidedDetector::from_env();
+    #[cfg(not(feature = "finetype-guided"))]
+    let detector = ShapeHeuristicDetector::new();
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut text = String::new();
+    // Well past the detector's 64 KiB head before the first address.
+    for i in 0..3_000 {
+        text.push_str(&format!(
+            "{{\"id\":{i},\"contact\":null,\"s\":{{\"a\":{i}}}}}\n"
+        ));
+    }
+    for i in 3_000..3_100 {
+        text.push_str(&format!(
+            "{{\"id\":{i},\"contact\":\"person{i}@example.com\",\"s\":{{\"a\":{i}}}}}\n"
+        ));
+    }
+    let path = write(&dir, "contacts.ndjson", &text);
+
+    let seen = detector.detect(&SampledInput::from_path(&path).unwrap());
+    let contact = seen.columns.iter().find(|c| c.name == "contact").unwrap();
+    assert!(contact.semantic_type.is_none(), "the head holds no address");
+
+    let report = survey_file(&path, &detector, DuplicatePolicy::default(), None, None).unwrap();
+    assert!(report.landing.is_some());
+    let Outcome::Emitted { descriptor, .. } = &report.outcome else {
+        panic!("contacts was not emitted");
+    };
+    let json = serde_json::to_value(descriptor).unwrap();
+    let field = json["resources"][0]["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "contact")
+        .cloned()
+        .unwrap();
+    #[cfg(feature = "finetype-guided")]
+    assert!(field["x-dovetailSemanticType"].is_string(), "{field}");
+    #[cfg(not(feature = "finetype-guided"))]
+    assert!(field["x-dovetailSemanticType"].is_null(), "{field}");
 }
