@@ -124,7 +124,10 @@ pub(super) fn type_leaves(
         .collect();
     let mut out = BTreeMap::new();
     for (table, column) in wanted {
-        if bounded.contains(&(table.as_str(), column.as_str())) {
+        // A table at its cap types no more columns; nor does a bounded one.
+        if bounded.contains(&(table.as_str(), column.as_str()))
+            || typed.get(&table).is_some_and(|n| *n >= NESTED_LEAVES_MAX)
+        {
             continue;
         }
         let Some(ty) = columns
@@ -145,7 +148,7 @@ pub(super) fn type_leaves(
             }
             let n = typed.entry(table.clone()).or_default();
             if *n >= NESTED_LEAVES_MAX {
-                break;
+                break; // and the check above skips the table's later columns
             }
             *n += 1;
             let sql = leaf_sql(&relation, &column, &steps);

@@ -546,6 +546,136 @@ fn a_sampled_keyless_table_keeps_the_file_numbering() {
     );
 }
 
+fn source(name: &str) -> SourceTable {
+    SourceTable {
+        name: name.into(),
+        relation: name.into(),
+        source_file: None,
+        source_part: None,
+        fields: Vec::new(),
+    }
+}
+
+/// How many relations `memory.sample_rows` holds.
+fn sample_maps(s: &Session) -> i64 {
+    s.conn()
+        .query_row(
+            "SELECT count(*) FROM duckdb_tables() \
+             WHERE database_name = 'memory' AND schema_name = 'sample_rows'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+#[test]
+fn a_column_named_rowid_is_no_row_id() {
+    let dir = tempfile::tempdir().unwrap();
+    // `rowid` here is the explorer's own column, and it repeats.
+    let build = KEYLESS
+        .replace("i % 5 AS id,", "i % 5 AS id, i % 7 AS rowid,")
+        .replace("range(40)", "range(400)");
+    let path = file_db(dir.path(), "events.duckdb", &build);
+    let mut s = Session::attach_unpicked(&path, TypingRequest::Floor).unwrap();
+    apply(&mut s, &UnpickOptions::default()).unwrap();
+    // Copied and numbered once, not read by a rowid it does not have.
+    assert_eq!(bases(&s), ["events:BASE TABLE"]);
+    let conn = s.conn();
+    assert_eq!(
+        count(
+            conn,
+            &format!("SELECT DISTINCT parent_row FROM {}", src("events"))
+        ),
+        400
+    );
+    // Each child row still joins the row it came from.
+    let items: i64 = conn
+        .query_row("SELECT sum(1 + i % 3) FROM range(400) r(i)", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT * FROM {} c JOIN {} p USING (parent_row)
+                 WHERE CAST(substr(c.note, 2) AS INTEGER) % 7 = p.rowid",
+                src("events_items"),
+                src("events")
+            )
+        ),
+        items
+    );
+    // Sampled, it is drawn by the plain sample, with no map of places.
+    let s = Session::over(
+        &path,
+        &[source("events")],
+        Some(50),
+        SessionTyping::Request(TypingRequest::Floor),
+    )
+    .unwrap();
+    assert_eq!(sample_maps(&s), 0);
+}
+
+#[test]
+fn a_flat_sampled_session_is_sampled_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_db(
+        dir.path(),
+        "flat.duckdb",
+        "CREATE TABLE t AS SELECT i AS id, 'n' || i AS name FROM range(500) r(i);",
+    );
+    let s = Session::over(
+        &path,
+        &[source("t")],
+        Some(50),
+        SessionTyping::Request(TypingRequest::Floor),
+    )
+    .unwrap();
+    assert_eq!(sample_maps(&s), 0);
+    assert_eq!(count(s.conn(), &format!("SELECT * FROM {}", src("t"))), 50);
+}
+
+#[test]
+fn lineage_columns_stay_out_of_derived_sql() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = KEYLESS.replace(
+        "i % 5 AS id,",
+        "'f.json' AS __source_file, i AS __source_row, i % 5 AS id,",
+    );
+    let path = file_db(dir.path(), "events.duckdb", &build);
+    let mut s = Session::over(
+        &path,
+        &[source("events")],
+        None,
+        SessionTyping::Request(TypingRequest::Floor),
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let file = read_only(&path);
+    for d in &run.derived {
+        let sql = run.sql_for(&d.name, &|t| quote(t)).unwrap();
+        let session = src(&d.name);
+        assert_eq!(names(&file, &format!("({sql})")), names(s.conn(), &session));
+        assert!(!names(s.conn(), &session)
+            .iter()
+            .any(|c| c.starts_with("__source")));
+        assert_eq!(
+            fingerprint(&file, &sql),
+            fingerprint(s.conn(), &format!("SELECT * FROM {session}")),
+            "{}",
+            d.name
+        );
+        let full = s.full_relation(&d.name).unwrap().to_string();
+        assert_eq!(
+            names(s.conn(), &full),
+            names(s.conn(), &session),
+            "{}",
+            d.name
+        );
+    }
+}
+
 /// The no-rowid fallback: a session built in memory has no file table to
 /// number by, so its keyless parent is copied, numbered once.
 #[test]

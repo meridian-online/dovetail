@@ -430,7 +430,7 @@ fn a_column_unpicked_from_a_list_of_keys_is_accepted_on_full_overlap() {
         .reason
         .ends_with("unpicked from a list of products.sku values"));
     // The term alone, at full overlap, reaches the threshold.
-    assert!(UNPICKED_TARGET >= CONF_HIGH);
+    const { assert!(UNPICKED_TARGET >= CONF_HIGH) };
     // The other evidence is as measured.
     assert_eq!(with.evidence.name_similarity, 0.0);
     assert_eq!(with.evidence.value_overlap, 1.0);

@@ -192,7 +192,8 @@ struct FileRows {
 const SAMPLE_ROWS_SCHEMA: &str = "memory.sample_rows";
 
 /// The column a sample is drawn with, holding each row's place in the file,
-/// and dropped from the copy.
+/// and dropped from the copy; suffixed `_2`, `_3` while the table has a
+/// column of that name.
 const FILE_ROW: &str = "dovetail_file_row";
 
 /// How [`Session::move_to_base`] numbers a relation's rows as
@@ -215,12 +216,16 @@ fn exclude(columns: &[String]) -> String {
     }
 }
 
-/// Whether `relation` (`"full".main."x"`) is a table of the attached file,
-/// so it has a `rowid`, rather than a view.
-fn is_file_table(conn: &Connection, name: &str) -> Result<bool, EvidenceError> {
+/// Whether `name` is a table of the attached file (`"full".main`) whose
+/// `rowid` reads its row id: a table, not a view, with no column of its own
+/// named `rowid` in any case, which would shadow it.
+fn has_file_rowid(conn: &Connection, name: &str) -> Result<bool, EvidenceError> {
     Ok(conn.query_row(
-        "SELECT count(*) > 0 FROM duckdb_tables() \
-         WHERE database_name = 'full' AND schema_name = 'main' AND table_name = ?",
+        "SELECT count(*) > 0 FROM duckdb_tables() t \
+         WHERE t.database_name = 'full' AND t.schema_name = 'main' AND t.table_name = ? \
+           AND NOT EXISTS (SELECT 1 FROM duckdb_columns() c \
+                           WHERE c.database_name = 'full' AND c.schema_name = 'main' \
+                             AND c.table_name = t.table_name AND lower(c.column_name) = 'rowid')",
         [name],
         |r| r.get(0),
     )?)
@@ -337,7 +342,7 @@ impl Session {
                 "CREATE VIEW {SESSION_PREFIX}{} AS {select}",
                 quote(&name)
             ))?;
-            if is_file_table(&self.conn, &name)? {
+            if has_file_rowid(&self.conn, &name)? {
                 self.derivations.file_rows.insert(
                     name.clone(),
                     FileRows {
@@ -411,15 +416,27 @@ impl Session {
             let target = format!("{SESSION_PREFIX}{}", quote(&t.name));
             let rows: i64 =
                 conn.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0))?;
-            let in_file = is_file_table(&conn, &t.relation)?;
+            let in_file = has_file_rowid(&conn, &t.relation)?;
+            // Only a table that may be unpicked needs its sample's places in
+            // the file; any other is sampled as it always was.
+            let own: Vec<&ListedColumn> = full.iter().filter(|c| c.table == t.relation).collect();
+            let nested = own.iter().any(|c| {
+                crate::nested_type::parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested())
+            });
             let mut map = None;
             match sample {
-                Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) && in_file => {
+                Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) && in_file && nested => {
                     // The sample is drawn with each row's place in the file,
                     // kept beside it, so it numbers its rows as the file does.
                     let place = format!("{SAMPLE_ROWS_SCHEMA}.{}", quote(&t.name));
+                    let mut file_row = FILE_ROW.to_string();
+                    let mut k = 2;
+                    while own.iter().any(|c| c.column.eq_ignore_ascii_case(&file_row)) {
+                        file_row = format!("{FILE_ROW}_{k}");
+                        k += 1;
+                    }
                     let mut drop = present.clone();
-                    drop.push(quote(FILE_ROW));
+                    drop.push(quote(&file_row));
                     with_one_thread(&conn, |conn| {
                         conn.execute_batch(&format!(
                             "CREATE TEMP TABLE dovetail_sample AS \
@@ -431,7 +448,7 @@ impl Session {
                              CREATE TABLE {place} AS \
                              SELECT rowid AS sample_row, {fr} AS file_row FROM dovetail_sample; \
                              DROP TABLE dovetail_sample;",
-                            fr = quote(FILE_ROW),
+                            fr = quote(&file_row),
                             drop = drop.join(", ")
                         ))?;
                         Ok(())
@@ -455,7 +472,11 @@ impl Session {
             }
             // A sample is numbered through its map; a view, or a whole copy,
             // holds the file table's rows, so it is numbered by reading them.
-            if in_file {
+            // A sample drawn without a map has no numbering of the file's.
+            let unmapped_sample = sample
+                .is_some_and(|n| rows > i64::try_from(n).unwrap_or(i64::MAX))
+                && map.is_none();
+            if in_file && !unmapped_sample {
                 file_rows.insert(
                     t.name.clone(),
                     FileRows {
@@ -732,7 +753,11 @@ impl Session {
         if let Some(full) = full {
             let full = match (&numbered, &file) {
                 (Some(Numbering::Rowid), Some(f)) => {
-                    format!("(SELECT rowid AS {pr}, * FROM {})", f.table)
+                    format!(
+                        "(SELECT rowid AS {pr}, *{} FROM {})",
+                        exclude(&f.exclude),
+                        f.table
+                    )
                 }
                 (Some(Numbering::Held(t)), _) => format!("({})", t.render(&|_| full.clone())),
                 // Refused above: a relation with no file rows has no rowid.

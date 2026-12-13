@@ -171,22 +171,35 @@ fn from(parent: &str) -> Result<String, String> {
 /// within that one materialisation: another run may number the rows
 /// differently, so nothing should persist `parent_row` values or compare them
 /// across runs. `columns` are the table's own, and one already named
-/// `parent_row` is an error rather than a second column of that name.
+/// `parent_row` is an error rather than a second column of that name. Only
+/// they are selected, by name, so a relation read with more columns (a
+/// file's table with its lineage columns) gives the same ones.
 pub fn numbered_sql(table: &str, columns: &[(String, NestedType)]) -> Result<Template, String> {
     refuse_parent_row(table, columns)?;
     Ok(Template {
         text: format!(
-            "SELECT row_number() OVER () AS {}, * FROM {}",
+            "SELECT row_number() OVER () AS {}, {} FROM {}",
             q(PARENT_ROW),
+            column_list(columns),
             relation(table)?
         ),
     })
 }
 
+/// `columns`' names, quoted, comma separated.
+fn column_list(columns: &[(String, NestedType)]) -> String {
+    columns
+        .iter()
+        .map(|(n, _)| q(n))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The table `table` of a DuckDB file with its `rowid` first, as
 /// [`PARENT_ROW`]: a numbering read in place and the same on every run, for
 /// as long as the file's table is not rewritten. `table` must be a table,
-/// not a view, since only a table has a `rowid`.
+/// not a view, since only a table has a `rowid`, and must have no column
+/// named `rowid`, which would shadow it. Only `columns` are selected.
 pub fn rowid_numbered_sql(
     table: &str,
     columns: &[(String, NestedType)],
@@ -194,8 +207,9 @@ pub fn rowid_numbered_sql(
     refuse_parent_row(table, columns)?;
     Ok(Template {
         text: format!(
-            "SELECT rowid AS {}, * FROM {}",
+            "SELECT rowid AS {}, {} FROM {}",
             q(PARENT_ROW),
+            column_list(columns),
             relation(table)?
         ),
     })
