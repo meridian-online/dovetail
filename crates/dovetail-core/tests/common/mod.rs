@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use dovetail_core::ossie::LINEAGE;
 use dovetail_core::packages::RAW_PREFIX;
 
+pub mod nested;
+
 /// The retail role fixture's directory.
 pub fn retail_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/role-fixtures/retail")
@@ -71,4 +73,3 @@ pub fn table_names(db: &Path) -> Vec<String> {
         .map(|t| t.name)
         .collect()
 }
-pub mod nested;
