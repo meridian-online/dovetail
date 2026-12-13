@@ -99,10 +99,16 @@ pub struct UnpickRun {
     /// data package names a nested leaf's label and the pinned FineType
     /// types none in place.
     pub typing: String,
-    /// Why unpicking stopped short, when measuring or planning a round failed:
-    /// what earlier rounds made stands. Every caller that renders a run must
-    /// print this when it is set.
+    /// Why unpicking stopped short of the rounds it would have run: measuring
+    /// or planning a round failed, or a round failed inside its transaction
+    /// and was rolled back. What earlier rounds made stands, and the failed
+    /// round's changes are kept nested with guard `failed`. Every caller that
+    /// renders a run must print this when it is set.
     pub failed: Option<String>,
+    /// Why the nested leaves were not typed, when they were not: the rewrite
+    /// stands and `nested_types` is empty. Every caller that renders a run
+    /// must print this when it is set.
+    pub leaves_not_typed: Option<String>,
     /// Why `memory.nested_evidence` was not written, when it was not; the
     /// rewrite stands either way. Nothing renders a run yet: every caller
     /// that renders or summarises one must print this when it is set, so a
@@ -230,7 +236,11 @@ fn rounds(
             .all(|w| (&w[0].table, &w[0].column_path) != (&w[1].table, &w[1].column_path)),
         "a path decided twice"
     );
-    run.nested_types = type_leaves(s, &run.decisions, &all)?;
+    // The rounds have committed, so a failure here is recorded, not returned.
+    match type_leaves(s, &run.decisions, &all) {
+        Ok(types) => run.nested_types = types,
+        Err(e) => run.leaves_not_typed = Some(e.to_string()),
+    }
     // No package carries a nested leaf's label, and the pinned FineType
     // types none, so every leaf label is the floor's.
     run.typing = "floor".to_string();
@@ -296,6 +306,21 @@ fn plan_round(
     evidence: &[NestedColumnEvidence],
     first_round: bool,
     made: &Made,
+) -> Result<RoundPlan, EvidenceError> {
+    plan_round_with(s, opts, keys, evidence, first_round, made, &|_| {})
+}
+
+/// [`plan_round`], with `adjust` given the proposed tables once they bind and
+/// before their keys are read: a test's way to plant a statement that binds
+/// but fails when run.
+fn plan_round_with(
+    s: &Session,
+    opts: &UnpickOptions,
+    keys: &[TableKey],
+    evidence: &[NestedColumnEvidence],
+    first_round: bool,
+    made: &Made,
+    adjust: &dyn Fn(&mut Vec<Planned>),
 ) -> Result<RoundPlan, EvidenceError> {
     let columns = table_columns(s)?;
     let mut taken: BTreeSet<String> = columns.keys().map(|t| t.to_lowercase()).collect();
@@ -476,6 +501,47 @@ fn plan_round(
         }
     });
 
+    adjust(&mut planned);
+
+    // Each proposed table's key checked on its rows, read as its query over
+    // the relations as they stand (a keyless parent numbered inline: the
+    // numbering differs from the one the rewrite holds, and a key's
+    // uniqueness does not). Binding does not catch every error, so one that
+    // fails when run is kept nested, and before its parent's rewrite is
+    // built, so the parent keeps the column.
+    planned.retain_mut(|p| {
+        let keyless = p.x.parent_key.is_empty();
+        let inline = |t: &str| {
+            (keyless && t == p.x.parent)
+                .then(|| numbered_for(t))
+                .flatten()
+        };
+        let relation = format!(
+            "({})",
+            p.sql
+                .inline(&inline)
+                .render(&|t| format!("{SESSION_PREFIX}{}", quote(t)))
+        );
+        match settle_key(s, &relation, &mut p.x) {
+            Ok(why) => {
+                for &j in &p.decisions {
+                    if let Some(why) = &why {
+                        decisions[j].evidence.push(why.clone());
+                    }
+                    decisions[j].extraction = Some(p.x.clone());
+                }
+                true
+            }
+            Err(e) => {
+                for &j in &p.decisions {
+                    let shape = shape_of(&shapes, &decisions[j]);
+                    fail(&mut decisions[j], shape, &e.to_string());
+                }
+                false
+            }
+        }
+    });
+
     // Neatenings: their keys read, and each checked to build.
     let mut repack: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for d in decisions.iter_mut().skip(first) {
@@ -580,32 +646,6 @@ fn plan_round(
         );
     }
 
-    // Each proposed table's key checked on its rows, read as its query over
-    // the relations as they stand (a keyless parent numbered inline: the
-    // numbering differs from the one the rewrite holds, and a key's
-    // uniqueness does not).
-    for p in &mut planned {
-        let keyless = p.x.parent_key.is_empty();
-        let inline = |t: &str| {
-            (keyless && t == p.x.parent)
-                .then(|| numbered_for(t))
-                .flatten()
-        };
-        let relation = format!(
-            "({})",
-            p.sql
-                .inline(&inline)
-                .render(&|t| format!("{SESSION_PREFIX}{}", quote(t)))
-        );
-        if let Some(why) = settle_key(s, &relation, &mut p.x)? {
-            for &j in &p.decisions {
-                decisions[j].evidence.push(why.clone());
-            }
-        }
-        for &j in &p.decisions {
-            decisions[j].extraction = Some(p.x.clone());
-        }
-    }
     let shapes = shapes
         .iter()
         .map(|((t, c), sh)| ((t.to_string(), c.to_string()), *sh))
@@ -738,6 +778,10 @@ fn run_round(s: &mut Session, plan: RoundPlan, made: &mut Made) -> Option<BTreeS
             *made = before;
             let mut decisions = plan.decisions;
             let error = e.to_string();
+            made.run.failed = Some(format!(
+                "a round was rolled back: {}",
+                error.lines().next().unwrap_or(&error)
+            ));
             for d in &mut decisions {
                 if d.action != Action::KeepNested {
                     let shape = plan
@@ -1229,6 +1273,11 @@ mod tests {
             text: "SELECT nope FROM {{b}}".into(),
         };
         assert!(run_round(&mut s, plan, &mut made).is_none());
+        assert!(made
+            .run
+            .failed
+            .as_deref()
+            .is_some_and(|f| f.starts_with("a round was rolled back: ")));
         // Nothing of the round is left, and every change it planned says why.
         assert_eq!(derived_tables(&s), ["a", "b"]);
         assert!(!s.is_derived("a_items") && !s.is_derived("b_parts"));
@@ -1241,6 +1290,49 @@ mod tests {
         let run = apply(&mut s, &UnpickOptions::default()).unwrap();
         assert!(run.failed.is_none());
         assert!(s.is_derived("a_items") && s.is_derived("b_parts"));
+    }
+
+    #[test]
+    fn a_key_check_that_fails_when_run_keeps_only_its_table() {
+        use crate::finetype_ext::TypingRequest;
+        let mut s = Session::from_sql(TWO, TypingRequest::Floor).unwrap();
+        let keys = table_keys(&s).unwrap();
+        let evidence = measure_nested(&s, &keys, None).unwrap();
+        let mut made = Made::default();
+        // `a_items` binds but fails when its rows are read.
+        let plant = |planned: &mut Vec<Planned>| {
+            for p in planned.iter_mut().filter(|p| p.x.parent == "a") {
+                p.sql = Template {
+                    text: format!(
+                        "SELECT a_id, CAST('x' || a_id AS INTEGER) AS {} FROM {{{{a}}}}",
+                        quote(&p.x.position_column())
+                    ),
+                };
+            }
+        };
+        let plan = plan_round_with(
+            &s,
+            &UnpickOptions::default(),
+            &keys,
+            &evidence,
+            true,
+            &made,
+            &plant,
+        )
+        .unwrap();
+        assert!(run_round(&mut s, plan, &mut made).is_some());
+        let a = made
+            .run
+            .decisions
+            .iter()
+            .find(|d| d.table == "a" && d.column_path == "items")
+            .unwrap();
+        assert_eq!(a.guard, Some(FAILED), "{a:?}");
+        assert_eq!(a.action, Action::KeepNested);
+        // `a` keeps its list; `b` is unpicked.
+        assert_eq!(derived_tables(&s), ["a", "b", "b_parts"]);
+        assert!(!s.is_derived("a") && s.is_derived("b_parts"));
+        assert!(made.run.failed.is_none());
     }
 
     #[test]

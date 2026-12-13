@@ -452,11 +452,36 @@ fn lower_overlap_is_graded_down_not_accepted() {
 fn an_edge_unpicking_did_not_find_scores_as_before() {
     let e = credit_candidate(None, true);
     let scored = edge_from_evidence(&e);
+    // The same measurements with the term: only confidence and reason move.
     let mut known = e.clone();
-    known.unpicked = None;
-    let again = edge_from_evidence(&known);
-    assert_eq!(scored.confidence, again.confidence);
-    assert_eq!(scored.reason, again.reason);
+    known.unpicked = Some(Unpicked::Target);
+    let with = edge_from_evidence(&known);
+    assert_eq!(scored.evidence.unpicked, None);
+    assert_eq!(with.evidence.unpicked, Some(Unpicked::Target));
+    assert_eq!(
+        scored.evidence.name_similarity,
+        with.evidence.name_similarity
+    );
+    assert_eq!(scored.evidence.value_overlap, with.evidence.value_overlap);
+    assert_eq!(
+        scored.evidence.parent_key_likeness,
+        with.evidence.parent_key_likeness
+    );
+    assert_eq!(
+        scored.verification.orphan_count,
+        with.verification.orphan_count
+    );
+    assert_eq!(
+        scored.verification.child_total,
+        with.verification.child_total
+    );
+    assert_eq!(
+        scored.verification.parent_unique,
+        with.verification.parent_unique
+    );
+    assert!(with.confidence > scored.confidence);
+    assert_ne!(scored.reason, with.reason);
+    assert!(!scored.reason.contains("unpicked"), "{}", scored.reason);
     let fk = serde_json::to_value(scored.to_foreign_key()).unwrap();
     assert!(fk["x-dovetailEvidence"].get("unpicked").is_none());
     // The confidence formula is untouched: (0.5 * 0.7 + 0.5 * 1.0) * likeness.

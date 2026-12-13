@@ -688,6 +688,28 @@ fn a_keyless_parent_gives_its_children_parent_row() {
     let x = d.extraction.as_ref().unwrap();
     assert_eq!(x.key, [PARENT_ROW, "position"]);
     assert!(x.parent_key.is_empty());
+    // relate takes the parent_row pointer as known, and accepts it as made.
+    let child = |t: &str| dovetail_core::relate::ColumnRef {
+        table: t.into(),
+        column: PARENT_ROW.into(),
+    };
+    let (from, to) = (child("events_items"), child("events"));
+    assert!(s
+        .known_pointers()
+        .iter()
+        .any(|p| p.to_parent && p.child == from && p.parent == to));
+    assert_eq!(
+        s.known_edges().get(&(from.clone(), to.clone())),
+        Some(&Unpicked::Parent)
+    );
+    let model = run_session(&s).unwrap();
+    let edge = model
+        .edges
+        .iter()
+        .find(|e| e.child == from && e.parent == to)
+        .expect("the parent_row pointer is measured");
+    assert_eq!(edge.evidence.unpicked, Some(Unpicked::Parent));
+    assert_eq!(edge.status, EdgeStatus::Accepted, "{}", edge.reason);
     let conn = s.conn();
     assert_eq!(names(conn, &src("events")), [PARENT_ROW, "id", "label"]);
     assert_eq!(
