@@ -5,39 +5,53 @@
 //! with a set's [`NestedKey`] and its role [`AnswerKey`]. [`render_nested`]
 //! writes the results as one Markdown table. Everything is sorted, so a
 //! committed copy is a record and a change to the scorer shows as a diff.
+//! Table names are compared lower-cased on both sides.
 //!
 //! The matching rules:
 //!
 //! - A proposed table is an extraction other than an envelope's, which
 //!   replaces its table under its own name. It matches a key table when both
-//!   unpick the same table (case-insensitively) from the same set of column
-//!   paths; a key table with no paths is a landed table and is not counted.
+//!   unpick the same table from the same set of column paths; a key table
+//!   with no paths is a landed table and is not counted. When several
+//!   proposals match one key table, the one whose key is right wins, then the
+//!   one whose role is right, then the name that sorts first; the rest are
+//!   extra.
 //! - A key matches when, after the parent pointer, the proposed key has as
-//!   many columns, and each is `position` exactly where the answer's is.
-//!   Other names are not compared: the scorer cannot expect the answer's.
-//! - A pointer matches by target table: the proposed table's parent, or any
-//!   table one of its extraction's targets points at, is the key entry's
-//!   `points_at` table. The model's accepted edges are not read.
+//!   many columns, and the place column (the proposal's
+//!   [`Extraction::position_column`], `position` in the answer) is in the
+//!   same places. Other names are not compared: the scorer cannot expect the
+//!   answer's. A parent with no key in the answer counts as one pointer
+//!   column, as the proposal's `parent_row`.
+//! - A pointer is right when the extraction reaches the key entry's target
+//!   table (its parent, or a [`crate::unpick::Target`]) and the model holds
+//!   an accepted relationship from that proposed column to the target table.
+//!   A user only gets a join from an accepted edge. Each key pointer uses a
+//!   distinct proposed pointing column, so two pointers at one table need two
+//!   columns.
 //! - A role matches when the model's call for the proposed table's name is
 //!   the answer's role for the key table.
 //! - A kept column is retained when no extraction of its table consumes it or
-//!   a path beneath it; one that was is over-split.
+//!   a path beneath it; one that was is over-split. An envelope's paths are
+//!   not checked: the key's table names are the session's, so an envelope's
+//!   table is the one its rows replaced, and a kept column of it is a column
+//!   of those rows, never the landed column the envelope read.
 //! - A simplified column is right when the run decided that column as
 //!   `simplify_or_repack` of the kind the key names.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::nested_key::NestedKey;
+use crate::nested_key::{NestedKey, NestedTable};
+use crate::relate::EdgeStatus;
 use crate::role_eval::PrecisionRecall;
 use crate::role_key::AnswerKey;
 use crate::roles::RoleModel;
-use crate::unpick::{Action, ExtractKind, Extraction};
+use crate::unpick::{Action, ExtractKind, Extraction, PARENT_ROW};
 use crate::unpick_run::UnpickRun;
 
 /// How many times precision counts against recall in [`NestedResult::tables_f`].
 pub const TABLE_PRECISION_WEIGHT: f64 = 2.0;
 
-/// The name of a list's place column, which a key and a proposal both use.
+/// The place column in an answer's key.
 const POSITION: &str = "position";
 
 /// One set's score. Pairs are `(right, of)`.
@@ -54,7 +68,9 @@ pub struct NestedResult {
     pub simplified_right: (usize, usize),
     /// Over matched tables.
     pub keys_right: (usize, usize),
-    /// Over matched tables' `points_at`, by target table.
+    /// Over matched tables' `points_at`: right when the extraction reaches
+    /// the target table and the model accepted a relationship from a proposed
+    /// column to it, each key pointer using a distinct column.
     pub pointers_right: (usize, usize),
     /// Over matched tables.
     pub roles_right: (usize, usize),
@@ -74,6 +90,75 @@ struct Proposed<'a> {
 
 fn path_set(paths: &[String]) -> BTreeSet<String> {
     paths.iter().cloned().collect()
+}
+
+/// Whether the proposal's key agrees with the answer's.
+fn key_right(key: &BTreeMap<String, NestedTable>, t: &NestedTable, e: &Extraction) -> bool {
+    let own = e.pointer_columns();
+    let parent_cols = t
+        .unpicks
+        .as_ref()
+        .and_then(|u| key.get(&u.table.to_lowercase()))
+        .map_or(own.len(), |parent| match parent.key.len() {
+            0 if own == [PARENT_ROW] => 1,
+            n => n,
+        });
+    if t.key.len() < parent_cols || e.key.len() < own.len() {
+        return false;
+    }
+    let place = e.position_column();
+    let (want, got) = (&t.key[parent_cols..], &e.key[own.len()..]);
+    want.len() == got.len()
+        && want
+            .iter()
+            .zip(got)
+            .all(|(w, g)| (w == POSITION) == (*g == place))
+}
+
+fn role_right(model: &RoleModel, roles: &AnswerKey, key_name: &str, p: &Proposed) -> bool {
+    let want = roles.tables.get(&key_name.to_lowercase()).map(|r| r.role);
+    let got = model
+        .tables
+        .iter()
+        .find(|c| c.table.to_lowercase() == p.name.to_lowercase())
+        .map(|c| c.role);
+    want.is_some() && want == got
+}
+
+/// How many of `t`'s pointers are right: each needs its own proposed column
+/// that the extraction reaches at the target table and the model accepted.
+fn pointers_right(model: &RoleModel, t: &NestedTable, p: &Proposed) -> usize {
+    let e = p.extraction;
+    let mut reached: Vec<(String, String)> = e
+        .pointer_columns()
+        .into_iter()
+        .map(|c| (c, e.parent.to_lowercase()))
+        .collect();
+    reached.extend(
+        e.targets
+            .iter()
+            .map(|x| (x.column.clone(), x.table.to_lowercase())),
+    );
+    let mut free: Vec<(String, String)> = reached
+        .into_iter()
+        .filter(|(column, table)| {
+            model.edges.iter().any(|edge| {
+                edge.status == EdgeStatus::Accepted
+                    && edge.child.table.to_lowercase() == p.name.to_lowercase()
+                    && edge.child.column == *column
+                    && edge.parent.table.to_lowercase() == *table
+            })
+        })
+        .collect();
+    let mut right = 0;
+    for ptr in &t.points_at {
+        let target = ptr.table.to_lowercase();
+        if let Some(i) = free.iter().position(|(_, table)| *table == target) {
+            free.remove(i);
+            right += 1;
+        }
+    }
+    right
 }
 
 /// Score `run` and `model` against `key` and `roles`. The key's
@@ -106,19 +191,36 @@ pub fn score_nested(
         })
         .collect();
 
-    let mut matched: Vec<(&str, &Proposed)> = Vec::new();
+    // Group the proposals by what they unpick; the best of a group matches.
+    let mut groups: BTreeMap<(String, BTreeSet<String>), Vec<&Proposed>> = BTreeMap::new();
     let mut extra_tables = Vec::new();
-    let mut called = BTreeSet::new();
     for p in &proposed {
         let id = (
             p.extraction.parent.to_lowercase(),
             path_set(&p.extraction.paths),
         );
-        match expected.get(&id) {
-            Some(&name) if called.insert(id) => matched.push((name, p)),
-            // A second proposal for paths already matched is an extra.
-            _ => extra_tables.push(p.name.to_string()),
+        if expected.contains_key(&id) {
+            groups.entry(id).or_default().push(p);
+        } else {
+            extra_tables.push(p.name.to_string());
         }
+    }
+    let mut matched: Vec<(&str, &Proposed)> = Vec::new();
+    for (id, mut group) in groups {
+        let name = expected[&id];
+        let t = &key.tables[name];
+        group.sort_by(|a, b| {
+            let rank = |p: &Proposed| {
+                (
+                    !key_right(&key.tables, t, p.extraction),
+                    !role_right(model, roles, name, p),
+                    p.name.to_lowercase(),
+                )
+            };
+            rank(a).cmp(&rank(b))
+        });
+        matched.push((name, group[0]));
+        extra_tables.extend(group[1..].iter().map(|p| p.name.to_string()));
     }
     let matched_keys: BTreeSet<&str> = matched.iter().map(|(n, _)| *n).collect();
     let mut missed_tables: Vec<String> = expected
@@ -151,7 +253,7 @@ pub fn score_nested(
         .kept_nested
         .iter()
         .filter(|k| consumed(&k.table, &k.column))
-        .map(|k| format!("{}.{}", k.table, k.column))
+        .map(|k| format!("{}.{}", k.table.to_lowercase(), k.column))
         .collect();
     over_split.sort();
     let kept_retained = (
@@ -164,7 +266,7 @@ pub fn score_nested(
             .iter()
             .filter(|s| {
                 run.decisions.iter().any(|d| {
-                    d.table.to_lowercase() == s.table
+                    d.table.to_lowercase() == s.table.to_lowercase()
                         && d.column_path == s.column
                         && d.action == Action::SimplifyOrRepack
                         && d.simplify.is_some_and(|k| k.as_str() == s.action)
@@ -179,43 +281,12 @@ pub fn score_nested(
     let mut role_hits = (0, 0);
     for (name, p) in &matched {
         let t = &key.tables[*name];
-        let e = p.extraction;
-
         keys.1 += 1;
-        let parent_cols = t
-            .unpicks
-            .as_ref()
-            .and_then(|u| key.tables.get(&u.table))
-            .map_or(e.pointer_columns().len(), |parent| parent.key.len());
-        let own = e.pointer_columns().len();
-        if t.key.len() >= parent_cols && e.key.len() >= own {
-            let (want, got) = (&t.key[parent_cols..], &e.key[own..]);
-            let same = want.len() == got.len()
-                && want
-                    .iter()
-                    .zip(got)
-                    .all(|(w, g)| (w == POSITION) == (g == POSITION));
-            keys.0 += usize::from(same);
-        }
-
-        let mut reaches: BTreeSet<String> =
-            e.targets.iter().map(|x| x.table.to_lowercase()).collect();
-        reaches.insert(e.parent.to_lowercase());
+        keys.0 += usize::from(key_right(&key.tables, t, p.extraction));
         pointers.1 += t.points_at.len();
-        pointers.0 += t
-            .points_at
-            .iter()
-            .filter(|ptr| reaches.contains(&ptr.table))
-            .count();
-
+        pointers.0 += pointers_right(model, t, p);
         role_hits.1 += 1;
-        let want = roles.tables.get(*name).map(|r| r.role);
-        let got = model
-            .tables
-            .iter()
-            .find(|c| c.table.to_lowercase() == p.name.to_lowercase())
-            .map(|c| c.role);
-        role_hits.0 += usize::from(want.is_some() && want == got);
+        role_hits.0 += usize::from(role_right(model, roles, name, p));
     }
 
     NestedResult {
@@ -306,8 +377,8 @@ pub fn render_nested(results: &[NestedResult]) -> String {
 mod tests {
     use super::*;
     use crate::finetype_ext::TypingSource;
-    use crate::nested_key::{KeptAs, KeptNested, NestedTable, Pointer, Simplified, Unpicks};
-    use crate::relate::RelateRun;
+    use crate::nested_key::{KeptAs, KeptNested, Pointer, Simplified, Unpicks};
+    use crate::relate::{ColumnRef, Edge, Evidence, RelateRun, Verification};
     use crate::role_key::{ExpectedTable, Role};
     use crate::roles::RoleCall;
     use crate::unpick::{Decision, Scores, SimplifyKind, Target};
@@ -340,6 +411,8 @@ mod tests {
         }
     }
 
+    const ITEM_POINTS: &[(&str, &str)] = &[("order_id", "orders"), ("sku", "products")];
+
     /// Orders (landed), products (landed), items from `items`.
     fn key() -> NestedKey {
         NestedKey {
@@ -359,7 +432,7 @@ mod tests {
                     key_table(
                         Some(("orders", &["items"])),
                         &["order_id", "position"],
-                        &[("order_id", "orders"), ("sku", "products")],
+                        ITEM_POINTS,
                     ),
                 ),
             ]),
@@ -443,7 +516,45 @@ mod tests {
         }
     }
 
-    fn model(calls: &[(&str, Role)]) -> RoleModel {
+    type EdgeSpec<'a> = (&'a str, &'a str, &'a str, EdgeStatus);
+
+    fn edge(child: &str, column: &str, parent: &str, status: EdgeStatus) -> Edge {
+        Edge {
+            child: ColumnRef {
+                table: child.into(),
+                column: column.into(),
+            },
+            parent: ColumnRef {
+                table: parent.into(),
+                column: "id".into(),
+            },
+            evidence: Evidence {
+                name_similarity: 0.0,
+                semantic_similarity: 0.0,
+                value_overlap: 1.0,
+                parent_key_likeness: 1.0,
+                child_semantic_type: None,
+                parent_semantic_type: None,
+                semantic_mismatch: false,
+                child_distinct: 0,
+                parent_distinct: 0,
+                parent_total: 0,
+                parent_duplicates: 0,
+                parent_full_total: 0,
+                unpicked: None,
+            },
+            verification: Verification {
+                orphan_count: 0,
+                child_total: 0,
+                parent_unique: true,
+            },
+            confidence: 1.0,
+            status,
+            reason: String::new(),
+        }
+    }
+
+    fn model(calls: &[(&str, Role)], edges: &[EdgeSpec]) -> RoleModel {
         RoleModel {
             typing: TypingSource::Packages,
             relate: RelateRun {
@@ -467,10 +578,19 @@ mod tests {
             folds: Vec::new(),
             combinations: Vec::new(),
             carried_keys: Vec::new(),
-            edges: Vec::new(),
+            edges: edges
+                .iter()
+                .map(|(c, col, p, s)| edge(c, col, p, *s))
+                .collect(),
             unpick: UnpickRun::default(),
         }
     }
+
+    /// The edges of `order_items`, both accepted.
+    const ITEM_EDGES: &[EdgeSpec<'static>] = &[
+        ("order_items", "order_id", "orders", EdgeStatus::Accepted),
+        ("order_items", "sku", "products", EdgeStatus::Accepted),
+    ];
 
     fn run(derived_tables: Vec<DerivedTable>) -> UnpickRun {
         UnpickRun {
@@ -480,18 +600,22 @@ mod tests {
         }
     }
 
+    fn items() -> DerivedTable {
+        derived(extraction(
+            "order_items",
+            &["items"],
+            &["order_id", "position"],
+        ))
+    }
+
     #[test]
     fn an_exact_run_scores_full() {
         // One key table is extracted and matched: key (order_id, position)
-        // against (order_id, position) is right; both points_at entries reach
-        // orders (the parent) and products (a target); the bridge role agrees.
+        // against (order_id, position) is right; both points_at entries are
+        // reached (the parent, and a target) and accepted; the role agrees.
         let r = score_nested(
-            &run(vec![derived(extraction(
-                "order_items",
-                &["items"],
-                &["order_id", "position"],
-            ))]),
-            &model(&[("order_items", Role::Bridge)]),
+            &run(vec![items()]),
+            &model(&[("order_items", Role::Bridge)], ITEM_EDGES),
             &key(),
             &roles(),
         );
@@ -518,31 +642,19 @@ mod tests {
             "order_notes".into(),
             key_table(Some(("orders", &["notes"])), &["order_id", "position"], &[]),
         );
+        let m = model(&[("order_items", Role::Bridge)], ITEM_EDGES);
         let extra = score_nested(
             &run(vec![
-                derived(extraction(
-                    "order_items",
-                    &["items"],
-                    &["order_id", "position"],
-                )),
+                items(),
                 derived(extraction("orders_tags", &["tags"], &["order_id", "tag"])),
             ]),
-            &model(&[("order_items", Role::Bridge)]),
+            &m,
             &key(),
             &roles(),
         );
         assert_eq!(extra.extra_tables, ["orders_tags"]);
         assert!((extra.tables_f - 0.6).abs() < 1e-12, "{}", extra.tables_f);
-        let missed = score_nested(
-            &run(vec![derived(extraction(
-                "order_items",
-                &["items"],
-                &["order_id", "position"],
-            ))]),
-            &model(&[("order_items", Role::Bridge)]),
-            &two,
-            &roles(),
-        );
+        let missed = score_nested(&run(vec![items()]), &m, &two, &roles());
         assert_eq!(missed.missed_tables, ["order_notes"]);
         assert!(
             (missed.tables_f - 0.75).abs() < 1e-12,
@@ -557,14 +669,10 @@ mod tests {
         // and, being in no key table, extra.
         let r = score_nested(
             &run(vec![
-                derived(extraction(
-                    "order_items",
-                    &["items"],
-                    &["order_id", "position"],
-                )),
+                items(),
                 derived(extraction("orders_tags", &["tags"], &["order_id", "tag"])),
             ]),
-            &model(&[("order_items", Role::Bridge)]),
+            &model(&[("order_items", Role::Bridge)], ITEM_EDGES),
             &key(),
             &roles(),
         );
@@ -575,7 +683,7 @@ mod tests {
     #[test]
     fn a_partly_matched_combination_is_a_miss() {
         // The key combines `a` and `b` into one table; proposing `a` alone is
-        // no match: one extra, one missed, nothing right.
+        // no match: one extra, two missed (this and the items table), none right.
         let mut k = key();
         k.tables.insert(
             "order_parts".into(),
@@ -591,7 +699,7 @@ mod tests {
                 &["a"],
                 &["order_id", "position"],
             ))]),
-            &model(&[]),
+            &model(&[], &[]),
             &k,
             &roles(),
         );
@@ -602,6 +710,186 @@ mod tests {
         assert_eq!(r.extra_tables, ["orders_a"]);
         assert_eq!(r.missed_tables, ["order_items", "order_parts"]);
         assert_eq!(r.tables_f, 0.0);
+    }
+
+    fn items_scored(key_cols: &[&str], answer_key: &[&str]) -> (usize, usize) {
+        let mut k = key();
+        k.tables.get_mut("order_items").unwrap().key = strings(answer_key);
+        score_nested(
+            &run(vec![derived(extraction(
+                "order_items",
+                &["items"],
+                key_cols,
+            ))]),
+            &model(&[("order_items", Role::Bridge)], ITEM_EDGES),
+            &k,
+            &roles(),
+        )
+        .keys_right
+    }
+
+    #[test]
+    fn a_wrong_key_scores_zero_of_one() {
+        // Answer (order_id, position): after the pointer it wants the place
+        // column. A name in that slot is wrong: 0 of 1.
+        assert_eq!(
+            items_scored(&["order_id", "sku"], &["order_id", "position"]),
+            (0, 1)
+        );
+        // Answer (order_id, position, sku) wants the place at index 0 of the
+        // rest; the proposal has it at index 1: wrong, 0 of 1.
+        assert_eq!(
+            items_scored(
+                &["order_id", "sku", "position"],
+                &["order_id", "position", "sku"]
+            ),
+            (0, 1)
+        );
+        // A name where the answer has a name is right whatever it is called.
+        assert_eq!(
+            items_scored(&["order_id", "sku"], &["order_id", "related_sku"]),
+            (1, 1)
+        );
+    }
+
+    #[test]
+    fn a_second_round_table_is_keyed_by_its_own_place_column() {
+        // Unpicked inside `order_items` (key order_id, position), the child's
+        // pointers are order_id and position, so its place column is
+        // `position_2`. Against an answer keyed by an item column it is not
+        // right; against an answer whose place column is `position` it is.
+        let mut e = extraction(
+            "item_parts",
+            &["parts"],
+            &["order_id", "position", "position_2"],
+        );
+        e.parent = "order_items".into();
+        e.parent_key = strings(&["order_id", "position"]);
+        e.pointers = strings(&["order_id", "position"]);
+        assert_eq!(e.position_column(), "position_2");
+        let mut k = key();
+        k.tables.insert(
+            "item_parts".into(),
+            key_table(
+                Some(("order_items", &["parts"])),
+                &["order_id", "position", "part"],
+                &[],
+            ),
+        );
+        let score = |k: &NestedKey| {
+            let mut r = run(vec![items(), derived(e.clone())]);
+            r.derived[1].extraction = Some(e.clone());
+            score_nested(&r, &model(&[], &[]), k, &roles())
+        };
+        assert_eq!(score(&k).keys_right, (1, 2));
+        k.tables.get_mut("item_parts").unwrap().key =
+            strings(&["order_id", "position", "position"]);
+        assert_eq!(score(&k).keys_right, (2, 2));
+    }
+
+    #[test]
+    fn an_unkeyed_parent_is_pointed_at_by_parent_row() {
+        // The answer's `orders` has no key; the proposal points by
+        // `parent_row`. One pointer column each, so (parent_row, position) is right.
+        let mut k = key();
+        k.tables.get_mut("orders").unwrap().key = Vec::new();
+        k.tables.get_mut("order_items").unwrap().key = strings(&["parent_row", "position"]);
+        let mut e = extraction("order_items", &["items"], &["parent_row", "position"]);
+        e.parent_key = Vec::new();
+        let r = score_nested(
+            &run(vec![derived(e)]),
+            &model(&[("order_items", Role::Bridge)], ITEM_EDGES),
+            &k,
+            &roles(),
+        );
+        assert_eq!(r.keys_right, (1, 1));
+    }
+
+    #[test]
+    fn a_pointer_the_model_rejected_scores_zero() {
+        // The extraction reaches products through `sku`, but the model rejected
+        // that edge: the one key pointer is 0 of 1.
+        let mut k = key();
+        k.tables.get_mut("order_items").unwrap().points_at = vec![Pointer {
+            column: "sku".into(),
+            table: "products".into(),
+        }];
+        let r = score_nested(
+            &run(vec![items()]),
+            &model(
+                &[("order_items", Role::Bridge)],
+                &[
+                    ("order_items", "order_id", "orders", EdgeStatus::Accepted),
+                    ("order_items", "sku", "products", EdgeStatus::Rejected),
+                ],
+            ),
+            &k,
+            &roles(),
+        );
+        assert_eq!(r.pointers_right, (0, 1));
+    }
+
+    #[test]
+    fn two_pointers_at_one_table_need_two_columns() {
+        // The key has two pointers at products; the extraction has one column
+        // reaching it. The first pointer takes it, the second finds none: 1 of 2.
+        let mut k = key();
+        k.tables.get_mut("order_items").unwrap().points_at = vec![
+            Pointer {
+                column: "sku".into(),
+                table: "products".into(),
+            },
+            Pointer {
+                column: "alt_sku".into(),
+                table: "products".into(),
+            },
+        ];
+        let r = score_nested(
+            &run(vec![items()]),
+            &model(&[("order_items", Role::Bridge)], ITEM_EDGES),
+            &k,
+            &roles(),
+        );
+        assert_eq!(r.pointers_right, (1, 2));
+    }
+
+    #[test]
+    fn a_wrong_role_scores_zero_of_one() {
+        let r = score_nested(
+            &run(vec![items()]),
+            &model(&[("order_items", Role::Event)], ITEM_EDGES),
+            &key(),
+            &roles(),
+        );
+        assert_eq!(r.roles_right, (0, 1));
+    }
+
+    #[test]
+    fn of_two_proposals_for_one_key_table_the_better_matches() {
+        // Two proposals unpick `items`. `a_items` has a wrong key, `b_items` a
+        // right one: `b_items` matches although it sorts later, `a_items` is
+        // extra. With both keys right, the name that sorts first wins.
+        let m = model(
+            &[("a_items", Role::Bridge), ("b_items", Role::Bridge)],
+            &[
+                ("a_items", "order_id", "orders", EdgeStatus::Accepted),
+                ("a_items", "sku", "products", EdgeStatus::Accepted),
+                ("b_items", "order_id", "orders", EdgeStatus::Accepted),
+                ("b_items", "sku", "products", EdgeStatus::Accepted),
+            ],
+        );
+        let wrong = derived(extraction("a_items", &["items"], &["order_id", "sku"]));
+        let right = derived(extraction("b_items", &["items"], &["order_id", "position"]));
+        let r = score_nested(&run(vec![wrong, right.clone()]), &m, &key(), &roles());
+        assert_eq!(r.extra_tables, ["a_items"]);
+        assert_eq!(r.keys_right, (1, 1));
+        assert_eq!(
+            (r.tables.true_pos, r.tables.false_pos, r.tables.false_neg),
+            (1, 1, 0)
+        );
+        let also_right = derived(extraction("a_items", &["items"], &["order_id", "position"]));
+        let r = score_nested(&run(vec![right, also_right]), &m, &key(), &roles());
+        assert_eq!(r.extra_tables, ["b_items"]);
     }
 
     #[test]
@@ -619,10 +907,41 @@ mod tests {
             folds: Vec::new(),
             combinations: Vec::new(),
         };
-        let r = score_nested(&UnpickRun::default(), &model(&[]), &k, &a);
+        let r = score_nested(&UnpickRun::default(), &model(&[], &[]), &k, &a);
         assert_eq!(r.tables_f, 1.0);
         assert_eq!(r.keys_right, (0, 0));
         let md = render_nested(&[r]);
         assert!(md.contains("| flat | - / - | 1.00 | 0/0 |"), "{md}");
+    }
+
+    #[test]
+    fn rows_render_sorted_by_set() {
+        let mut one = score_nested(
+            &UnpickRun::default(),
+            &model(&[], &[]),
+            &NestedKey {
+                name: "zeta".into(),
+                source: "s".into(),
+                tables: BTreeMap::new(),
+                kept_nested: Vec::new(),
+                simplified: Vec::new(),
+            },
+            &AnswerKey {
+                name: "zeta".into(),
+                tables: BTreeMap::new(),
+                folds: Vec::new(),
+                combinations: Vec::new(),
+            },
+        );
+        let mut other = one.clone();
+        other.set = "alpha".into();
+        other.missed_tables = strings(&["t"]);
+        other.tables.false_neg = 1;
+        one.set = "zeta".into();
+        let md = render_nested(&[one, other]);
+        let lines: Vec<&str> = md.lines().collect();
+        assert!(lines[2].starts_with("| alpha | - / 0.00 |"), "{md}");
+        assert!(lines[3].starts_with("| zeta | - / - |"), "{md}");
+        assert!(lines[2].contains("| t |"), "{md}");
     }
 }
