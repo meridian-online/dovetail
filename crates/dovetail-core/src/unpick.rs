@@ -1,0 +1,1907 @@
+//! unpick: what to do with each nested column, scored from evidence rows.
+//!
+//! [`propose`] is pure: it reads the [`NestedColumnEvidence`] rows measured in
+//! DuckDB and the tables' keys, and scores three actions for every nested
+//! column: extract a table ([`Action::ExtractTable`]), neaten it in place
+//! ([`Action::SimplifyOrRepack`]) or keep it nested ([`Action::KeepNested`]).
+//! Every score change pushes a plain-English sentence onto the decision's
+//! evidence, so a reader sees why it went the way it did.
+//!
+//! Splitting too much is worse than splitting too little, so the scores lean
+//! towards keeping. Keeping starts at [`KEEP_PRIOR`] and the others at zero;
+//! a table is proposed only when its score leads both others by
+//! [`EXTRACT_MARGIN`], and neatening only when it leads keeping by
+//! [`SIMPLIFY_MARGIN`]. Every tie and every marginal lead keeps the column.
+//!
+//! A guard is a named shape that should never become a table (a list that
+//! always holds one element, a coordinate pair, a bag of codes pointing
+//! nowhere). A guard adds [`KEEP_GUARD`] to keeping, more than every extract
+//! weight together. A guard that also names a neatening adds the same weight
+//! to neatening, so the guard settles that no table is made and the
+//! neatening's own weight then competes with keeping's prior.
+//!
+//! Rows are scored alone, then extractable lists are grouped: lists whose
+//! lengths agree row for row zip into one table, and then sibling lists of
+//! one element type and target combine into one table with a column naming
+//! the list each row came from. Grouping changes no score, and a list whose
+//! lead is under the margin never joins a group.
+//!
+//! The measured overlaps are not thresholded: a dense integer column can
+//! match another table's integer key by chance. [`is_real_pointer`] decides
+//! which matches count.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::nested_evidence::{KeyOverlap, NestedColumnEvidence, Shape, TableKey};
+use crate::nested_key::KeptAs;
+use crate::relate::type_family;
+
+// --- Thresholds and margins --------------------------------------------------
+
+/// What keeping a column nested starts with; extracting and neatening start at 0.
+pub const KEEP_PRIOR: f64 = 0.35;
+/// How far extracting must lead both other actions to propose a table.
+pub const EXTRACT_MARGIN: f64 = 0.20;
+/// How far neatening must lead keeping to neaten in place.
+pub const SIMPLIFY_MARGIN: f64 = 0.10;
+/// The overlap with a table's key at which values are that table's keys.
+pub const KEY_OVERLAP_MIN: f64 = 0.80;
+/// The most distinct keys a key-value list may have to repack into a struct.
+pub const REPACK_STRUCT_MAX_KEYS: i64 = 20;
+/// The longest fixed-length numeric list that is a tuple, not a table.
+pub const TUPLE_MAX_LEN: i64 = 4;
+/// The fewest distinct keys a map of integer lists needs to be an inverted
+/// index.
+pub const INVERTED_INDEX_MIN_KEYS: i64 = 100;
+/// The share of distinct keys a key-value list must reuse across rows to
+/// repack into a struct.
+pub const REPACK_STRUCT_MIN_KEY_REUSE: f64 = 0.5;
+
+// --- Weights -----------------------------------------------------------------
+
+/// For a table: a list's values are another table's keys, a bridge.
+pub const EXTRACT_KEYS: f64 = 0.6;
+/// For a table: a list's elements are records of two or more fields.
+pub const EXTRACT_RECORDS: f64 = 0.3;
+/// For a table: a field of the elements identifies them or points at a table.
+pub const EXTRACT_INNER_ID: f64 = 0.2;
+/// For a table: a row holds more than one element.
+pub const EXTRACT_MULTIPLE: f64 = 0.3;
+/// For a table: a map's keys, or a struct's field names, are data values.
+pub const EXTRACT_VALUE_NAMES: f64 = 0.4;
+/// For neatening: a struct of one field, or an XML text struct, unwraps.
+pub const SIMPLIFY_WRAPPER: f64 = 0.5;
+/// For neatening: a list that always holds one struct collapses to it.
+pub const SIMPLIFY_SINGLETON: f64 = 0.5;
+/// For neatening: a list of key-value pairs repacks into a struct or map.
+pub const SIMPLIFY_KEY_VALUE: f64 = 0.5;
+/// For keeping, when a guard fires: more than every extract weight together,
+/// so no extract score beats it.
+pub const KEEP_GUARD: f64 = 2.0;
+
+// --- Column names ------------------------------------------------------------
+
+/// The parent pointer of a child of a table with no key: the parent's row
+/// number.
+pub const PARENT_ROW: &str = "parent_row";
+/// A list element's 1-based place in its list.
+pub const POSITION: &str = "position";
+/// The column of a combined table naming the list a row came from.
+pub const SOURCE_COLUMN: &str = "kind";
+/// The column a map's keys, or a struct's field names, land in.
+pub const KEY_COLUMN: &str = "key";
+
+/// Slack for comparing sums of weights against margins.
+const EPS: f64 = 1e-9;
+
+// --- Types -------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Action {
+    ExtractTable,
+    SimplifyOrRepack,
+    KeepNested,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Action::ExtractTable => "extract_table",
+            Action::SimplifyOrRepack => "simplify_or_repack",
+            Action::KeepNested => "keep_nested",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ExtractKind {
+    Envelope,
+    ListOfKeys,
+    ListOfRecords,
+    MapKeys,
+    HomogeneousStruct,
+    ZippedArrays,
+    CombinedSiblings,
+    SubtypeArray,
+}
+
+impl ExtractKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ExtractKind::Envelope => "envelope",
+            ExtractKind::ListOfKeys => "list_of_keys",
+            ExtractKind::ListOfRecords => "list_of_records",
+            ExtractKind::MapKeys => "map_keys",
+            ExtractKind::HomogeneousStruct => "homogeneous_struct",
+            ExtractKind::ZippedArrays => "zipped_arrays",
+            ExtractKind::CombinedSiblings => "combined_siblings",
+            ExtractKind::SubtypeArray => "subtype_array",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimplifyKind {
+    UnwrapStruct,
+    UnwrapText,
+    CollapseSingleton,
+    RepackStruct,
+    RepackMap,
+}
+
+impl SimplifyKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SimplifyKind::UnwrapStruct => "unwrap_struct",
+            SimplifyKind::UnwrapText => "unwrap_text",
+            SimplifyKind::CollapseSingleton => "collapse_singleton",
+            SimplifyKind::RepackStruct => "repack_struct",
+            SimplifyKind::RepackMap => "repack_map",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Scores {
+    pub extract: f64,
+    pub simplify: f64,
+    pub keep: f64,
+}
+
+/// A proposed table.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Extraction {
+    /// The proposed table, before any renaming to avoid a table of that name.
+    pub name: String,
+    pub kind: ExtractKind,
+    pub parent: String,
+    /// Every column path it consumes, sorted.
+    pub paths: Vec<String>,
+    /// The parent pointer column(s), then the item key or `position`.
+    pub key: Vec<String>,
+    /// The table and key column the items point at.
+    pub target: Option<(String, String)>,
+    /// The name the item takes: the singular of the path's last segment for a
+    /// list of keys, [`KEY_COLUMN`] for map keys and struct field names.
+    pub item_column: Option<String>,
+    /// Combined siblings: the column naming the source list.
+    pub source_column: Option<String>,
+    /// Subtype arrays: the discriminator column.
+    pub filter: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub table: String,
+    pub column_path: String,
+    pub duckdb_type: String,
+    pub action: Action,
+    /// Shared by every path the extraction consumes.
+    pub extraction: Option<Extraction>,
+    pub simplify: Option<SimplifyKind>,
+    pub kept_as: Option<KeptAs>,
+    pub scores: Scores,
+    /// Plain-English sentences, the deciding one first.
+    pub evidence: Vec<String>,
+    /// The keep-nested guard that fired.
+    pub guard: Option<&'static str>,
+}
+
+// --- Pointers and names ------------------------------------------------------
+
+/// Whether values named `name`, of type `ty`, really are the keys `o` matched:
+/// at least [`KEY_OVERLAP_MIN`] of them fall in the key, their FineType labels
+/// do not disagree, and for integers, which match dense keys by chance, the
+/// name resembles the target. It resembles it when either contains the other,
+/// or the target table's singular name, case ignored. Text needs no name.
+pub fn is_real_pointer(name: &str, ty: &str, o: &KeyOverlap) -> bool {
+    if o.overlap < KEY_OVERLAP_MIN || !o.types_agree {
+        return false;
+    }
+    if type_family(ty) != "int" {
+        return true;
+    }
+    let name = name.to_lowercase();
+    let resembles = |other: String| {
+        let other = other.to_lowercase();
+        !other.is_empty() && (name.contains(&other) || other.contains(&name))
+    };
+    resembles(o.column.clone()) || resembles(singular(&o.table))
+}
+
+/// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
+/// `formulae` → `formula`, `files` → `file`, `line_items` → `line_item`. A
+/// word ending in `ss` is left alone.
+pub fn singular(word: &str) -> String {
+    if word.len() > 3 {
+        if let Some(stem) = word.strip_suffix("ies") {
+            return format!("{stem}y");
+        }
+    }
+    if let Some(stem) = word.strip_suffix("ae") {
+        return format!("{stem}a");
+    }
+    for ending in ["sses", "xes", "zes", "ches", "shes"] {
+        if word.ends_with(ending) {
+            return word[..word.len() - 2].to_string();
+        }
+    }
+    if word.ends_with("ss") {
+        return word.to_string();
+    }
+    match word.strip_suffix('s') {
+        Some(stem) if !stem.is_empty() => stem.to_string(),
+        _ => word.to_string(),
+    }
+}
+
+fn last_segment(path: &str) -> &str {
+    path.rsplit('.').next().unwrap_or(path)
+}
+
+fn parent_path(path: &str) -> Option<&str> {
+    path.rsplit_once('.').map(|(parent, _)| parent)
+}
+
+/// The word naming a table built from several lists: the struct holding
+/// them all, singular, or else the longest run of `_`-separated words their
+/// names end with, singular. `None` when they share neither.
+fn group_word(paths: &[String]) -> Option<String> {
+    let parents: BTreeSet<Option<&str>> = paths.iter().map(|p| parent_path(p)).collect();
+    if let [Some(parent)] = parents.into_iter().collect::<Vec<_>>()[..] {
+        return Some(singular(last_segment(parent)));
+    }
+    let words: Vec<Vec<&str>> = paths
+        .iter()
+        .map(|p| last_segment(p).split('_').collect())
+        .collect();
+    let shortest = words.iter().map(Vec::len).min().unwrap_or(0);
+    let mut common = 0;
+    while common < shortest {
+        let word = words[0][words[0].len() - 1 - common];
+        if !words.iter().all(|w| w[w.len() - 1 - common] == word) {
+            break;
+        }
+        common += 1;
+    }
+    (common > 0).then(|| singular(&words[0][words[0].len() - common..].join("_")))
+}
+
+fn percent(x: f64) -> String {
+    format!("{:.0}%", x * 100.0)
+}
+
+fn kept_as(shape: Shape) -> KeptAs {
+    match shape {
+        Shape::Struct | Shape::TextStruct => KeptAs::Struct,
+        Shape::ListScalar
+        | Shape::ListStruct
+        | Shape::ListMap
+        | Shape::ListJson
+        | Shape::ListList => KeptAs::List,
+        Shape::Map => KeptAs::Map,
+        Shape::Json | Shape::Variant | Shape::Union => KeptAs::Variant,
+    }
+}
+
+fn is_list(shape: Shape) -> bool {
+    matches!(
+        shape,
+        Shape::ListScalar | Shape::ListStruct | Shape::ListMap | Shape::ListJson | Shape::ListList
+    )
+}
+
+fn is_numeric(ty: &str) -> bool {
+    ty.to_ascii_uppercase().starts_with("DECIMAL")
+        || (!ty.contains('(') && matches!(type_family(ty), "int" | "float"))
+}
+
+// --- Scoring one row ---------------------------------------------------------
+
+/// One row's scores and sentences, before grouping and margins.
+struct Scored<'a> {
+    ev: &'a NestedColumnEvidence,
+    scores: Scores,
+    evidence: Vec<String>,
+    /// The guard that fired and the index of its sentence.
+    guard: Option<(&'static str, usize)>,
+    /// The neatening scored and the index of its sentence.
+    simplify: Option<(SimplifyKind, usize)>,
+    /// The table extracting would make.
+    candidate: Option<Extraction>,
+}
+
+impl Scored<'_> {
+    fn extract(&mut self, weight: f64, sentence: String) {
+        self.scores.extract += weight;
+        self.evidence.push(sentence);
+    }
+
+    fn guard(&mut self, name: &'static str, sentence: String) {
+        self.scores.keep += KEEP_GUARD;
+        self.guard = Some((name, self.evidence.len()));
+        self.evidence.push(sentence);
+    }
+
+    /// A guard that also names a neatening: the guard's weight counts for
+    /// neatening as for keeping, then the neatening's own.
+    fn neaten(&mut self, kind: SimplifyKind, weight: f64, sentence: String) {
+        self.scores.simplify += KEEP_GUARD + weight;
+        self.simplify = Some((kind, self.evidence.len()));
+        self.evidence.push(sentence);
+    }
+
+    fn extract_leads(&self) -> bool {
+        let s = self.scores;
+        self.candidate.is_some() && s.extract - s.keep.max(s.simplify) >= EXTRACT_MARGIN - EPS
+    }
+
+    fn simplify_leads(&self) -> bool {
+        let s = self.scores;
+        self.simplify.is_some()
+            && s.simplify - s.keep >= SIMPLIFY_MARGIN - EPS
+            && s.simplify > s.extract
+    }
+}
+
+/// What a row is scored against: its table's rows, its parent's pointer, and
+/// the explorer's refusals.
+struct Context<'a, 'b> {
+    table_rows: &'b [&'a NestedColumnEvidence],
+    parent_key: Vec<String>,
+    rejected: bool,
+}
+
+fn score<'a>(ev: &'a NestedColumnEvidence, cx: &Context) -> Scored<'a> {
+    let mut s = Scored {
+        ev,
+        scores: Scores {
+            extract: 0.0,
+            simplify: 0.0,
+            keep: KEEP_PRIOR,
+        },
+        evidence: Vec::new(),
+        guard: None,
+        simplify: None,
+        candidate: None,
+    };
+    if cx.rejected {
+        s.guard(
+            "rejected",
+            "the explorer rejected extracting it, so it stays nested".into(),
+        );
+        return s;
+    }
+    let populated = ev.non_null_rows > 0 && (!is_list_or_map(ev.shape) || ev.lengths.is_some());
+    if !populated {
+        s.guard(
+            "no_populated_rows",
+            format!("no populated rows among {}: nothing to unpick", ev.rows),
+        );
+        return s;
+    }
+    if let Some(reason) = &ev.bounded {
+        s.guard(
+            "bounded",
+            format!("measurement stopped short ({reason}), so it stays nested"),
+        );
+        return s;
+    }
+    match ev.shape {
+        Shape::Variant | Shape::Union => s.guard(
+            "discriminated_union",
+            format!(
+                "a {} holds values of several shapes together",
+                ev.shape.as_str()
+            ),
+        ),
+        Shape::Json => s.evidence.push("a JSON value is kept whole".into()),
+        Shape::ListList => s
+            .evidence
+            .push("a list of lists has no record to make a row of".into()),
+        Shape::Struct | Shape::TextStruct => score_struct(&mut s, cx),
+        Shape::Map => score_map(&mut s, cx),
+        Shape::ListScalar | Shape::ListJson => score_value_list(&mut s, cx),
+        Shape::ListStruct | Shape::ListMap => score_record_list(&mut s, cx),
+    }
+    s
+}
+
+fn is_list_or_map(shape: Shape) -> bool {
+    is_list(shape) || shape == Shape::Map
+}
+
+fn score_struct(s: &mut Scored, cx: &Context) {
+    let ev = s.ev;
+    let below = format!("{}.", ev.column_path);
+    let list_beneath = cx
+        .table_rows
+        .iter()
+        .any(|r| r.column_path.starts_with(&below) && is_list(r.shape));
+    if let Some(d) = ev.discriminator.as_ref().filter(|_| !list_beneath) {
+        s.guard(
+            "discriminated_union",
+            format!(
+                "{} says whether it is filled on {} of rows: one subtype's fields, kept on the row",
+                d.column,
+                percent(d.explained)
+            ),
+        );
+        return;
+    }
+    if ev.shape == Shape::TextStruct {
+        s.guard(
+            "text_struct",
+            "an XML element's text with its attributes".into(),
+        );
+        s.neaten(
+            SimplifyKind::UnwrapText,
+            SIMPLIFY_WRAPPER,
+            "unwrap its #text field in place".into(),
+        );
+        return;
+    }
+    if !ev.field_names_look_like_values {
+        let names: Vec<&str> = ev.fields.iter().map(|(n, _)| n.as_str()).collect();
+        s.guard(
+            "attribute_struct",
+            format!("a struct of named attributes ({})", names.join(", ")),
+        );
+        if let [(only, _)] = &ev.fields[..] {
+            s.neaten(
+                SimplifyKind::UnwrapStruct,
+                SIMPLIFY_WRAPPER,
+                format!("a struct of one field, {only}: unwrap it in place"),
+            );
+        }
+        return;
+    }
+    s.extract(
+        EXTRACT_VALUE_NAMES,
+        format!(
+            "its {} field names are data values of one type",
+            ev.fields.len()
+        ),
+    );
+    if ev.fields.len() > 1 {
+        s.extract(
+            EXTRACT_MULTIPLE,
+            format!("each row holds {} of them", ev.fields.len()),
+        );
+    }
+    s.candidate = Some(single(
+        ev,
+        ExtractKind::HomogeneousStruct,
+        key_then(&cx.parent_key, KEY_COLUMN),
+        None,
+        Some(KEY_COLUMN.into()),
+    ));
+}
+
+fn score_map(s: &mut Scored, cx: &Context) {
+    let ev = s.ev;
+    let lengths = ev.lengths.as_ref().expect("a populated map has lengths");
+    let value = ev.element_type.as_deref().unwrap_or("");
+    let int_lists = value
+        .strip_suffix("[]")
+        .is_some_and(|e| !e.contains('(') && type_family(e) == "int");
+    let keys = lengths.distinct_elements.unwrap_or(0);
+    if int_lists && keys >= INVERTED_INDEX_MIN_KEYS {
+        s.guard(
+            "inverted_index",
+            format!("{keys} distinct keys mapping to integer lists: an inverted index"),
+        );
+        return;
+    }
+    s.extract(EXTRACT_VALUE_NAMES, "its keys are data values".to_string());
+    multiple(s, lengths.max, lengths.median);
+    let target = pointer(ev, ev.key_type.as_deref().unwrap_or("")).map(target_of);
+    s.candidate = Some(single(
+        ev,
+        ExtractKind::MapKeys,
+        key_then(&cx.parent_key, KEY_COLUMN),
+        target,
+        Some(KEY_COLUMN.into()),
+    ));
+}
+
+fn score_value_list(s: &mut Scored, cx: &Context) {
+    let ev = s.ev;
+    let lengths = ev.lengths.as_ref().expect("a populated list has lengths");
+    let element = ev.element_type.as_deref().unwrap_or("");
+    if lengths.max <= 1 {
+        s.guard(
+            "singleton_list",
+            "never more than one element in a row".into(),
+        );
+        return;
+    }
+    if ev.shape == Shape::ListScalar && is_numeric(element) {
+        if let Some(n) = lengths.fixed.filter(|n| (2..=TUPLE_MAX_LEN).contains(n)) {
+            s.guard(
+                "numeric_tuple",
+                format!("always {n} numbers: a tuple such as a coordinate"),
+            );
+            return;
+        }
+    }
+    let Some(o) = pointer(ev, element) else {
+        let best = ev
+            .key_overlaps
+            .first()
+            .map(|o| {
+                format!(
+                    "; its best match, {}.{}, holds {}",
+                    o.table,
+                    o.column,
+                    percent(o.overlap)
+                )
+            })
+            .unwrap_or_default();
+        s.guard(
+            "code_bag",
+            format!("its values are no table's keys{best}: a bag of codes"),
+        );
+        return;
+    };
+    s.extract(
+        EXTRACT_KEYS,
+        format!(
+            "{} of its {} distinct values are {}.{}",
+            percent(o.overlap),
+            o.distinct,
+            o.table,
+            o.column
+        ),
+    );
+    multiple(s, lengths.max, lengths.median);
+    let item = singular(last_segment(&ev.column_path));
+    s.candidate = Some(single(
+        ev,
+        ExtractKind::ListOfKeys,
+        key_then(&cx.parent_key, &item),
+        Some(target_of(o)),
+        Some(item),
+    ));
+}
+
+fn score_record_list(s: &mut Scored, cx: &Context) {
+    let ev = s.ev;
+    let lengths = ev.lengths.as_ref().expect("a populated list has lengths");
+    let records = ev.shape == Shape::ListStruct;
+    if lengths.max <= 1 {
+        s.guard(
+            "singleton_list",
+            "never more than one element in a row".into(),
+        );
+        if records {
+            s.neaten(
+                SimplifyKind::CollapseSingleton,
+                SIMPLIFY_SINGLETON,
+                "always one record: collapse the list to it".into(),
+            );
+        }
+        return;
+    }
+    let field_type = |name: &str| {
+        ev.fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .map_or("", |(_, t)| t.as_str())
+    };
+    let pointing = ev.inner_ids.iter().find_map(|id| {
+        let o = id.points_at.as_ref()?;
+        is_real_pointer(&id.field, field_type(&id.field), o).then_some((id, o))
+    });
+    if records && (ev.key_value.is_some() || (ev.fields.len() == 2 && pointing.is_none())) {
+        match &ev.key_value {
+            Some(kv) => {
+                s.guard(
+                    "small_pair",
+                    format!(
+                        "key-value pairs ({}, {}) rather than records",
+                        kv.key_field, kv.value_field
+                    ),
+                );
+                let fits = kv.distinct_keys <= REPACK_STRUCT_MAX_KEYS
+                    && kv.max_duplicate_keys_per_row <= 1
+                    && kv.key_reuse >= REPACK_STRUCT_MIN_KEY_REUSE;
+                let (kind, how) = if fits {
+                    (SimplifyKind::RepackStruct, "a struct")
+                } else {
+                    (SimplifyKind::RepackMap, "a map")
+                };
+                s.neaten(
+                    kind,
+                    SIMPLIFY_KEY_VALUE,
+                    format!(
+                        "{} distinct keys, at most {} per key in a row, {} reused across rows: repack into {how}",
+                        kv.distinct_keys,
+                        kv.max_duplicate_keys_per_row,
+                        percent(kv.key_reuse)
+                    ),
+                );
+            }
+            None => s.guard(
+                "small_pair",
+                "two fields and neither points at a table".into(),
+            ),
+        }
+        return;
+    }
+    if !records || ev.fields.len() >= 2 {
+        let what = if records {
+            format!("records of {} fields", ev.fields.len())
+        } else {
+            "maps".to_string()
+        };
+        s.extract(EXTRACT_RECORDS, format!("its elements are {what}"));
+    }
+    multiple(s, lengths.max, lengths.median);
+    let unique = ev.inner_ids.iter().find(|id| id.unique_overall);
+    let in_parent = ev.inner_ids.iter().find(|id| id.unique_in_parent);
+    if let Some(id) = unique.or(in_parent) {
+        let scope = if id.unique_overall {
+            "every"
+        } else {
+            "its parent's"
+        };
+        s.extract(
+            EXTRACT_INNER_ID,
+            format!("{} identifies an element among {scope} elements", id.field),
+        );
+    } else if let Some((id, o)) = pointing {
+        s.extract(
+            EXTRACT_INNER_ID,
+            format!(
+                "{} points at {}.{} ({} of its values)",
+                id.field,
+                o.table,
+                o.column,
+                percent(o.overlap)
+            ),
+        );
+    }
+    let key = match (unique, in_parent) {
+        (Some(id), _) => vec![id.field.clone()],
+        (None, Some(id)) => key_then(&cx.parent_key, &id.field),
+        (None, None) => key_then(&cx.parent_key, POSITION),
+    };
+    let target = pointing.map(|(_, o)| (o.table.clone(), o.column.clone()));
+    let mut x = single(ev, ExtractKind::ListOfRecords, key, target, None);
+    if let Some(filter) = discriminator_over(ev, cx.table_rows) {
+        x.kind = ExtractKind::SubtypeArray;
+        s.evidence.push(format!(
+            "filled only for some values of {filter}: one subtype's child list"
+        ));
+        x.filter = Some(filter);
+    }
+    s.candidate = Some(x);
+}
+
+/// Adds [`EXTRACT_MULTIPLE`] when a row holds more than one element.
+fn multiple(s: &mut Scored, max: i64, median: f64) {
+    if max > 1 {
+        s.extract(
+            EXTRACT_MULTIPLE,
+            format!("up to {max} elements in a row, {median} at the median"),
+        );
+    }
+}
+
+/// The first of the path's key overlaps that is a real pointer for its values
+/// of type `ty`, named by the path's last segment.
+fn pointer<'a>(ev: &'a NestedColumnEvidence, ty: &str) -> Option<&'a KeyOverlap> {
+    let name = last_segment(&ev.column_path);
+    ev.key_overlaps
+        .iter()
+        .find(|o| is_real_pointer(name, ty, o))
+}
+
+fn target_of(o: &KeyOverlap) -> (String, String) {
+    (o.table.clone(), o.column.clone())
+}
+
+/// The discriminator of the path or the nearest struct holding it.
+fn discriminator_over(ev: &NestedColumnEvidence, rows: &[&NestedColumnEvidence]) -> Option<String> {
+    let mut path = Some(ev.column_path.as_str());
+    while let Some(p) = path {
+        let found = rows
+            .iter()
+            .find(|r| r.column_path == p)
+            .and_then(|r| r.discriminator.as_ref());
+        if let Some(d) = found {
+            return Some(d.column.clone());
+        }
+        path = parent_path(p);
+    }
+    None
+}
+
+fn key_then(parent: &[String], last: &str) -> Vec<String> {
+    let mut key = parent.to_vec();
+    key.push(last.to_string());
+    key
+}
+
+/// The table one path makes: `<parent>_<last path segment>`.
+fn single(
+    ev: &NestedColumnEvidence,
+    kind: ExtractKind,
+    key: Vec<String>,
+    target: Option<(String, String)>,
+    item_column: Option<String>,
+) -> Extraction {
+    Extraction {
+        name: format!("{}_{}", ev.table, last_segment(&ev.column_path)),
+        kind,
+        parent: ev.table.clone(),
+        paths: vec![ev.column_path.clone()],
+        key,
+        target,
+        item_column,
+        source_column: None,
+        filter: None,
+    }
+}
+
+// --- Grouping ----------------------------------------------------------------
+
+/// The table several extractable lists of one parent make together.
+fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Extraction, String) {
+    let first = members[0]
+        .candidate
+        .as_ref()
+        .expect("members are candidates");
+    let mut paths: Vec<String> = members.iter().map(|m| m.ev.column_path.clone()).collect();
+    paths.sort();
+    // Lists sharing neither a struct nor a word take the first list's name.
+    let word = group_word(&paths).unwrap_or_else(|| singular(last_segment(&paths[0])));
+    let targets: BTreeSet<_> = members
+        .iter()
+        .map(|m| m.candidate.as_ref().and_then(|c| c.target.clone()))
+        .collect();
+    let target = match targets.into_iter().collect::<Vec<_>>()[..] {
+        [Some(ref t)] => Some(t.clone()),
+        _ => None,
+    };
+    let keys = first.kind == ExtractKind::ListOfKeys;
+    let (key, item_column, source_column, sentence) = if kind == ExtractKind::ZippedArrays {
+        (
+            key_then(parent_key, POSITION),
+            None,
+            None,
+            format!(
+                "zipped with {}: their lengths agree row for row",
+                paths.join(", ")
+            ),
+        )
+    } else {
+        let item = keys.then(|| word.clone());
+        let mut key = key_then(parent_key, SOURCE_COLUMN);
+        key.push(item.clone().unwrap_or_else(|| POSITION.to_string()));
+        (
+            key,
+            item,
+            Some(SOURCE_COLUMN.to_string()),
+            format!(
+                "combined with {}: one element type and target, {SOURCE_COLUMN} naming the list",
+                paths.join(", ")
+            ),
+        )
+    };
+    let x = Extraction {
+        name: format!("{}_{word}", first.parent),
+        kind,
+        parent: first.parent.clone(),
+        paths,
+        key,
+        target,
+        item_column,
+        source_column,
+        filter: None,
+    };
+    (x, sentence)
+}
+
+/// Group passing candidates: parallel lists zip, then siblings combine. Returns
+/// each grouped row's table and the sentence saying why.
+fn group(
+    scored: &[Scored],
+    passing: &BTreeSet<usize>,
+    parent_keys: &BTreeMap<&str, Vec<String>>,
+) -> BTreeMap<usize, (Extraction, String)> {
+    let groupable = |i: usize| {
+        matches!(
+            scored[i].candidate.as_ref().map(|c| c.kind),
+            Some(ExtractKind::ListOfKeys | ExtractKind::ListOfRecords)
+        )
+    };
+    let mut out = BTreeMap::new();
+    let mut zips: BTreeMap<(&str, &[String]), Vec<usize>> = BTreeMap::new();
+    for i in passing.iter().copied().filter(|&i| groupable(i)) {
+        let ev = scored[i].ev;
+        if ev.parallel_group.len() >= 2 {
+            zips.entry((&ev.table, &ev.parallel_group))
+                .or_default()
+                .push(i);
+        }
+    }
+    for ((table, _), members) in zips.into_iter().filter(|(_, m)| m.len() >= 2) {
+        let rows: Vec<&Scored> = members.iter().map(|&i| &scored[i]).collect();
+        let x = grouped(&rows, ExtractKind::ZippedArrays, &parent_keys[table]);
+        for i in members {
+            out.insert(i, x.clone());
+        }
+    }
+    let mut siblings: BTreeMap<(&str, &[String], ExtractKind), Vec<usize>> = BTreeMap::new();
+    for i in passing
+        .iter()
+        .copied()
+        .filter(|&i| groupable(i) && !out.contains_key(&i))
+    {
+        let ev = scored[i].ev;
+        let kind = scored[i].candidate.as_ref().map(|c| c.kind).unwrap();
+        if ev.sibling_group.len() >= 2 {
+            siblings
+                .entry((&ev.table, &ev.sibling_group, kind))
+                .or_default()
+                .push(i);
+        }
+    }
+    for ((table, _, _), members) in siblings.into_iter().filter(|(_, m)| m.len() >= 2) {
+        let rows: Vec<&Scored> = members.iter().map(|&i| &scored[i]).collect();
+        let x = grouped(&rows, ExtractKind::CombinedSiblings, &parent_keys[table]);
+        for i in members {
+            out.insert(i, x.clone());
+        }
+    }
+    out
+}
+
+// --- Proposing ---------------------------------------------------------------
+
+/// One decision per evidence row, sorted by (table, column_path). `rejected`
+/// names (table, column_path) pairs the explorer has refused: each is kept,
+/// its evidence saying so.
+///
+/// A table's children point at it by its first key in `keys`, or by
+/// [`PARENT_ROW`] when it has none.
+pub fn propose(
+    evidence: &[NestedColumnEvidence],
+    keys: &[TableKey],
+    rejected: &[(String, String)],
+) -> Vec<Decision> {
+    let mut rows: Vec<&NestedColumnEvidence> = evidence.iter().collect();
+    rows.sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
+    let refused: BTreeSet<(&str, &str)> = rejected
+        .iter()
+        .map(|(t, p)| (t.as_str(), p.as_str()))
+        .collect();
+    let mut by_table: BTreeMap<&str, Vec<&NestedColumnEvidence>> = BTreeMap::new();
+    let mut parent_keys: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    for r in &rows {
+        by_table.entry(&r.table).or_default().push(r);
+        parent_keys.entry(&r.table).or_insert_with(|| {
+            let key = keys.iter().find(|k| k.table == r.table);
+            vec![key.map_or(PARENT_ROW.to_string(), |k| k.column.clone())]
+        });
+    }
+
+    let scored: Vec<Scored> = rows
+        .iter()
+        .map(|ev| {
+            let cx = Context {
+                table_rows: &by_table[ev.table.as_str()],
+                parent_key: parent_keys[ev.table.as_str()].clone(),
+                rejected: refused.contains(&(ev.table.as_str(), ev.column_path.as_str())),
+            };
+            score(ev, &cx)
+        })
+        .collect();
+    let passing: BTreeSet<usize> = (0..scored.len())
+        .filter(|&i| scored[i].extract_leads())
+        .collect();
+    let mut groups = group(&scored, &passing, &parent_keys);
+
+    let shapes: Vec<Shape> = rows.iter().map(|r| r.shape).collect();
+    let mut decisions: Vec<Decision> = scored
+        .into_iter()
+        .enumerate()
+        .map(|(i, s)| decide(s, passing.contains(&i), groups.remove(&i)))
+        .collect();
+    settle_nesting(&mut decisions, &shapes);
+    decisions
+}
+
+/// The decision for one scored row, its deciding sentence first.
+fn decide(s: Scored, passes: bool, group: Option<(Extraction, String)>) -> Decision {
+    let neatens = s.simplify_leads();
+    let Scored {
+        ev,
+        scores,
+        mut evidence,
+        guard,
+        simplify,
+        candidate,
+    } = s;
+    let sc = |x: f64| format!("{x:.2}");
+    let mut d = Decision {
+        table: ev.table.clone(),
+        column_path: ev.column_path.clone(),
+        duckdb_type: ev.duckdb_type.clone(),
+        action: Action::KeepNested,
+        extraction: None,
+        simplify: None,
+        kept_as: None,
+        scores,
+        evidence: Vec::new(),
+        guard: guard.map(|(name, _)| name),
+    };
+    let lead = if passes {
+        let (x, why) = match group {
+            Some((x, why)) => (x, Some(why)),
+            None => (candidate.expect("a passing row has a candidate"), None),
+        };
+        let first = format!(
+            "extract {} as a {} table: extracting scores {}, at least {EXTRACT_MARGIN} ahead of keeping ({}) and neatening ({})",
+            x.name,
+            x.kind.as_str(),
+            sc(scores.extract),
+            sc(scores.keep),
+            sc(scores.simplify)
+        );
+        evidence.extend(why);
+        d.action = Action::ExtractTable;
+        d.extraction = Some(x);
+        first
+    } else if let Some((kind, at)) = simplify.filter(|_| neatens) {
+        d.action = Action::SimplifyOrRepack;
+        d.simplify = Some(kind);
+        evidence.remove(at)
+    } else {
+        d.kept_as = Some(kept_as(ev.shape));
+        match (guard, candidate) {
+            (Some((_, at)), _) => evidence.remove(at),
+            (None, Some(_)) => format!(
+                "keep nested: extracting scores {} against keeping's {}, short of the {EXTRACT_MARGIN} margin",
+                sc(scores.extract),
+                sc(scores.keep)
+            ),
+            (None, None) => format!(
+                "keep nested: nothing argues for a table (keeping scores {})",
+                sc(scores.keep)
+            ),
+        }
+    };
+    evidence.insert(0, lead);
+    d.evidence = evidence;
+    d
+}
+
+/// Keep what an extraction carries or holds consistent: a path inside an
+/// extracted path travels with that table, and a struct holding an extracted
+/// path is not neatened. Both are kept nested and say why.
+fn settle_nesting(decisions: &mut [Decision], shapes: &[Shape]) {
+    let extracted: Vec<(String, String)> = decisions
+        .iter()
+        .filter(|d| d.action == Action::ExtractTable)
+        .map(|d| (d.table.clone(), d.column_path.clone()))
+        .collect();
+    for (d, &shape) in decisions.iter_mut().zip(shapes) {
+        let inside = extracted
+            .iter()
+            .find(|(t, p)| *t == d.table && d.column_path.starts_with(&format!("{p}.")));
+        let holds = extracted
+            .iter()
+            .find(|(t, p)| *t == d.table && p.starts_with(&format!("{}.", d.column_path)));
+        let why = match (inside, holds, d.action) {
+            (Some((_, p)), _, _) => format!("travels inside {p}, which is extracted as a table"),
+            (None, Some((_, p)), Action::SimplifyOrRepack) => {
+                format!("holds {p}, which is extracted as a table, so it is not neatened")
+            }
+            _ => continue,
+        };
+        d.action = Action::KeepNested;
+        d.extraction = None;
+        d.simplify = None;
+        d.kept_as = Some(kept_as(shape));
+        d.evidence.insert(0, why);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nested_evidence::{
+        Discriminator, InnerId, KeyOverlap, KeyValue, Lengths, NestedColumnEvidence, Shape,
+        TableKey,
+    };
+    use crate::nested_key::KeptAs;
+
+    /// A row of `shape` at `t.c`, 100 rows all populated, with neutral
+    /// defaults: lists and maps run 1 to 3 long, nothing points anywhere.
+    fn row(shape: Shape) -> NestedColumnEvidence {
+        let listy = matches!(
+            shape,
+            Shape::ListScalar
+                | Shape::ListStruct
+                | Shape::ListMap
+                | Shape::ListJson
+                | Shape::ListList
+                | Shape::Map
+        );
+        NestedColumnEvidence {
+            table: "t".into(),
+            column_path: "c".into(),
+            duckdb_type: String::new(),
+            shape,
+            rows: 100,
+            non_null_rows: 100,
+            lengths: listy.then_some(Lengths {
+                min: 1,
+                median: 2.0,
+                p95: 3.0,
+                max: 3,
+                total_elements: 200,
+                distinct_elements: None,
+                fixed: None,
+            }),
+            element_type: None,
+            key_type: None,
+            fields: Vec::new(),
+            all_fields_same_type: false,
+            field_names_look_like_values: false,
+            key_overlaps: Vec::new(),
+            inner_ids: Vec::new(),
+            parallel_group: Vec::new(),
+            sibling_group: Vec::new(),
+            key_value: None,
+            discriminator: None,
+            bounded: None,
+        }
+    }
+
+    fn at(mut r: NestedColumnEvidence, table: &str, path: &str) -> NestedColumnEvidence {
+        r.table = table.into();
+        r.column_path = path.into();
+        r
+    }
+
+    fn fields(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, t)| (n.to_string(), t.to_string()))
+            .collect()
+    }
+
+    fn overlap(table: &str, column: &str, overlap: f64) -> KeyOverlap {
+        KeyOverlap {
+            table: table.into(),
+            column: column.into(),
+            matched: (overlap * 100.0).round() as i64,
+            distinct: 100,
+            overlap,
+            types_agree: true,
+        }
+    }
+
+    fn key(table: &str, column: &str, ty: &str) -> TableKey {
+        TableKey {
+            table: table.into(),
+            column: column.into(),
+            duckdb_type: ty.into(),
+        }
+    }
+
+    fn one(r: NestedColumnEvidence) -> Decision {
+        let keys = [key("t", "id", "INTEGER")];
+        let mut out = propose(&[r], &keys, &[]);
+        assert_eq!(out.len(), 1);
+        out.remove(0)
+    }
+
+    fn lengths(min: i64, max: i64) -> Option<Lengths> {
+        Some(Lengths {
+            min,
+            median: (min + max) as f64 / 2.0,
+            p95: max as f64,
+            max,
+            total_elements: 100 * (min + max) / 2,
+            distinct_elements: None,
+            fixed: (min == max).then_some(min),
+        })
+    }
+
+    fn keep_beats_extract(d: &Decision) {
+        assert!(
+            d.scores.keep > d.scores.extract,
+            "keep {} should beat extract {}",
+            d.scores.keep,
+            d.scores.extract
+        );
+    }
+
+    fn keep_is_largest(d: &Decision) {
+        keep_beats_extract(d);
+        assert!(d.scores.keep > d.scores.simplify, "{:?}", d.scores);
+    }
+
+    fn kv(distinct: i64, dup: i64, reuse: f64) -> Option<KeyValue> {
+        Some(KeyValue {
+            key_field: "key".into(),
+            value_field: "value".into(),
+            distinct_keys: distinct,
+            max_duplicate_keys_per_row: dup,
+            key_reuse: reuse,
+        })
+    }
+
+    // --- Guards --------------------------------------------------------------
+
+    #[test]
+    fn fhir_telecom_singleton_list_is_collapsed_not_split() {
+        let mut r = at(row(Shape::ListStruct), "patient", "telecom");
+        r.lengths = lengths(1, 1);
+        r.fields = fields(&[
+            ("system", "VARCHAR"),
+            ("value", "VARCHAR"),
+            ("use", "VARCHAR"),
+        ]);
+        let d = one(r);
+        assert_eq!(d.action, Action::SimplifyOrRepack);
+        assert_eq!(d.simplify, Some(SimplifyKind::CollapseSingleton));
+        assert_eq!(d.guard, Some("singleton_list"));
+        keep_beats_extract(&d);
+
+        let mut scalars = at(row(Shape::ListScalar), "place", "websites");
+        scalars.lengths = lengths(1, 1);
+        scalars.element_type = Some("VARCHAR".into());
+        let d = one(scalars);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("singleton_list"));
+        assert_eq!(d.kept_as, Some(KeptAs::List));
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn coordinates_stay_a_list() {
+        let mut r = at(row(Shape::ListScalar), "event", "location");
+        r.lengths = lengths(2, 2);
+        r.element_type = Some("DOUBLE".into());
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("numeric_tuple"));
+        assert_eq!(d.kept_as, Some(KeptAs::List));
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn pmid_text_struct_is_unwrapped() {
+        let mut r = at(row(Shape::TextStruct), "article", "PMID");
+        r.fields = fields(&[("#text", "VARCHAR"), ("Version", "VARCHAR")]);
+        let d = one(r);
+        assert_eq!(d.action, Action::SimplifyOrRepack);
+        assert_eq!(d.simplify, Some(SimplifyKind::UnwrapText));
+        assert_eq!(d.guard, Some("text_struct"));
+        keep_beats_extract(&d);
+    }
+
+    #[test]
+    fn abstract_inverted_index_stays_a_map() {
+        let mut r = at(row(Shape::Map), "work", "abstract_inverted_index");
+        r.key_type = Some("VARCHAR".into());
+        r.element_type = Some("BIGINT[]".into());
+        r.lengths = Some(Lengths {
+            distinct_elements: Some(INVERTED_INDEX_MIN_KEYS),
+            ..lengths(20, 300).unwrap()
+        });
+        r.field_names_look_like_values = true;
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("inverted_index"));
+        assert_eq!(d.kept_as, Some(KeptAs::Map));
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn package_ndc_code_bag_stays_a_list() {
+        let mut r = at(row(Shape::ListScalar), "drug", "package_ndc");
+        r.element_type = Some("VARCHAR".into());
+        r.lengths = lengths(1, 3921);
+        r.key_overlaps = vec![overlap("product", "ndc", 0.4)];
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("code_bag"));
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn otel_attributes_are_repacked_not_split() {
+        let mut r = at(row(Shape::ListStruct), "span", "attributes");
+        r.fields = fields(&[("key", "VARCHAR"), ("value", "VARCHAR")]);
+        r.key_value = kv(40, 1, 0.9);
+        let d = one(r);
+        assert_eq!(d.action, Action::SimplifyOrRepack);
+        assert_eq!(d.simplify, Some(SimplifyKind::RepackMap));
+        assert_eq!(d.guard, Some("small_pair"));
+        keep_beats_extract(&d);
+
+        // Two fields that are no key-value pair and point nowhere: kept.
+        let mut pair = at(row(Shape::ListStruct), "formula_patch", "resolves");
+        pair.fields = fields(&[("url", "VARCHAR"), ("note", "VARCHAR")]);
+        let d = one(pair);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("small_pair"));
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn versions_attribute_struct_stays() {
+        let mut r = at(row(Shape::Struct), "formula", "versions");
+        r.fields = fields(&[
+            ("stable", "VARCHAR"),
+            ("head", "VARCHAR"),
+            ("bottle", "BOOLEAN"),
+        ]);
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("attribute_struct"));
+        assert_eq!(d.kept_as, Some(KeptAs::Struct));
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn ruby_source_checksum_one_field_struct_is_unwrapped() {
+        let mut r = at(row(Shape::Struct), "formula", "ruby_source_checksum");
+        r.fields = fields(&[("sha256", "VARCHAR")]);
+        r.all_fields_same_type = true;
+        let d = one(r);
+        assert_eq!(d.action, Action::SimplifyOrRepack);
+        assert_eq!(d.simplify, Some(SimplifyKind::UnwrapStruct));
+        assert_eq!(d.guard, Some("attribute_struct"));
+        keep_beats_extract(&d);
+    }
+
+    #[test]
+    fn github_payload_variant_stays() {
+        let d = one(at(row(Shape::Variant), "event", "payload"));
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("discriminated_union"));
+        assert_eq!(d.kept_as, Some(KeptAs::Variant));
+        keep_is_largest(&d);
+
+        // A sparse struct explained by a type column, with no list beneath.
+        let mut shot = at(row(Shape::Struct), "event", "shot");
+        shot.non_null_rows = 3;
+        shot.fields = fields(&[("xg", "DOUBLE"), ("outcome", "VARCHAR")]);
+        shot.discriminator = Some(Discriminator {
+            column: "type".into(),
+            explained: 1.0,
+        });
+        let d = one(shot);
+        assert_eq!(d.guard, Some("discriminated_union"));
+        assert_eq!(d.kept_as, Some(KeptAs::Struct));
+    }
+
+    #[test]
+    fn an_empty_column_is_kept() {
+        let mut r = at(row(Shape::ListStruct), "t", "items");
+        r.non_null_rows = 0;
+        r.lengths = None;
+        r.fields = fields(&[("a", "VARCHAR"), ("b", "VARCHAR"), ("c", "VARCHAR")]);
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("no_populated_rows"));
+        assert!(
+            d.evidence[0].contains("no populated rows"),
+            "{:?}",
+            d.evidence
+        );
+        assert!(d.scores.extract.is_finite() && d.scores.keep.is_finite());
+        keep_is_largest(&d);
+
+        let mut none = at(row(Shape::Struct), "t", "s");
+        none.rows = 0;
+        none.non_null_rows = 0;
+        let d = one(none);
+        assert_eq!(d.guard, Some("no_populated_rows"));
+    }
+
+    #[test]
+    fn a_bounded_column_is_kept() {
+        let mut r = at(row(Shape::ListScalar), "t", "huge");
+        r.element_type = Some("VARCHAR".into());
+        r.key_overlaps = vec![overlap("p", "sku", 1.0)];
+        r.bounded = Some("2000000 elements, over the 100000 read: elements sampled".into());
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("bounded"));
+        assert!(
+            d.evidence[0].contains("elements sampled"),
+            "{:?}",
+            d.evidence
+        );
+        keep_is_largest(&d);
+    }
+
+    // --- Extractions ---------------------------------------------------------
+
+    #[test]
+    fn a_list_of_keys_becomes_a_bridge() {
+        let mut r = at(row(Shape::ListScalar), "formula", "versioned_formulae");
+        r.element_type = Some("VARCHAR".into());
+        r.key_overlaps = vec![overlap("formula", "name", 0.95)];
+        let keys = [key("formula", "name", "VARCHAR")];
+        let d = propose(&[r], &keys, &[]).remove(0);
+        assert_eq!(d.action, Action::ExtractTable);
+        let x = d.extraction.unwrap();
+        assert_eq!(x.kind, ExtractKind::ListOfKeys);
+        assert_eq!(x.name, "formula_versioned_formulae");
+        assert_eq!(x.parent, "formula");
+        assert_eq!(x.paths, vec!["versioned_formulae"]);
+        assert_eq!(x.item_column.as_deref(), Some("versioned_formula"));
+        assert_eq!(x.key, vec!["name", "versioned_formula"]);
+        assert_eq!(x.target, Some(("formula".into(), "name".into())));
+        assert!(d.scores.extract >= d.scores.keep + EXTRACT_MARGIN);
+    }
+
+    fn line_items() -> NestedColumnEvidence {
+        let mut r = at(row(Shape::ListStruct), "orders", "line_items");
+        r.duckdb_type = "STRUCT(sku VARCHAR, qty INTEGER, unit_price DECIMAL(9,2))[]".into();
+        r.rows = 200;
+        r.non_null_rows = 200;
+        r.lengths = lengths(1, 5);
+        r.element_type = Some("STRUCT(sku VARCHAR, qty INTEGER, unit_price DECIMAL(9,2))".into());
+        r.fields = fields(&[
+            ("sku", "VARCHAR"),
+            ("qty", "INTEGER"),
+            ("unit_price", "DECIMAL(9,2)"),
+        ]);
+        r.inner_ids = vec![
+            InnerId {
+                field: "sku".into(),
+                unique_overall: false,
+                unique_in_parent: false,
+                points_at: Some(overlap("products", "sku", 1.0)),
+            },
+            // A coincidence: quantities 1 to 4 are also order ids.
+            InnerId {
+                field: "qty".into(),
+                unique_overall: false,
+                unique_in_parent: false,
+                points_at: Some(overlap("orders", "order_id", 1.0)),
+            },
+        ];
+        r
+    }
+
+    fn orders_keys() -> Vec<TableKey> {
+        vec![
+            key("customers", "customer_id", "VARCHAR"),
+            key("orders", "order_id", "INTEGER"),
+            key("products", "sku", "VARCHAR"),
+        ]
+    }
+
+    #[test]
+    fn a_list_of_records_becomes_a_child_keyed_by_position() {
+        let d = propose(&[line_items()], &orders_keys(), &[]).remove(0);
+        assert_eq!(d.action, Action::ExtractTable);
+        let x = d.extraction.unwrap();
+        assert_eq!(x.kind, ExtractKind::ListOfRecords);
+        assert_eq!(x.name, "orders_line_items");
+        assert_eq!(x.key, vec!["order_id", "position"]);
+        assert_eq!(x.target, Some(("products".into(), "sku".into())));
+        assert_eq!(x.item_column, None);
+    }
+
+    #[test]
+    fn an_inner_id_unique_overall_is_the_key() {
+        let mut r = line_items();
+        r.inner_ids.push(InnerId {
+            field: "line_id".into(),
+            unique_overall: true,
+            unique_in_parent: true,
+            points_at: None,
+        });
+        let x = propose(&[r.clone()], &orders_keys(), &[])
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert_eq!(x.key, vec!["line_id"]);
+
+        // Unique only within its order: the order's key, then the id.
+        r.inner_ids.last_mut().unwrap().unique_overall = false;
+        let x = propose(&[r], &orders_keys(), &[])
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert_eq!(x.key, vec!["order_id", "line_id"]);
+    }
+
+    #[test]
+    fn value_named_struct_fields_become_rows() {
+        let mut r = at(row(Shape::Struct), "bottle", "stable.files");
+        r.fields = fields(&[
+            ("arm64_sonoma", "STRUCT(url VARCHAR, sha256 VARCHAR)"),
+            ("arm64_ventura", "STRUCT(url VARCHAR, sha256 VARCHAR)"),
+            ("x86_64_linux", "STRUCT(url VARCHAR, sha256 VARCHAR)"),
+        ]);
+        r.all_fields_same_type = true;
+        r.field_names_look_like_values = true;
+        // A struct field below it is carried inside the table, not decided alone.
+        let mut inner = at(row(Shape::Struct), "bottle", "stable.files.arm64_sonoma");
+        inner.fields = fields(&[("url", "VARCHAR"), ("sha256", "VARCHAR")]);
+        let keys = [key("bottle", "name", "VARCHAR")];
+        let out = propose(&[inner, r], &keys, &[]);
+        let d = &out[0];
+        assert_eq!(d.column_path, "stable.files");
+        assert_eq!(d.action, Action::ExtractTable);
+        let x = d.extraction.as_ref().unwrap();
+        assert_eq!(x.kind, ExtractKind::HomogeneousStruct);
+        assert_eq!(x.name, "bottle_files");
+        assert_eq!(x.key, vec!["name", "key"]);
+        assert_eq!(x.item_column.as_deref(), Some("key"));
+        assert_eq!(out[1].action, Action::KeepNested);
+        assert!(
+            out[1].evidence[0].contains("stable.files"),
+            "{:?}",
+            out[1].evidence
+        );
+    }
+
+    #[test]
+    fn a_map_becomes_rows() {
+        let mut r = at(row(Shape::Map), "formula", "variations");
+        r.key_type = Some("VARCHAR".into());
+        r.element_type = Some("STRUCT(dependencies VARCHAR[])".into());
+        r.all_fields_same_type = true;
+        r.field_names_look_like_values = true;
+        let keys = [key("formula", "name", "VARCHAR")];
+        let d = propose(&[r], &keys, &[]).remove(0);
+        assert_eq!(d.action, Action::ExtractTable);
+        let x = d.extraction.unwrap();
+        assert_eq!(x.kind, ExtractKind::MapKeys);
+        assert_eq!(x.name, "formula_variations");
+        assert_eq!(x.key, vec!["name", "key"]);
+        assert_eq!(x.item_column.as_deref(), Some("key"));
+    }
+
+    fn key_list(table: &str, path: &str, target: (&str, &str)) -> NestedColumnEvidence {
+        let mut r = at(row(Shape::ListScalar), table, path);
+        r.element_type = Some("VARCHAR".into());
+        r.key_overlaps = vec![overlap(target.0, target.1, 1.0)];
+        r
+    }
+
+    #[test]
+    fn parallel_lists_zip_into_one_table() {
+        let group = vec![
+            "answers.answer_id".to_string(),
+            "answers.question_id".to_string(),
+        ];
+        let mut a = key_list("squad", "answers.answer_id", ("answer", "answer_id"));
+        let mut b = key_list("squad", "answers.question_id", ("question", "question_id"));
+        a.parallel_group = group.clone();
+        b.parallel_group = group.clone();
+        // A guarded third list in the group stays out of the table.
+        let mut c = at(row(Shape::ListScalar), "squad", "answers.text");
+        c.element_type = Some("VARCHAR".into());
+        let all = vec![
+            "answers.answer_id".to_string(),
+            "answers.question_id".to_string(),
+            "answers.text".to_string(),
+        ];
+        a.parallel_group = all.clone();
+        b.parallel_group = all.clone();
+        c.parallel_group = all;
+        let keys = [key("squad", "id", "VARCHAR")];
+        let out = propose(&[c, b, a], &keys, &[]);
+        let x = out[0].extraction.clone().unwrap();
+        assert_eq!(x.kind, ExtractKind::ZippedArrays);
+        assert_eq!(x.paths, group);
+        assert_eq!(x.name, "squad_answer");
+        assert_eq!(x.key, vec!["id", "position"]);
+        assert_eq!(out[1].extraction.as_ref(), Some(&x));
+        assert_eq!(out[2].action, Action::KeepNested);
+        assert_eq!(out[2].guard, Some("code_bag"));
+    }
+
+    #[test]
+    fn sibling_lists_combine_with_a_kind_column() {
+        let group = vec![
+            "build_dependencies".to_string(),
+            "dependencies".to_string(),
+            "test_dependencies".to_string(),
+        ];
+        let rows: Vec<_> = group
+            .iter()
+            .map(|p| {
+                let mut r = key_list("formula", p, ("formula", "name"));
+                r.sibling_group = group.clone();
+                r
+            })
+            .collect();
+        let keys = [key("formula", "name", "VARCHAR")];
+        let out = propose(&rows, &keys, &[]);
+        let x = out[0].extraction.clone().unwrap();
+        assert_eq!(x.kind, ExtractKind::CombinedSiblings);
+        assert_eq!(x.name, "formula_dependency");
+        assert_eq!(x.paths, group);
+        assert_eq!(x.source_column.as_deref(), Some("kind"));
+        assert_eq!(x.item_column.as_deref(), Some("dependency"));
+        assert_eq!(x.key, vec!["name", "kind", "dependency"]);
+        assert_eq!(x.target, Some(("formula".into(), "name".into())));
+        assert!(out.iter().all(|d| d.extraction.as_ref() == Some(&x)));
+
+        // Lists inside one struct take the struct's name.
+        let group = vec![
+            "vulnerabilities.open".to_string(),
+            "vulnerabilities.patched".to_string(),
+        ];
+        let mut rows = Vec::new();
+        for p in &group {
+            let mut r = at(row(Shape::ListStruct), "formula", p);
+            r.fields = fields(&[
+                ("id", "VARCHAR"),
+                ("severity", "VARCHAR"),
+                ("url", "VARCHAR"),
+            ]);
+            r.sibling_group = group.clone();
+            rows.push(r);
+        }
+        let x = propose(&rows, &keys, &[]).remove(0).extraction.unwrap();
+        assert_eq!(x.name, "formula_vulnerability");
+        assert_eq!(x.key, vec!["name", "kind", "position"]);
+    }
+
+    #[test]
+    fn a_subtype_array_is_filtered_by_its_discriminator() {
+        let mut payload = at(row(Shape::Struct), "event", "payload");
+        payload.non_null_rows = 30;
+        payload.fields = fields(&[
+            ("size", "INTEGER"),
+            (
+                "commits",
+                "STRUCT(sha VARCHAR, message VARCHAR, url VARCHAR)[]",
+            ),
+        ]);
+        payload.discriminator = Some(Discriminator {
+            column: "type".into(),
+            explained: 1.0,
+        });
+        let mut commits = at(row(Shape::ListStruct), "event", "payload.commits");
+        commits.non_null_rows = 30;
+        commits.fields = fields(&[
+            ("sha", "VARCHAR"),
+            ("message", "VARCHAR"),
+            ("url", "VARCHAR"),
+        ]);
+        let keys = [key("event", "id", "VARCHAR")];
+        let out = propose(&[commits, payload], &keys, &[]);
+        assert_eq!(out[0].column_path, "payload");
+        assert_eq!(out[0].action, Action::KeepNested);
+        assert_eq!(out[0].guard, Some("attribute_struct"));
+        let x = out[1].extraction.clone().unwrap();
+        assert_eq!(x.kind, ExtractKind::SubtypeArray);
+        assert_eq!(x.filter.as_deref(), Some("type"));
+        assert_eq!(x.name, "event_commits");
+        assert_eq!(x.key, vec!["id", "position"]);
+    }
+
+    #[test]
+    fn twenty_keys_repack_to_a_struct_twenty_one_to_a_map() {
+        let repack = |distinct, dup, reuse| {
+            let mut r = row(Shape::ListStruct);
+            r.fields = fields(&[("key", "VARCHAR"), ("value", "VARCHAR")]);
+            r.key_value = kv(distinct, dup, reuse);
+            one(r).simplify
+        };
+        assert_eq!(
+            repack(REPACK_STRUCT_MAX_KEYS, 1, 1.0),
+            Some(SimplifyKind::RepackStruct)
+        );
+        assert_eq!(
+            repack(REPACK_STRUCT_MAX_KEYS + 1, 1, 1.0),
+            Some(SimplifyKind::RepackMap)
+        );
+        assert_eq!(repack(5, 2, 1.0), Some(SimplifyKind::RepackMap));
+        assert_eq!(repack(5, 1, 0.4), Some(SimplifyKind::RepackMap));
+        assert_eq!(repack(5, 1, 0.5), Some(SimplifyKind::RepackStruct));
+    }
+
+    #[test]
+    fn a_marginal_lead_keeps_nested() {
+        // One field with an identifying value: a lead, but under the margin.
+        let mut r = at(row(Shape::ListStruct), "t", "shas");
+        r.fields = fields(&[("sha", "VARCHAR")]);
+        r.inner_ids = vec![InnerId {
+            field: "sha".into(),
+            unique_overall: true,
+            unique_in_parent: true,
+            points_at: None,
+        }];
+        let d = one(r);
+        assert!(d.scores.extract > d.scores.keep, "{:?}", d.scores);
+        assert!(d.scores.extract < d.scores.keep + EXTRACT_MARGIN);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, None);
+        assert_eq!(d.kept_as, Some(KeptAs::List));
+        assert!(d.evidence[0].contains("margin"), "{:?}", d.evidence);
+    }
+
+    #[test]
+    fn a_rejected_extraction_is_kept_and_says_so() {
+        let rejected = [("orders".to_string(), "line_items".to_string())];
+        let d = propose(&[line_items()], &orders_keys(), &rejected).remove(0);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("rejected"));
+        assert_eq!(d.extraction, None);
+        assert!(d.evidence[0].contains("explorer"), "{:?}", d.evidence);
+        keep_is_largest(&d);
+    }
+
+    #[test]
+    fn a_keyless_parent_points_by_row() {
+        let x = propose(&[line_items()], &[], &[])
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert_eq!(x.key, vec!["parent_row", "position"]);
+        let r = key_list("orders", "related_skus", ("products", "sku"));
+        let x = propose(&[r], &[], &[]).remove(0).extraction.unwrap();
+        assert_eq!(x.key, vec!["parent_row", "related_sku"]);
+    }
+
+    #[test]
+    fn decisions_are_sorted_and_deterministic() {
+        let rows = orders_rows();
+        let first = propose(&rows, &orders_keys(), &[]);
+        let paths: Vec<_> = first
+            .iter()
+            .map(|d| (d.table.clone(), d.column_path.clone()))
+            .collect();
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted);
+        for shift in 1..rows.len() {
+            let mut shuffled = rows.clone();
+            shuffled.rotate_left(shift);
+            shuffled.swap(0, rows.len() - 1);
+            assert_eq!(propose(&shuffled, &orders_keys(), &[]), first);
+        }
+    }
+
+    #[test]
+    fn singular_handles_ies_es_s() {
+        assert_eq!(singular("dependencies"), "dependency");
+        assert_eq!(singular("files"), "file");
+        assert_eq!(singular("line_items"), "line_item");
+        assert_eq!(singular("addresses"), "address");
+        assert_eq!(singular("boxes"), "box");
+        assert_eq!(singular("matches"), "match");
+        assert_eq!(singular("versioned_formulae"), "versioned_formula");
+        assert_eq!(singular("related_skus"), "related_sku");
+        assert_eq!(singular("address"), "address");
+        assert_eq!(singular("data"), "data");
+    }
+
+    // --- Pointers and constants ----------------------------------------------
+
+    #[test]
+    fn a_pointer_needs_overlap_agreement_and_for_integers_a_name() {
+        let o = overlap("orders", "order_id", 1.0);
+        // The fixture's coincidence: quantities 1 to 4 are order ids too.
+        assert!(!is_real_pointer("qty", "INTEGER", &o));
+        assert!(is_real_pointer("order_id", "INTEGER", &o));
+        assert!(is_real_pointer("order_ids", "BIGINT", &o));
+        assert!(is_real_pointer("parent_order", "INTEGER", &o));
+        // Text needs no name.
+        let sku = overlap("products", "sku", 0.95);
+        assert!(is_real_pointer("anything", "VARCHAR", &sku));
+        assert!(!is_real_pointer(
+            "anything",
+            "VARCHAR",
+            &overlap("products", "sku", 0.79)
+        ));
+        let mut disagree = sku.clone();
+        disagree.types_agree = false;
+        assert!(!is_real_pointer("sku", "VARCHAR", &disagree));
+    }
+
+    #[test]
+    fn no_extract_score_beats_a_guard() {
+        let every = EXTRACT_KEYS
+            + EXTRACT_RECORDS
+            + EXTRACT_INNER_ID
+            + EXTRACT_MULTIPLE
+            + EXTRACT_VALUE_NAMES;
+        assert!(every < KEEP_PRIOR + KEEP_GUARD + EXTRACT_MARGIN);
+        // A neatening guard's own weight decides it against keeping.
+        for w in [SIMPLIFY_WRAPPER, SIMPLIFY_SINGLETON, SIMPLIFY_KEY_VALUE] {
+            assert!(w >= KEEP_PRIOR + SIMPLIFY_MARGIN);
+        }
+    }
+
+    #[test]
+    fn wire_names_are_snake_case() {
+        assert_eq!(Action::ExtractTable.as_str(), "extract_table");
+        assert_eq!(Action::SimplifyOrRepack.as_str(), "simplify_or_repack");
+        assert_eq!(Action::KeepNested.as_str(), "keep_nested");
+        assert_eq!(ExtractKind::ListOfKeys.as_str(), "list_of_keys");
+        assert_eq!(
+            ExtractKind::HomogeneousStruct.as_str(),
+            "homogeneous_struct"
+        );
+        assert_eq!(ExtractKind::CombinedSiblings.as_str(), "combined_siblings");
+        assert_eq!(
+            SimplifyKind::CollapseSingleton.as_str(),
+            "collapse_singleton"
+        );
+        assert_eq!(SimplifyKind::RepackMap.as_str(), "repack_map");
+    }
+
+    // --- The orders fixture --------------------------------------------------
+
+    /// The seven nested columns of `tests/role-fixtures/nested-orders`, as
+    /// measurement reads them.
+    fn orders_rows() -> Vec<NestedColumnEvidence> {
+        let o = |shape, path: &str, ty: &str| {
+            let mut r = at(row(shape), "orders", path);
+            r.duckdb_type = ty.into();
+            r.rows = 200;
+            r.non_null_rows = 200;
+            r
+        };
+        let mut shipping = o(
+            Shape::Struct,
+            "shipping_address",
+            "STRUCT(street VARCHAR, city VARCHAR, postcode VARCHAR)",
+        );
+        shipping.fields = fields(&[
+            ("street", "VARCHAR"),
+            ("city", "VARCHAR"),
+            ("postcode", "VARCHAR"),
+        ]);
+        shipping.all_fields_same_type = true;
+
+        let mut tags = o(Shape::ListScalar, "tags", "VARCHAR[]");
+        tags.non_null_rows = 150;
+        tags.lengths = Some(Lengths {
+            distinct_elements: Some(8),
+            ..lengths(1, 3).unwrap()
+        });
+        tags.element_type = Some("VARCHAR".into());
+
+        let mut attributes = o(
+            Shape::ListStruct,
+            "attributes",
+            "STRUCT(\"key\" VARCHAR, \"value\" VARCHAR)[]",
+        );
+        attributes.non_null_rows = 150;
+        attributes.lengths = lengths(1, 3);
+        attributes.fields = fields(&[("key", "VARCHAR"), ("value", "VARCHAR")]);
+        attributes.all_fields_same_type = true;
+        attributes.inner_ids = vec![InnerId {
+            field: "key".into(),
+            unique_overall: false,
+            unique_in_parent: true,
+            points_at: None,
+        }];
+        attributes.key_value = kv(6, 1, 1.0);
+
+        let mut billing = o(
+            Shape::ListStruct,
+            "billing_contacts",
+            "STRUCT(\"name\" VARCHAR, email VARCHAR)[]",
+        );
+        billing.lengths = lengths(1, 1);
+        billing.fields = fields(&[("name", "VARCHAR"), ("email", "VARCHAR")]);
+        billing.all_fields_same_type = true;
+        billing.inner_ids = vec![
+            InnerId {
+                field: "name".into(),
+                unique_overall: true,
+                unique_in_parent: true,
+                points_at: None,
+            },
+            InnerId {
+                field: "email".into(),
+                unique_overall: true,
+                unique_in_parent: true,
+                points_at: None,
+            },
+        ];
+
+        let mut related = o(Shape::ListScalar, "related_skus", "VARCHAR[]");
+        related.non_null_rows = 150;
+        related.lengths = Some(Lengths {
+            distinct_elements: Some(25),
+            ..lengths(1, 3).unwrap()
+        });
+        related.element_type = Some("VARCHAR".into());
+        related.key_overlaps = vec![overlap("products", "sku", 1.0)];
+
+        let mut note = o(
+            Shape::TextStruct,
+            "note",
+            "STRUCT(\"#text\" VARCHAR, lang VARCHAR)",
+        );
+        note.fields = fields(&[("#text", "VARCHAR"), ("lang", "VARCHAR")]);
+        note.all_fields_same_type = true;
+
+        let mut items = line_items();
+        items.duckdb_type = "STRUCT(sku VARCHAR, qty INTEGER, unit_price DECIMAL(9,2))[]".into();
+        vec![shipping, tags, attributes, billing, related, note, items]
+    }
+
+    #[test]
+    fn the_orders_fixture_shapes_decide_as_the_answer_key_says() {
+        let out = propose(&orders_rows(), &orders_keys(), &[]);
+        let by = |p: &str| out.iter().find(|d| d.column_path == p).unwrap();
+
+        let items = by("line_items");
+        assert_eq!(items.action, Action::ExtractTable);
+        let x = items.extraction.as_ref().unwrap();
+        assert_eq!(x.kind, ExtractKind::ListOfRecords);
+        assert_eq!(x.name, "orders_line_items");
+        assert_eq!(x.key, vec!["order_id", "position"]);
+        assert_eq!(x.target, Some(("products".into(), "sku".into())));
+
+        let related = by("related_skus");
+        assert_eq!(related.action, Action::ExtractTable);
+        let x = related.extraction.as_ref().unwrap();
+        assert_eq!(x.kind, ExtractKind::ListOfKeys);
+        assert_eq!(x.name, "orders_related_skus");
+        assert_eq!(x.key, vec!["order_id", "related_sku"]);
+        assert_eq!(x.target, Some(("products".into(), "sku".into())));
+
+        let shipping = by("shipping_address");
+        assert_eq!(shipping.action, Action::KeepNested);
+        assert_eq!(shipping.kept_as, Some(KeptAs::Struct));
+
+        let tags = by("tags");
+        assert_eq!(tags.action, Action::KeepNested);
+        assert_eq!(tags.kept_as, Some(KeptAs::List));
+
+        let simplified = |p: &str| (by(p).action, by(p).simplify);
+        assert_eq!(
+            simplified("attributes"),
+            (Action::SimplifyOrRepack, Some(SimplifyKind::RepackStruct))
+        );
+        assert_eq!(
+            simplified("billing_contacts"),
+            (
+                Action::SimplifyOrRepack,
+                Some(SimplifyKind::CollapseSingleton)
+            )
+        );
+        assert_eq!(
+            simplified("note"),
+            (Action::SimplifyOrRepack, Some(SimplifyKind::UnwrapText))
+        );
+        assert_eq!(out.len(), 7);
+        assert!(out.iter().all(|d| !d.evidence.is_empty()));
+    }
+}
