@@ -7,15 +7,14 @@
 //! brewtrend` fetches into `DOVETAIL_CORPUS`; without them it says why and
 //! skips. It builds every table with the key's SQL and checks the SQL builds
 //! exactly the key's tables, each key is unique and filled, each pointer finds
-//! its parent, and each kept column is there. The json extension is installed
-//! from DuckDB's repository on the first run, since dovetail's build does not
-//! compile it in.
+//! its parent, and each kept and simplified column is there. The shared checks
+//! live in `common::nested`.
 
-use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use dovetail_core::nested_key::{consistency_problems, created_tables, load_nested_key, NestedKey};
-use dovetail_core::role_key::load_answer_key;
+use dovetail_core::nested_key::{load_nested_key, NestedKey};
+
+mod common;
 
 /// The share of a pointer's rows whose value must be a key of its parent.
 /// Homebrew's lists name a few packages that are aliases (openssl for
@@ -58,26 +57,11 @@ fn nested_keys_are_consistent() {
     let mut problems = Vec::new();
     for (stem, key, sql) in nested_sets() {
         let path = nested_dir().join(format!("{stem}.json"));
-        let roles = load_answer_key(&path).unwrap_or_else(|e| panic!("{e}"));
-        if key.name != stem {
-            problems.push(format!("{stem}.json: named `{}`", key.name));
-        }
-        let role_tables: BTreeSet<String> = roles.tables.keys().cloned().collect();
-        for c in &roles.combinations {
-            if !role_tables.contains(&c.name) {
-                problems.push(format!("{stem}: combination `{}`: no such table", c.name));
+        problems.extend(common::nested::key_consistency_problems(&stem, &path, &sql));
+        for (name, t) in &key.tables {
+            if t.unpicks.is_none() {
+                problems.push(format!("{stem}.{name}: no `unpicks`"));
             }
-        }
-        for f in &roles.folds {
-            if !role_tables.contains(&f.reference) || !role_tables.contains(&f.into) {
-                problems.push(format!(
-                    "{stem}: fold of `{}` into `{}`: no such table",
-                    f.reference, f.into
-                ));
-            }
-        }
-        for p in consistency_problems(&key, &role_tables, &created_tables(&sql)) {
-            problems.push(format!("{stem}: {p}"));
         }
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
@@ -104,121 +88,16 @@ fn nested_keys_hold_on_the_data() {
         }
         let conn = duckdb::Connection::open_in_memory().expect("an in-memory DuckDB");
         let search_path = data.to_string_lossy().replace('\'', "''");
-        conn.execute_batch(&format!(
-            "INSTALL json; LOAD json; SET file_search_path = '{search_path}';"
-        ))
-        .expect("load the json extension");
+        conn.execute_batch(&format!("SET file_search_path = '{search_path}';"))
+            .expect("set the search path");
         conn.execute_batch(&sql)
             .unwrap_or_else(|e| panic!("{stem}.sql: {e}"));
-        let mut stmt = conn
-            .prepare("SELECT lower(table_name) FROM duckdb_tables() WHERE NOT temporary")
-            .expect("read the catalogue");
-        let built: BTreeSet<String> = stmt
-            .query_map([], |r| r.get(0))
-            .expect("read the catalogue")
-            .collect::<Result<_, _>>()
-            .expect("read the catalogue");
-        let listed: BTreeSet<String> = key.tables.keys().cloned().collect();
-        if built != listed {
-            problems.push(format!(
-                "{stem}.sql builds {:?} beyond the key and lacks {:?}",
-                built.difference(&listed).collect::<Vec<_>>(),
-                listed.difference(&built).collect::<Vec<_>>()
-            ));
-        }
-
-        for (name, t) in &key.tables {
-            let cols = t
-                .key
-                .iter()
-                .map(|c| quote(c))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let filled = t
-                .key
-                .iter()
-                .map(|c| format!("{} IS NOT NULL", quote(c)))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            let (rows, distinct, unfilled): (i64, i64, i64) = conn
-                .query_row(
-                    &format!(
-                        "SELECT count(*), (SELECT count(*) FROM (SELECT DISTINCT {cols} FROM {t})), \
-                         count(*) FILTER (WHERE NOT ({filled})) FROM {t}",
-                        t = quote(name)
-                    ),
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .unwrap_or_else(|e| panic!("{stem}.{name}: {e}"));
-            eprintln!("{stem}.{name}: {rows} rows");
-            if rows == 0 {
-                problems.push(format!("{stem}.{name}: no rows"));
-            }
-            if distinct != rows {
-                problems.push(format!(
-                    "{stem}.{name}: key ({cols}) has {distinct} distinct values over {rows} rows"
-                ));
-            }
-            if unfilled > 0 {
-                problems.push(format!(
-                    "{stem}.{name}: {unfilled} rows with part of the key empty"
-                ));
-            }
-            for p in &t.points_at {
-                let parent_key = &key.tables[&p.table].key[0];
-                let (pointed, found): (i64, i64) = conn
-                    .query_row(
-                        &format!(
-                            "SELECT count(c.{col}), count(p.{pk}) FROM {t} c \
-                             LEFT JOIN (SELECT DISTINCT {pk} FROM {parent}) p ON c.{col} = p.{pk}",
-                            col = quote(&p.column),
-                            pk = quote(parent_key),
-                            t = quote(name),
-                            parent = quote(&p.table)
-                        ),
-                        [],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or_else(|e| panic!("{stem}.{name}.{}: {e}", p.column));
-                let share = if pointed == 0 {
-                    0.0
-                } else {
-                    found as f64 / pointed as f64
-                };
-                eprintln!(
-                    "{stem}.{name}.{} -> {}: {found}/{pointed} found ({:.1}%)",
-                    p.column,
-                    p.table,
-                    share * 100.0
-                );
-                if share < MIN_POINTER_SHARE {
-                    problems.push(format!(
-                        "{stem}.{name}.{} -> {}: only {found} of {pointed} rows find their parent",
-                        p.column, p.table
-                    ));
-                }
-            }
-        }
-        for k in &key.kept_nested {
-            let n: i64 = conn
-                .query_row(
-                    "SELECT count(*) FROM duckdb_columns() WHERE table_name = ? AND column_name = ?",
-                    [&k.table, &k.column],
-                    |r| r.get(0),
-                )
-                .expect("read the catalogue");
-            if n != 1 {
-                problems.push(format!(
-                    "{stem}: kept `{}.{}` is not a column",
-                    k.table, k.column
-                ));
-            }
-        }
+        problems.extend(common::nested::key_data_problems(
+            &stem,
+            &conn,
+            &key,
+            MIN_POINTER_SHARE,
+        ));
     }
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-fn quote(ident: &str) -> String {
-    format!("\"{}\"", ident.replace('"', "\"\""))
 }

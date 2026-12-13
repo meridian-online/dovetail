@@ -41,8 +41,9 @@ jaq-json = "2"
 tempfile = "3"
 
 [dev-dependencies]
-# The tests open DuckDB, so they build it in; see `duckdb` above.
-duckdb = { version = "=1.20001.0", features = ["bundled"] }
+# The tests open DuckDB, so they build it in; see `duckdb` above. The json and
+# parquet extensions are compiled in, so nothing is installed at run time.
+duckdb = { version = "=1.20001.0", features = ["bundled", "json", "parquet"] }
 # Descriptor conformance is checked in the test suite only — jsonschema
 # stays out of the runtime dependency graph.
 jsonschema = "0.26"

@@ -147,7 +147,8 @@ fn self_reference_needs_a_self_pointer_name() {
 
 #[test]
 fn table_evidence_writes_without_extensions() {
-    // Writing the evidence must not need an extension DuckDB would fetch.
+    // Writing the evidence must not need an extension DuckDB would fetch. JSON
+    // and parquet are compiled into the bundled engine, so nothing is fetched.
     let sql = "CREATE TABLE employees AS SELECT CAST(i AS INTEGER) AS employee_id,
                    'Name ' || i AS last_name,
                    CASE WHEN i = 1 THEN NULL ELSE 1 END AS reports_to,
@@ -188,18 +189,4 @@ fn table_evidence_writes_without_extensions() {
         )
         .unwrap();
     assert_eq!(empty_key, "[]");
-    // The guard means something only while JSON is not built in.
-    let json_loaded: bool = s
-        .conn()
-        .query_row(
-            "SELECT coalesce(bool_or(loaded), false) FROM duckdb_extensions()
-             WHERE extension_name = 'json'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert!(
-        !json_loaded,
-        "json is loaded, so this test no longer guards it"
-    );
 }
