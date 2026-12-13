@@ -199,8 +199,12 @@ pub struct Extraction {
     pub parent: String,
     /// Every column path it consumes, sorted.
     pub paths: Vec<String>,
-    /// The parent pointer column(s), then the item key or `position`.
+    /// The parent pointer column(s) (see [`pointer_name`]), then the item key
+    /// or `position`.
     pub key: Vec<String>,
+    /// The parent table's own key column(s) the pointer reads from; empty
+    /// when the parent has no key and children point by [`PARENT_ROW`].
+    pub parent_key: Vec<String>,
     /// Every column that points at a table's key, sorted by column: a list of
     /// keys' item column, a list of records' pointing fields, and every
     /// member's for a zipped or combined table.
@@ -260,15 +264,74 @@ pub fn is_real_pointer(name: &str, ty: &str, o: &KeyOverlap) -> bool {
 /// Words that name no thing, only that a column identifies one.
 const GENERIC_WORDS: &[&str] = &["id", "ids", "key", "keys", "code", "no", "num"];
 
-/// A name's whole `_`-separated words, lower-cased and singular, less
-/// [`GENERIC_WORDS`].
+/// A name's words, lower-cased: split on any character that is not a letter
+/// or digit, where a lower-case letter or digit meets a capital (`userId`),
+/// and before the last capital of a run followed by a lower-case letter
+/// (`HTTPServer` → `http`, `server`).
+fn split_words(name: &str) -> Vec<String> {
+    let chars: Vec<char> = name.chars().collect();
+    let mut words = Vec::new();
+    let mut word = String::new();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !word.is_empty() {
+                words.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        if !word.is_empty() && c.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
+                words.push(std::mem::take(&mut word));
+            }
+        }
+        word.push(c);
+    }
+    if !word.is_empty() {
+        words.push(word);
+    }
+    words.into_iter().map(|w| w.to_lowercase()).collect()
+}
+
+/// A name's words ([`split_words`]), singular, less [`GENERIC_WORDS`].
 fn name_words(name: &str) -> BTreeSet<String> {
-    name.to_lowercase()
-        .split('_')
-        .filter(|w| !w.is_empty() && !GENERIC_WORDS.contains(w))
-        .map(singular)
+    split_words(name)
+        .into_iter()
+        .filter(|w| !GENERIC_WORDS.contains(&w.as_str()))
+        .map(|w| singular(&w))
         .filter(|w| !GENERIC_WORDS.contains(&w.as_str()))
         .collect()
+}
+
+/// The name a child table gives its pointer to `parent`'s key column `key`:
+/// `<singular parent>_<key>`, or `key` unchanged when its words already hold
+/// the parent's singular name. `orders.order_id` → `order_id`, `orders.id` →
+/// `order_id`, `issues.number` → `issue_number`.
+pub fn pointer_name(parent: &str, key: &str) -> String {
+    let own = split_words(&singular(parent));
+    let words = split_words(key);
+    if !own.is_empty() && words.windows(own.len()).any(|w| w == own.as_slice()) {
+        key.to_string()
+    } else {
+        format!("{}_{key}", singular(parent))
+    }
+}
+
+/// How much a key column of `table` is preferred as the parent key, lowest
+/// first: 0 for `id` or `<singular table>_id`, 1 for a name ending in `id` or
+/// `key`, 2 for any other.
+fn key_rank(table: &str, column: &str) -> u8 {
+    let words = split_words(column);
+    let mut own_id = split_words(&singular(table));
+    own_id.push("id".into());
+    if words == ["id"] || words == own_id {
+        0
+    } else if matches!(words.last().map(String::as_str), Some("id" | "key")) {
+        1
+    } else {
+        2
+    }
 }
 
 /// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
@@ -412,7 +475,10 @@ impl Scored<'_> {
 /// the explorer's refusals.
 struct Context<'a, 'b> {
     table_rows: &'b [&'a NestedColumnEvidence],
+    /// The child's pointer column(s), which lead every key.
     parent_key: Vec<String>,
+    /// The parent's own key column(s) the pointer reads from.
+    source_key: Vec<String>,
     rejected: bool,
 }
 
@@ -469,7 +535,39 @@ fn score<'a>(ev: &'a NestedColumnEvidence, cx: &Context) -> Scored<'a> {
         Shape::ListScalar | Shape::ListJson => score_value_list(&mut s, cx),
         Shape::ListStruct | Shape::ListMap => score_record_list(&mut s, cx),
     }
+    if let Some(x) = s.candidate.as_mut() {
+        x.parent_key = cx.source_key.clone();
+    }
+    avoid_pointer_clash(&mut s, cx);
     s
+}
+
+/// When an element column (the item, or a record's field) has the name of
+/// the parent pointer, the SQL renames that column, so it can be neither key
+/// nor pointer here: key by position instead and drop its target.
+fn avoid_pointer_clash(s: &mut Scored, cx: &Context) {
+    let Some(x) = s.candidate.as_mut() else {
+        return;
+    };
+    let fields = (s.ev.shape == Shape::ListStruct).then_some(&s.ev.fields);
+    let names = x
+        .item_column
+        .iter()
+        .chain(fields.into_iter().flatten().map(|(n, _)| n));
+    let clash = names
+        .filter(|n| cx.parent_key.iter().any(|p| p.eq_ignore_ascii_case(n)))
+        .cloned()
+        .collect::<Vec<String>>();
+    for name in clash {
+        let in_key = x.key.iter().any(|k| k.eq_ignore_ascii_case(&name));
+        if in_key {
+            x.key = key_then(&cx.parent_key, POSITION);
+        }
+        x.targets.retain(|t| !t.column.eq_ignore_ascii_case(&name));
+        s.evidence.push(format!(
+            "its {name} shares its name with the parent pointer, so it is renamed and is neither key nor pointer here"
+        ));
+    }
 }
 
 fn is_list_or_map(shape: Shape) -> bool {
@@ -671,8 +769,19 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
         })
         .collect();
     let pointing = pointers.first().copied();
-    if records && (ev.key_value.is_some() || (ev.fields.len() == 2 && pointing.is_none())) {
-        match &ev.key_value {
+    // A key repeating within a row cannot be repacked without losing values.
+    let repackable = ev
+        .key_value
+        .as_ref()
+        .filter(|kv| kv.max_duplicate_keys_per_row <= 1);
+    if let Some(kv) = ev.key_value.as_ref().filter(|_| repackable.is_none()) {
+        s.evidence.push(format!(
+            "its key {} repeats up to {} times in a row, so repacking would lose values",
+            kv.key_field, kv.max_duplicate_keys_per_row
+        ));
+    }
+    if records && (repackable.is_some() || (ev.fields.len() == 2 && pointing.is_none())) {
+        match repackable {
             Some(kv) => {
                 s.guard(
                     "small_pair",
@@ -832,6 +941,7 @@ fn single(
         parent: ev.table.clone(),
         paths: vec![ev.column_path.clone()],
         key,
+        parent_key: Vec::new(),
         targets,
         item_column,
         source_column: None,
@@ -845,8 +955,13 @@ fn single(
 /// names (table, column_path) pairs the explorer has refused: each is kept,
 /// its evidence saying so.
 ///
-/// A table's children point at it by its key whose column name sorts first,
-/// or by [`PARENT_ROW`] when it has none.
+/// A table's children point at it by its preferred key (`id` or
+/// `<singular table>_id` first, then a name ending in `id` or `key`, then the
+/// rest), ties going to the key that comes first in `keys`, or by
+/// [`PARENT_ROW`] when it has none. `keys` is in schema order, as
+/// [`table_keys`](crate::nested_evidence::table_keys) returns it; that order
+/// is part of this function's contract. The pointer column is named by
+/// [`pointer_name`].
 pub fn propose(
     evidence: &[NestedColumnEvidence],
     keys: &[TableKey],
@@ -860,16 +975,23 @@ pub fn propose(
         .collect();
     let mut by_table: BTreeMap<&str, Vec<&NestedColumnEvidence>> = BTreeMap::new();
     let mut parent_keys: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut source_keys: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for r in &rows {
         by_table.entry(&r.table).or_default().push(r);
-        parent_keys.entry(&r.table).or_insert_with(|| {
-            let key = keys
-                .iter()
-                .filter(|k| k.table == r.table)
-                .map(|k| &k.column)
-                .min();
-            vec![key.map_or(PARENT_ROW.to_string(), |k| k.clone())]
-        });
+        if parent_keys.contains_key(r.table.as_str()) {
+            continue;
+        }
+        let key = keys
+            .iter()
+            .enumerate()
+            .filter(|(_, k)| k.table == r.table)
+            .min_by_key(|(i, k)| (key_rank(&k.table, &k.column), *i))
+            .map(|(_, k)| k.column.clone());
+        let pointer = key
+            .as_ref()
+            .map_or(PARENT_ROW.to_string(), |k| pointer_name(&r.table, k));
+        parent_keys.insert(&r.table, vec![pointer]);
+        source_keys.insert(&r.table, key.into_iter().collect());
     }
 
     let mut scored: Vec<Scored> = rows
@@ -878,6 +1000,7 @@ pub fn propose(
             let cx = Context {
                 table_rows: &by_table[ev.table.as_str()],
                 parent_key: parent_keys[ev.table.as_str()].clone(),
+                source_key: source_keys[ev.table.as_str()].clone(),
                 rejected: refused.contains(&(ev.table.as_str(), ev.column_path.as_str())),
             };
             score(ev, &cx)
@@ -968,9 +1091,6 @@ fn decide(s: Scored, passes: bool, group: Option<(Extraction, String)>) -> Decis
 /// Keep what an extraction carries or holds consistent: a path inside an
 /// extracted path travels with that table, and a struct holding an extracted
 /// path is not neatened. Both are kept nested and say why.
-///
-/// A zipped or combined table one of whose lists travels inside another
-/// table is kept whole: every list of it is kept nested.
 fn settle_nesting(decisions: &mut [Decision], shapes: &[Shape]) {
     let extracted = |decisions: &[Decision]| -> Vec<(String, String)> {
         decisions
@@ -987,27 +1107,14 @@ fn settle_nesting(decisions: &mut [Decision], shapes: &[Shape]) {
         d.evidence.insert(0, why);
     };
     let before = extracted(decisions);
-    let mut dropped: Vec<(String, Vec<String>, String)> = Vec::new();
+    // A zipped or combined group shares one parent path, so all of it is
+    // inside an extracted path or none of it is.
     for (d, &shape) in decisions.iter_mut().zip(shapes) {
         let inside = before
             .iter()
             .find(|(t, p)| *t == d.table && d.column_path.starts_with(&format!("{p}.")));
         if let Some((_, p)) = inside {
-            if let Some(x) = d.extraction.as_ref().filter(|x| x.paths.len() > 1) {
-                dropped.push((d.table.clone(), x.paths.clone(), d.column_path.clone()));
-            }
             let why = format!("travels inside {p}, which is extracted as a table");
-            keep(d, shape, why);
-        }
-    }
-    for (d, &shape) in decisions.iter_mut().zip(shapes) {
-        let mate = d.extraction.as_ref().and_then(|x| {
-            dropped
-                .iter()
-                .find(|(t, paths, _)| *t == d.table && *paths == x.paths)
-        });
-        if let Some((_, _, member)) = mate {
-            let why = format!("shares a table with {member}, which travels inside another table");
             keep(d, shape, why);
         }
     }
@@ -1360,7 +1467,7 @@ mod tests {
         assert_eq!(x.parent, "formula");
         assert_eq!(x.paths, vec!["versioned_formulae"]);
         assert_eq!(x.item_column.as_deref(), Some("versioned_formula"));
-        assert_eq!(x.key, vec!["name", "versioned_formula"]);
+        assert_eq!(x.key, vec!["formula_name", "versioned_formula"]);
         assert_eq!(x.targets, vec![t("versioned_formula", "formula", "name")]);
         assert!(d.scores.extract >= d.scores.keep + EXTRACT_MARGIN);
     }
@@ -1460,7 +1567,7 @@ mod tests {
         let x = d.extraction.as_ref().unwrap();
         assert_eq!(x.kind, ExtractKind::HomogeneousStruct);
         assert_eq!(x.name, "bottle_files");
-        assert_eq!(x.key, vec!["name", "key"]);
+        assert_eq!(x.key, vec!["bottle_name", "key"]);
         assert_eq!(x.item_column.as_deref(), Some("key"));
         assert_eq!(out[1].action, Action::KeepNested);
         assert!(
@@ -1483,7 +1590,7 @@ mod tests {
         let x = d.extraction.unwrap();
         assert_eq!(x.kind, ExtractKind::MapKeys);
         assert_eq!(x.name, "formula_variations");
-        assert_eq!(x.key, vec!["name", "key"]);
+        assert_eq!(x.key, vec!["formula_name", "key"]);
         assert_eq!(x.item_column.as_deref(), Some("key"));
     }
 
@@ -1514,7 +1621,7 @@ mod tests {
         assert_eq!(x.paths, group);
         assert_eq!(x.name, "squad_answer");
         // Keyed by position; both lists' pointers survive.
-        assert_eq!(x.key, vec!["id", "position"]);
+        assert_eq!(x.key, vec!["squad_id", "position"]);
         assert_eq!(
             x.targets,
             vec![
@@ -1554,7 +1661,7 @@ mod tests {
         assert_eq!(x.kind, ExtractKind::ZippedArrays);
         assert_eq!(x.paths, group);
         assert_eq!(x.targets, vec![t("conflicts_with", "formula", "name")]);
-        assert_eq!(x.key, vec!["name", "position"]);
+        assert_eq!(x.key, vec!["formula_name", "position"]);
         assert_eq!(x.item_column.as_deref(), Some("conflicts_with"));
         let rider = &out[1];
         assert_eq!(rider.column_path, "conflicts_with_reasons");
@@ -1593,7 +1700,7 @@ mod tests {
         assert_eq!(x.name, "t_answer");
         assert!(x.targets.is_empty());
         assert_eq!(x.item_column, None);
-        assert_eq!(x.key, vec!["id", "position"]);
+        assert_eq!(x.key, vec!["t_id", "position"]);
         assert_eq!(out[1].extraction.as_ref(), Some(&x));
     }
 
@@ -1702,7 +1809,7 @@ mod tests {
         assert_eq!(x.paths, group);
         assert_eq!(x.source_column.as_deref(), Some("kind"));
         assert_eq!(x.item_column.as_deref(), Some("dependency"));
-        assert_eq!(x.key, vec!["name", "kind", "dependency"]);
+        assert_eq!(x.key, vec!["formula_name", "kind", "dependency"]);
         assert_eq!(x.targets, vec![t("dependency", "formula", "name")]);
         assert!(out.iter().all(|d| d.extraction.as_ref() == Some(&x)));
 
@@ -1724,7 +1831,7 @@ mod tests {
         }
         let x = propose(&rows, &keys, &[]).remove(0).extraction.unwrap();
         assert_eq!(x.name, "formula_vulnerability");
-        assert_eq!(x.key, vec!["name", "kind", "position"]);
+        assert_eq!(x.key, vec!["formula_name", "kind", "position"]);
     }
 
     #[test]
@@ -1758,7 +1865,7 @@ mod tests {
         assert_eq!(x.kind, ExtractKind::SubtypeArray);
         assert_eq!(x.filter.as_deref(), Some("type"));
         assert_eq!(x.name, "event_commits");
-        assert_eq!(x.key, vec!["id", "position"]);
+        assert_eq!(x.key, vec!["event_id", "position"]);
     }
 
     #[test]
@@ -1777,7 +1884,8 @@ mod tests {
             repack(REPACK_STRUCT_MAX_KEYS + 1, 1, 1.0),
             Some(SimplifyKind::RepackMap)
         );
-        assert_eq!(repack(5, 2, 1.0), Some(SimplifyKind::RepackMap));
+        // A key repeating within a row is never repacked.
+        assert_eq!(repack(5, 2, 1.0), None);
         assert_eq!(repack(5, 1, 0.4), Some(SimplifyKind::RepackMap));
         assert_eq!(repack(5, 1, 0.5), Some(SimplifyKind::RepackStruct));
     }
@@ -1895,8 +2003,8 @@ mod tests {
             rows.push(r);
         }
         let mut keys = orders_keys();
+        keys.insert(1, key("orders", "order_ref", "VARCHAR"));
         keys.push(key("orders", "placed_at", "DATE"));
-        keys.push(key("orders", "order_ref", "VARCHAR"));
         let first = propose(&rows, &keys, &[]);
         let grouped: BTreeSet<ExtractKind> = first
             .iter()
@@ -1907,7 +2015,7 @@ mod tests {
             grouped.contains(&ExtractKind::CombinedSiblings),
             "{grouped:?}"
         );
-        // The key whose name sorts first points children at their parent.
+        // An id is preferred over the other unique columns.
         let items = first
             .iter()
             .find(|d| d.column_path == "line_items")
@@ -1924,11 +2032,133 @@ mod tests {
             let mut shuffled = rows.clone();
             shuffled.rotate_left(shift);
             shuffled.swap(0, rows.len() - 1);
-            let mut moved = keys.clone();
-            moved.rotate_left(shift % keys.len());
-            moved.reverse();
+            // Tables' keys move relative to each other; each table's own
+            // keys stay in schema order.
+            let mut tables: Vec<Vec<TableKey>> = Vec::new();
+            for k in &keys {
+                match tables.iter().position(|t| t[0].table == k.table) {
+                    Some(i) => tables[i].push(k.clone()),
+                    None => tables.push(vec![k.clone()]),
+                }
+            }
+            let n = tables.len();
+            tables.rotate_left(shift % n);
+            let moved: Vec<TableKey> = tables.into_iter().flatten().collect();
             assert_eq!(propose(&shuffled, &moved, &[]), first);
         }
+    }
+
+    #[test]
+    fn words_split_on_case_and_punctuation() {
+        assert_eq!(split_words("userId"), ["user", "id"]);
+        assert_eq!(split_words("HTTPServer-name"), ["http", "server", "name"]);
+        assert_eq!(split_words("order_ids"), ["order", "ids"]);
+        assert_eq!(split_words("sha256"), ["sha256"]);
+    }
+
+    #[test]
+    fn a_pointer_is_named_for_its_parent() {
+        assert_eq!(pointer_name("orders", "order_id"), "order_id");
+        assert_eq!(pointer_name("orders", "id"), "order_id");
+        assert_eq!(pointer_name("issues", "number"), "issue_number");
+    }
+
+    fn comments() -> NestedColumnEvidence {
+        let mut r = at(row(Shape::ListStruct), "posts", "comments");
+        r.fields = fields(&[
+            ("author", "VARCHAR"),
+            ("text", "VARCHAR"),
+            ("at", "VARCHAR"),
+        ]);
+        r
+    }
+
+    #[test]
+    fn the_parent_key_prefers_an_id() {
+        let keys = [
+            key("posts", "created_at", "TIMESTAMP"),
+            key("posts", "body", "VARCHAR"),
+            key("posts", "id", "INTEGER"),
+        ];
+        let x = propose(&[comments()], &keys, &[])
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert_eq!(x.parent_key, vec!["id"]);
+        assert_eq!(x.key, vec!["post_id", "position"]);
+        // A name ending in id or key beats the rest; ties keep schema order.
+        let keys = [
+            key("posts", "body", "VARCHAR"),
+            key("posts", "slug_key", "VARCHAR"),
+            key("posts", "legacy_id", "INTEGER"),
+        ];
+        let x = propose(&[comments()], &keys, &[])
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert_eq!(x.parent_key, vec!["slug_key"]);
+        // No key: children point by row and read no parent column.
+        let x = propose(&[line_items()], &[], &[])
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert!(x.parent_key.is_empty());
+    }
+
+    #[test]
+    fn an_element_column_named_as_the_pointer_is_neither_key_nor_pointer() {
+        let mut r = at(row(Shape::ListStruct), "orders", "lines");
+        r.fields = fields(&[
+            ("order_id", "INTEGER"),
+            ("sku", "VARCHAR"),
+            ("qty", "INTEGER"),
+        ]);
+        r.inner_ids = vec![InnerId {
+            field: "order_id".into(),
+            unique_overall: false,
+            unique_in_parent: true,
+            points_at: Some(overlap("orders", "id", 1.0)),
+        }];
+        let d = propose(&[r], &[key("orders", "id", "INTEGER")], &[]).remove(0);
+        let x = d.extraction.clone().unwrap();
+        assert_eq!(x.parent_key, vec!["id"]);
+        assert_eq!(x.key, vec!["order_id", "position"]);
+        assert!(x.targets.is_empty());
+        assert!(
+            d.evidence
+                .iter()
+                .any(|e| e.contains("shares its name with the parent pointer")),
+            "{:?}",
+            d.evidence
+        );
+    }
+
+    #[test]
+    fn a_key_repeating_in_a_row_is_not_repacked() {
+        // Two fields: no repack, so the pair is kept.
+        let mut pair = at(row(Shape::ListStruct), "span", "attributes");
+        pair.fields = fields(&[("key", "VARCHAR"), ("value", "VARCHAR")]);
+        pair.key_value = kv(6, 3, 1.0);
+        let d = one(pair);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.simplify, None);
+        assert_eq!(d.guard, Some("small_pair"));
+        assert!(
+            d.evidence.iter().any(|e| e.contains("would lose values")),
+            "{:?}",
+            d.evidence
+        );
+        // With a third field the elements are records: a child table.
+        let mut records = at(row(Shape::ListStruct), "span", "attributes");
+        records.fields = fields(&[
+            ("key", "VARCHAR"),
+            ("value", "VARCHAR"),
+            ("type", "VARCHAR"),
+        ]);
+        records.key_value = kv(6, 3, 1.0);
+        let d = one(records);
+        assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+        assert_eq!(d.extraction.unwrap().kind, ExtractKind::ListOfRecords);
     }
 
     #[test]
@@ -1963,6 +2193,18 @@ mod tests {
             "width",
             "INTEGER",
             &overlap("shapes", "id", 1.0)
+        ));
+        // Camel case splits into words.
+        assert!(is_real_pointer(
+            "userId",
+            "INTEGER",
+            &overlap("users", "id", 1.0)
+        ));
+        assert!(is_real_pointer("orderIds", "INTEGER", &o));
+        assert!(!is_real_pointer(
+            "reorder_level",
+            "INTEGER",
+            &overlap("orders", "id", 1.0)
         ));
         // Text needs no name.
         let sku = overlap("products", "sku", 0.95);

@@ -167,8 +167,17 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
                 })
             })
             .collect();
+        // An item named as the pointer is renamed by the SQL: key by position
+        // and drop its pointers.
+        let clash = item
+            .as_ref()
+            .is_some_and(|i| parent_key.iter().any(|p| p.eq_ignore_ascii_case(i)));
+        let targets = if clash { BTreeSet::new() } else { targets };
         let mut key = key_then(parent_key, SOURCE_COLUMN);
-        key.push(item.clone().unwrap_or_else(|| POSITION.to_string()));
+        key.push(match (&item, clash) {
+            (Some(i), false) => i.clone(),
+            _ => POSITION.to_string(),
+        });
         (
             key,
             targets,
@@ -185,6 +194,7 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
         parent: first.parent.clone(),
         paths,
         key,
+        parent_key: first.parent_key.clone(),
         targets: targets.into_iter().collect(),
         item_column,
         source_column,

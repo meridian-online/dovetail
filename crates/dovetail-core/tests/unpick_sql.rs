@@ -100,6 +100,7 @@ fn extraction(kind: ExtractKind, parent: &str, paths: &[&str], key: &[&str]) -> 
         parent: parent.into(),
         paths: strings(paths),
         key: strings(key),
+        parent_key: Vec::new(),
         targets: Vec::new(),
         item_column: None,
         source_column: None,

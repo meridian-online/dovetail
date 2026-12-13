@@ -228,7 +228,9 @@ pub struct TableKey {
 }
 
 /// Every scalar column of the session's `src` that is filled and distinct on
-/// every row of a table with rows, in table and column order.
+/// every row of a table with rows, in table and column order. That order is
+/// part of the contract: [`crate::unpick::propose`] breaks ties between a
+/// table's keys by it.
 pub fn table_keys(s: &Session) -> Result<Vec<TableKey>, EvidenceError> {
     let columns = list_columns(s.conn(), "src")?;
     let mut keys = Vec::new();
