@@ -57,6 +57,8 @@ pub const ENVELOPE_MIN_RATIO: i64 = 20;
 pub const HEADER_COLUMN: &str = "header";
 /// The most non-null values of a nested text leaf the floor types it from.
 pub const LEAF_SAMPLE: usize = 1000;
+/// The most text leaves typed in one table; the rest are left untyped.
+pub const NESTED_LEAVES_MAX: usize = 200;
 
 /// Each nested column's text leaf labels, by `(table, column)` then leaf
 /// path; see [`UnpickRun::nested_types`].
@@ -187,7 +189,7 @@ fn rounds(
     run.derived = made.derived.into_values().collect();
     run.decisions
         .sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
-    run.nested_types = type_leaves(s, &run.decisions)?;
+    run.nested_types = type_leaves(s, &run.decisions, &all)?;
     // No package carries a nested leaf's label, and the pinned FineType
     // types none, so every leaf label is the floor's.
     run.typing = "floor".to_string();
