@@ -647,26 +647,99 @@ fn a_key_first_seen_after_the_probed_rows_lands() {
     );
 }
 
-/// The VARIANT read pins its column list, and its header says what that
-/// leaves out and how to widen it.
+/// The VARIANT load pins nothing but the union column: a struct field first
+/// seen after the probed rows, in a column beside the payload, still lands.
 #[test]
-fn the_variant_load_states_its_pinned_columns() {
-    let landing = landed(&nested("events.ndjson"), "events");
-    let header: String = landing
-        .sql
+fn a_late_struct_field_beside_a_variant_payload_is_loaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let events: Vec<String> = std::fs::read_to_string(nested("events.ndjson"))
+        .unwrap()
         .lines()
-        .take_while(|l| l.starts_with("--"))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .map(String::from)
+        .collect();
+    let mut text = String::new();
+    for i in 0..10_000 {
+        let line = events[i % events.len()].strip_suffix('}').unwrap();
+        text.push_str(&format!("{line},\"meta\":{{\"a\":{i}}}}}\n"));
+    }
+    let line = events[0].strip_suffix('}').unwrap();
+    text.push_str(&format!("{line},\"meta\":{{\"a\":1,\"b\":\"late\"}}}}\n"));
+    let path = write(&dir, "late-events.ndjson", &text);
+
+    let landing = landed(&path, "late_events");
     assert!(
-        header.contains("a top-level key first seen after them is not loaded"),
-        "{header}"
+        landing.steps.contains(&LandingStep::Variant {
+            column: "payload".into(),
+            discriminator: "type".into(),
+        }),
+        "{:?}",
+        landing.steps
     );
+    assert!(landing.sql.contains("POSITIONAL JOIN"), "{}", landing.sql);
     assert!(
-        header.contains("add it to the reader's columns list"),
-        "{header}"
+        landing
+            .sql
+            .contains("a column's type may differ from the descriptor's"),
+        "{}",
+        landing.sql
     );
-    assert!(!landing.sql.contains("sample_size"), "{}", landing.sql);
+    let conn = run(&landing);
+    assert_eq!(count(&conn, "SELECT count(*) FROM late_events"), 10_001);
+    assert_eq!(
+        type_of(&columns(&conn, "late_events"), "payload"),
+        "VARIANT"
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM late_events WHERE meta.b = 'late'"
+        ),
+        1
+    );
+    // The two reads line up: every push row's payload holds its commits.
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM late_events WHERE type = 'push' AND payload.commits IS NULL"
+        ),
+        0
+    );
+}
+
+/// A row the strict probe cannot read makes it probe again skipping such
+/// rows, and the header and the report say so.
+#[test]
+fn a_malformed_row_in_the_probed_sample_is_noted() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut lines: Vec<String> = std::fs::read_to_string(nested("events.ndjson"))
+        .unwrap()
+        .lines()
+        .map(String::from)
+        .collect();
+    lines.insert(3, "{\"id\": 0, \"type\": ".to_string());
+    let path = write(&dir, "malformed.ndjson", &(lines.join("\n") + "\n"));
+
+    let landing = landed(&path, "malformed");
+    assert!(landing.probe_skipped_rows);
+    assert!(
+        landing
+            .sql
+            .contains("-- note: some rows DuckDB read while probing could not be read"),
+        "{}",
+        landing.sql
+    );
+    assert!(!landing.sql.contains("ignore_errors"), "{}", landing.sql);
+    let report = survey_file(
+        &path,
+        &ShapeHeuristicDetector::new(),
+        DuplicatePolicy::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(report
+        .render()
+        .contains("  note: some rows DuckDB read while probing"));
 }
 
 /// Only a .json file that is one document opening with `{` is an envelope.
@@ -772,4 +845,43 @@ fn a_file_the_probe_cannot_read_is_left_to_the_detector_with_a_note() {
         1,
         "{rendered}"
     );
+}
+
+/// A Parquet column the detector does not sample is typed from the probe's
+/// values by the detector's own typing. Without the classifier feature the
+/// shape detector types nothing, so the field carries no semantic type.
+#[test]
+fn a_parquet_scalar_the_detector_does_not_sample_is_typed_from_the_probe() {
+    #[cfg(feature = "finetype-guided")]
+    let detector = dovetail_core::FinetypeGuidedDetector::from_env();
+    #[cfg(not(feature = "finetype-guided"))]
+    let detector = ShapeHeuristicDetector::new();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("contacts.parquet");
+    fresh()
+        .execute_batch(&format!(
+            "COPY (SELECT 'person' || range || '@example.com' AS email, ['a', 'b'] AS tags \
+             FROM range(20)) TO '{}' (FORMAT parquet);",
+            path.to_string_lossy().replace('\'', "''")
+        ))
+        .unwrap();
+
+    let report = survey_file(&path, &detector, DuplicatePolicy::default(), None, None).unwrap();
+    assert!(report.landing.is_some());
+    let Outcome::Emitted { descriptor, .. } = &report.outcome else {
+        panic!("contacts was not emitted");
+    };
+    let json = serde_json::to_value(descriptor).unwrap();
+    let email = json["resources"][0]["schema"]["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["name"] == "email")
+        .cloned()
+        .unwrap();
+    #[cfg(feature = "finetype-guided")]
+    assert!(email["x-dovetailSemanticType"].is_string(), "{email}");
+    #[cfg(not(feature = "finetype-guided"))]
+    assert!(email["x-dovetailSemanticType"].is_null(), "{email}");
 }

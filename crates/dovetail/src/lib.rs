@@ -99,8 +99,8 @@ installed) reads it, unwraps a .json envelope's list into rows with the rest in
 a header struct, re-reads an exploded struct with map_inference_threshold = 1
 (which applies to the whole file), and reads a discriminated payload as JSON
 cast to VARIANT. The load itself infers over every row, so the table may hold
-columns the descriptor does not list; the VARIANT load pins its columns from
-the probed rows and says so. The report prints one line per step and note, and
+columns the descriptor does not list, or a column of another type; the .sql
+header says so, and says when the probe had to skip rows it could not read. The report prints one line per step and note, and
 the emitted .sql names dovetail's and DuckDB's versions, each step and note. Flat files load as before. XML is held for confirmation: it needs
 DuckDB's community webbed extension, which no release pins.
 

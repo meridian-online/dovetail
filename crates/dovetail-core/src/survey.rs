@@ -155,10 +155,11 @@ pub fn survey_file(
 /// could not read, and XML, route to suggest-and-confirm with the reason.
 ///
 /// A landed file's scalar columns are typed as the detector types them: a
-/// column the detector saw at the top level of the file keeps the detector's
-/// semantic type, and any other (an envelope's rows, a GeoJSON feature's
-/// properties, a Parquet column) is typed by [`Detector::type_values`] over
-/// the values the probe read.
+/// column the detector saw at the top level of the file and typed keeps the
+/// detector's semantic type, and any other (an envelope's rows, a GeoJSON
+/// feature's properties, a Parquet column, which the detector does not sample,
+/// or a column the detector saw but could not type) is typed by
+/// [`Detector::type_values`] over the values the probe read.
 fn survey_landed(
     path: &Path,
     name: &str,
@@ -223,7 +224,10 @@ fn survey_landed(
             let semantic_type = match (seen.iter().find(|c| c.name == *n), sampled) {
                 // Only a scalar column is typed; a nested one has no sample.
                 (_, None) => None,
-                (Some(c), Some(_)) => c.semantic_type.clone(),
+                (Some(c), Some((_, values))) => c
+                    .semantic_type
+                    .clone()
+                    .or_else(|| detector.type_values(n, values)),
                 (None, Some((_, values))) => detector.type_values(n, values),
             };
             (

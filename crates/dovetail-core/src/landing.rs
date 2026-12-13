@@ -29,9 +29,12 @@
 //! infers over the whole file (`sample_size = -1`) wherever its reader infers,
 //! so a key first seen after the probed rows still lands; the descriptor lists
 //! the probe's columns, and the header and the report say the table may hold
-//! more. The one load that pins its column list, the VARIANT read, says that a
-//! key first seen after the probed rows is not loaded. The probe never
-//! installs or autoloads an extension. XML is held: [`land`] refuses it
+//! more, and that a column's type may differ. The VARIANT read pins only the
+//! union column, as `JSON`, in a second read of the file joined by position,
+//! so its other columns infer over the whole file too. A probe that cannot
+//! read every row it reads tries again with `ignore_errors = true`, drops the
+//! all-NULL rows that leaves, and says so; the load never ignores errors. The
+//! probe never installs or autoloads an extension. XML is held: [`land`] refuses it
 //! without touching the engine.
 
 use std::fmt;
@@ -147,34 +150,35 @@ pub struct Landing {
     /// Up to [`TYPING_SAMPLE_VALUES`] non-NULL values of each scalar column
     /// (not `GEOMETRY`), as text, from the probed rows, for survey to type.
     pub samples: Vec<(String, Vec<String>)>,
+    /// The strict probe could not read the file, so it probed again skipping
+    /// the rows it could not read.
+    pub probe_skipped_rows: bool,
 }
 
 impl Landing {
     /// What the load does beyond what the probe saw, one line each; the
     /// header and the report both carry them.
     pub fn notes(&self) -> Vec<String> {
-        notes(&self.steps)
+        notes(&self.steps, self.probe_skipped_rows)
     }
 }
 
-fn notes(steps: &[LandingStep]) -> Vec<String> {
+fn notes(steps: &[LandingStep], skipped: bool) -> Vec<String> {
     let json = steps
         .iter()
         .any(|s| matches!(s, LandingStep::Reader { call } if call.starts_with("read_json(")));
     if !json {
         return Vec::new();
     }
-    if steps
-        .iter()
-        .any(|s| matches!(s, LandingStep::Variant { .. }))
-    {
-        return vec![format!(
-            "the reader's column list is pinned from the first {PROBE_ROWS} rows the probe read, so a top-level key first seen after them is not loaded; to load one, add it to the reader's columns list"
-        )];
+    let mut out = vec![format!(
+        "the descriptor lists the columns DuckDB found in the first {PROBE_ROWS} rows; the load infers over and reads every row, so the table may hold columns or fields the descriptor does not list, and a column's type may differ from the descriptor's"
+    )];
+    if skipped {
+        out.push(
+            "some rows DuckDB read while probing could not be read with the types it inferred, so the probe skipped them; the load never skips a row, and stops on any it still cannot read".to_string(),
+        );
     }
-    vec![format!(
-        "the descriptor lists the columns DuckDB found in the first {PROBE_ROWS} rows; the load infers over and reads every row, so the table may hold columns or fields the descriptor does not list"
-    )]
+    out
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,11 +220,36 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
         }),
         _ => return Ok(None),
     };
+    match land_as(path, table, kind, false) {
+        // A row the reader cannot read stops the strict probe. Probe again
+        // skipping such rows, and say so; the load never skips them.
+        // A lenient probe that finds nothing to land leaves the strict error
+        // standing, so survey can say the probe could not read the file.
+        Err(strict @ LandingError::Duckdb(_)) if kind.is_json() => {
+            match land_as(path, table, kind, true) {
+                Ok(None) | Err(_) => Err(strict),
+                landed => landed,
+            }
+        }
+        landed => landed,
+    }
+}
+
+/// [`land`] with the reader kind decided. `lenient` probes with
+/// `ignore_errors = true` and drops the all-NULL rows that leaves where a row
+/// could not be read, so they count in no measure.
+fn land_as(
+    path: &Path,
+    table: &str,
+    kind: Kind,
+    lenient: bool,
+) -> Result<Option<Landing>, LandingError> {
     let source = path.to_string_lossy().into_owned();
     let probe = Probe::open()?;
 
     let mut steps = Vec::new();
     let mut plan = Plan::new(kind, &source);
+    plan.read.lenient = lenient;
 
     // 1. Reader, with a .json FeatureCollection read as GeoJSON.
     if matches!(kind, Kind::Json("auto")) && probe.is_feature_collection(&plan)? {
@@ -241,7 +270,10 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
 
     // 3. Explosion re-probe.
     let mut map_inference = None;
-    if plan.read.kind.is_json() {
+    let exploded = columns
+        .iter()
+        .any(|(_, ty)| widest_struct(ty) >= EXPLOSION_MIN_FIELDS);
+    if plan.read.kind.is_json() && exploded {
         if let Some((better, collapsed)) = probe.reprobe(&plan, &columns)? {
             plan = better;
             map_inference = Some(collapsed);
@@ -258,24 +290,9 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
         let (variants, tagged) = probe.unions(&columns)?;
         if !variants.is_empty() {
             let mut typed = plan.clone();
-            typed.read.columns = Some(
-                probe
-                    .describe_text(&plan)?
-                    .into_iter()
-                    .map(|(name, ty)| {
-                        let pinned = if variants.iter().any(|(v, _)| *v == name) {
-                            "JSON".to_string()
-                        } else {
-                            ty
-                        };
-                        (name, pinned)
-                    })
-                    .collect(),
-            );
             typed.variants = variants.iter().map(|(c, _)| c.clone()).collect();
-            // An explicit column list turns off the reader's own date and
-            // time detection; if the pinned types do not read the probe's
-            // rows, the struct lands as it is.
+            // If the cast does not read the probe's rows, the struct lands as
+            // it is.
             if probe.describe(&typed).is_ok() {
                 plan = typed;
                 for (column, discriminator) in variants {
@@ -318,12 +335,13 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
     }
     all.extend(unions);
 
-    let sql = render_sql(&probe.version()?, &source, table, &plan, &all);
+    let sql = render_sql(&probe.version()?, &source, table, &plan, &all, lenient);
     Ok(Some(Landing {
         sql,
         columns: landed,
         steps: all,
         samples,
+        probe_skipped_rows: lenient,
     }))
 }
 
@@ -361,6 +379,8 @@ struct Read {
     map_threshold_one: bool,
     /// Every column with its type, when the reader is told them.
     columns: Option<Vec<(String, String)>>,
+    /// Probe with `ignore_errors = true`.
+    lenient: bool,
 }
 
 /// Whether a query is for the bounded probe or the emitted load.
@@ -382,12 +402,11 @@ impl Read {
             Kind::GeoJson => args.push("geojson = true".to_string()),
         }
         match (mode, &self.columns) {
-            // The reader reads ahead of the LIMIT, and a row past the sample
-            // may not fit the types the sample gave; the probe only measures
-            // the rows it infers from, so it skips such a row.
             (Mode::Probe, _) => {
                 args.push(format!("sample_size = {PROBE_ROWS}"));
-                args.push("ignore_errors = true".to_string());
+                if self.lenient {
+                    args.push("ignore_errors = true".to_string());
+                }
             }
             (Mode::Load, None) => args.push("sample_size = -1".to_string()),
             // A reader told every column infers nothing.
@@ -436,6 +455,7 @@ impl Plan {
                 source: source.to_string(),
                 map_threshold_one: false,
                 columns: None,
+                lenient: false,
             },
             unwrap: None,
             variants: Vec::new(),
@@ -461,12 +481,27 @@ impl Plan {
         if self.variants.is_empty() {
             return format!("SELECT *\nFROM {call}");
         }
+        // Every other column is inferred over the whole file as usual; the
+        // union columns come from a second read of the same file that takes
+        // them as JSON, so each row keeps its own keys. Two reads of one file
+        // line up row for row in a positional join.
+        let mut as_json = self.read.clone();
+        as_json.columns = Some(
+            self.variants
+                .iter()
+                .map(|c| (c.clone(), "JSON".to_string()))
+                .collect(),
+        );
         let casts: Vec<String> = self
             .variants
             .iter()
-            .map(|c| format!("CAST({} AS VARIANT) AS {}", quote(c), quote(c)))
+            .map(|c| format!("CAST(\"as_json\".{} AS VARIANT) AS {}", quote(c), quote(c)))
             .collect();
-        format!("SELECT * REPLACE ({})\nFROM {call}", casts.join(", "))
+        format!(
+            "SELECT \"landed\".* REPLACE ({})\nFROM {call} AS \"landed\"\nPOSITIONAL JOIN {} AS \"as_json\"",
+            casts.join(", "),
+            as_json.call(mode)
+        )
     }
 }
 
@@ -521,8 +556,22 @@ impl Probe {
              WHERE table_name = 'probe' AND table_schema = 'main' AND table_catalog = 'temp' \
              ORDER BY ordinal_position",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-        rows.collect()
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        // A row a lenient read could not read comes back NULL in every
+        // column; it is no row of the file, so it does not count.
+        if plan.read.lenient && !rows.is_empty() {
+            let all_null: Vec<String> = rows
+                .iter()
+                .map(|(n, _)| format!("{} IS NULL", quote(n)))
+                .collect();
+            self.conn.execute_batch(&format!(
+                "DELETE FROM probe WHERE {};",
+                all_null.join(" AND ")
+            ))?;
+        }
+        Ok(rows)
     }
 
     /// As [`Probe::describe_text`], each type parsed.
@@ -550,6 +599,9 @@ impl Probe {
                 continue;
             }
             let q = quote(name);
+            // The probe table was written by one thread, so its scan order is
+            // the file's order; no ORDER BY is needed for the same values on
+            // every run.
             let mut stmt = self.conn.prepare(&format!(
                 "SELECT CAST({q} AS VARCHAR) FROM probe WHERE {q} IS NOT NULL LIMIT {TYPING_SAMPLE_VALUES}"
             ))?;
@@ -785,19 +837,38 @@ impl Probe {
         let counts: Vec<String> = exprs.iter().map(|e| format!("count({e})")).collect();
         let mut best: Option<(f64, String)> = None;
         for d in discriminators {
+            // NULL is not a kind, but what rows without a kind populate counts
+            // as unexplained.
             let sql = format!(
-                "SELECT {} FROM probe WHERE {} IS NOT NULL GROUP BY {} ORDER BY {}",
+                "SELECT {}, {} IS NULL FROM probe GROUP BY {} ORDER BY {} NULLS LAST",
                 counts.join(", "),
                 quote(d),
                 quote(d),
                 quote(d)
             );
+            let n = exprs.len();
             let mut stmt = self.conn.prepare(&sql)?;
-            let groups: Vec<Vec<i64>> = stmt
+            let all: Vec<(Vec<i64>, bool)> = stmt
                 .query_map([], |r| {
-                    (0..exprs.len()).map(|i| r.get::<_, i64>(i)).collect()
+                    let counts = (0..n)
+                        .map(|i| r.get::<_, i64>(i))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok((counts, r.get::<_, bool>(n)?))
                 })?
                 .collect::<Result<_, _>>()?;
+            let unkinded: Vec<i64> = (0..n)
+                .map(|i| {
+                    all.iter()
+                        .filter(|(_, null)| *null)
+                        .map(|(g, _)| g[i])
+                        .sum()
+                })
+                .collect();
+            let groups: Vec<Vec<i64>> = all
+                .into_iter()
+                .filter(|(_, null)| !null)
+                .map(|(g, _)| g)
+                .collect();
             let kinds = groups.len();
             if !(2..=UNION_MAX_KINDS).contains(&kinds) || (kinds as i64) * 2 >= rows {
                 continue;
@@ -806,7 +877,7 @@ impl Probe {
             let mut explained = 0i64;
             let mut owners = std::collections::BTreeSet::new();
             for i in 0..exprs.len() {
-                let filled = groups.iter().map(|g| g[i]).sum::<i64>();
+                let filled = groups.iter().map(|g| g[i]).sum::<i64>() + unkinded[i];
                 let Some((owner, most)) = groups
                     .iter()
                     .enumerate()
@@ -931,6 +1002,7 @@ fn render_sql(
     table: &str,
     plan: &Plan,
     steps: &[LandingStep],
+    skipped: bool,
 ) -> String {
     let one_line = |s: &str| s.replace('\r', "\\r").replace('\n', "\\n");
     let mut sql = String::new();
@@ -945,7 +1017,7 @@ fn render_sql(
     for step in steps {
         sql.push_str(&format!("-- step: {}\n", one_line(&step.to_string())));
     }
-    for note in notes(steps) {
+    for note in notes(steps, skipped) {
         sql.push_str(&format!("-- note: {note}\n"));
     }
     sql.push('\n');
@@ -1025,7 +1097,7 @@ mod tests {
         let mut plan = Plan::new(Kind::Json("auto"), "it's.json");
         assert_eq!(
             plan.read.call(Mode::Probe),
-            "read_json('it''s.json', format = 'auto', sample_size = 10000, ignore_errors = true)"
+            "read_json('it''s.json', format = 'auto', sample_size = 10000)"
         );
         assert_eq!(
             plan.read.call(Mode::Load),
