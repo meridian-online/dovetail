@@ -99,6 +99,10 @@ pub struct UnpickRun {
     /// data package names a nested leaf's label and the pinned FineType
     /// types none in place.
     pub typing: String,
+    /// Why unpicking stopped short, when measuring or planning a round failed:
+    /// what earlier rounds made stands. Every caller that renders a run must
+    /// print this when it is set.
+    pub failed: Option<String>,
     /// Why `memory.nested_evidence` was not written, when it was not; the
     /// rewrite stands either way. Nothing renders a run yet: every caller
     /// that renders or summarises one must print this when it is set, so a
@@ -151,9 +155,10 @@ pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, Evidenc
     if matches!(s.typing, TypingSource::Profiled { .. }) {
         let _types_in_place = nested_support(s.conn());
     }
-    let (mut run, evidence) = s.rewrite(|s| rounds(s, opts))?;
-    // The rewrite has committed, so the run is returned whatever happens to
-    // its record.
+    s.refuse_file()?;
+    let (mut run, evidence) = rounds(s, opts)?;
+    // Each round's rewrite has committed or been rolled back, so the run is
+    // returned whatever happens to its record.
     if let Err(e) = write_nested(s, &evidence) {
         run.evidence_not_written = Some(e.to_string());
     }
@@ -161,7 +166,7 @@ pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, Evidenc
 }
 
 /// What the rounds have made so far.
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Made {
     run: UnpickRun,
     derived: BTreeMap<String, DerivedTable>,
@@ -183,19 +188,37 @@ fn rounds(
         if scope.as_ref().is_some_and(BTreeSet::is_empty) {
             break;
         }
-        let keys = table_keys(s)?;
-        let mut evidence = measure_nested(s, &keys, scope.as_ref())?;
-        evidence.retain(|r| {
-            !made.headers.contains(&r.table)
-                || (r.column_path != HEADER_COLUMN
-                    && !r.column_path.starts_with(&format!("{HEADER_COLUMN}.")))
-        });
-        if evidence.is_empty() {
-            break;
+        // Measuring and planning only read; one that fails stops the rounds
+        // with what earlier rounds made, and says why.
+        let planned =
+            (|| -> Result<Option<(Vec<NestedColumnEvidence>, RoundPlan)>, EvidenceError> {
+                let keys = table_keys(s)?;
+                let mut evidence = measure_nested(s, &keys, scope.as_ref())?;
+                evidence.retain(|r| {
+                    !made.headers.contains(&r.table)
+                        || (r.column_path != HEADER_COLUMN
+                            && !r.column_path.starts_with(&format!("{HEADER_COLUMN}.")))
+                });
+                if evidence.is_empty() {
+                    return Ok(None);
+                }
+                let first = scope.is_none();
+                let plan = plan_round(s, opts, &keys, &evidence, first, &made)?;
+                Ok(Some((evidence, plan)))
+            })();
+        let (evidence, plan) = match planned {
+            Ok(Some(planned)) => planned,
+            Ok(None) => break,
+            Err(e) => {
+                made.run.failed = Some(e.to_string());
+                break;
+            }
+        };
+        all.extend(evidence);
+        match run_round(s, plan, &mut made) {
+            Some(created) => scope = Some(created),
+            None => break,
         }
-        all.extend(evidence.iter().cloned());
-        let first = scope.is_none();
-        scope = Some(one_round(s, opts, &keys, &evidence, first, &mut made)?);
     }
     let mut run = made.run;
     run.derived = made.derived.into_values().collect();
@@ -247,16 +270,33 @@ struct Rewrite {
     by_rowid: bool,
 }
 
-/// Measure nothing; decide and rewrite one round's tables. Returns the names
-/// of the tables it made or replaced, for the next round to look inside.
-fn one_round(
-    s: &mut Session,
+/// One round's decisions and every rewrite that goes ahead, each already
+/// known to bind.
+struct RoundPlan {
+    decisions: Vec<Decision>,
+    /// Where `propose`'s decisions start; the envelopes' come first.
+    first: usize,
+    envelopes: BTreeMap<String, Template>,
+    parents: BTreeMap<String, Rewrite>,
+    planned: Vec<Planned>,
+    /// The envelopes with a header.
+    headers: BTreeSet<String>,
+    shapes: BTreeMap<(String, String), Shape>,
+}
+
+/// Decide one round's tables and plan their rewrite, reading only: every
+/// statement the rewrite will run is bound here, each repack's keys and each
+/// proposed table's key read here, against the relations as they stand, so a
+/// table whose rewrite cannot be built, bound or read is kept nested (guard
+/// `failed`) and the transaction runs only statements known to bind.
+fn plan_round(
+    s: &Session,
     opts: &UnpickOptions,
     keys: &[TableKey],
     evidence: &[NestedColumnEvidence],
     first_round: bool,
-    made: &mut Made,
-) -> Result<BTreeSet<String>, EvidenceError> {
+    made: &Made,
+) -> Result<RoundPlan, EvidenceError> {
     let columns = table_columns(s)?;
     let mut taken: BTreeSet<String> = columns.keys().map(|t| t.to_lowercase()).collect();
     let rejected: BTreeSet<(&str, &str)> = opts
@@ -270,6 +310,7 @@ fn one_round(
     // round: a table unpicking made with one row is a child like any other.
     let mut decisions = Vec::new();
     let mut envelopes: BTreeMap<String, Template> = BTreeMap::new();
+    let mut headers = BTreeSet::new();
     let mut unwrapped_failed: BTreeMap<(String, String), String> = BTreeMap::new();
     let found = match first_round {
         true => envelope_paths(evidence, &rejected),
@@ -294,7 +335,7 @@ fn one_round(
         }
         decisions.extend(envelope_decisions(&table, row, x, header, evidence));
         if header {
-            made.headers.insert(table.clone());
+            headers.insert(table.clone());
         }
         envelopes.insert(table, sql);
     }
@@ -539,8 +580,65 @@ fn one_round(
         );
     }
 
-    // The rewrite: every relation moved aside first, then the views made.
-    for (table, r) in &parents {
+    // Each proposed table's key checked on its rows, read as its query over
+    // the relations as they stand (a keyless parent numbered inline: the
+    // numbering differs from the one the rewrite holds, and a key's
+    // uniqueness does not).
+    for p in &mut planned {
+        let keyless = p.x.parent_key.is_empty();
+        let inline = |t: &str| {
+            (keyless && t == p.x.parent)
+                .then(|| numbered_for(t))
+                .flatten()
+        };
+        let relation = format!(
+            "({})",
+            p.sql
+                .inline(&inline)
+                .render(&|t| format!("{SESSION_PREFIX}{}", quote(t)))
+        );
+        if let Some(why) = settle_key(s, &relation, &mut p.x)? {
+            for &j in &p.decisions {
+                decisions[j].evidence.push(why.clone());
+            }
+        }
+        for &j in &p.decisions {
+            decisions[j].extraction = Some(p.x.clone());
+        }
+    }
+    let shapes = shapes
+        .iter()
+        .map(|((t, c), sh)| ((t.to_string(), c.to_string()), *sh))
+        .collect();
+    Ok(RoundPlan {
+        decisions,
+        first,
+        envelopes,
+        parents,
+        planned,
+        headers,
+        shapes,
+    })
+}
+
+/// Run one round's planned rewrite, inside the caller's transaction: every
+/// relation moved aside first, then the views made. Returns the names of the
+/// tables it made or replaced, for the next round to look inside.
+fn execute_round(
+    s: &mut Session,
+    plan: &RoundPlan,
+    made: &mut Made,
+) -> Result<BTreeSet<String>, EvidenceError> {
+    let RoundPlan {
+        decisions,
+        first,
+        envelopes,
+        parents,
+        planned,
+        ..
+    } = plan;
+    let first = *first;
+    for (table, r) in parents {
         let numbering = r.numbered.as_ref().map(|t| match r.by_rowid {
             true => Numbering::Rowid,
             false => Numbering::Held(t),
@@ -573,7 +671,7 @@ fn one_round(
         })
     };
     let mut created = BTreeSet::new();
-    for (table, sql) in &envelopes {
+    for (table, sql) in envelopes {
         s.define_derived(table, sql)?;
         let x = decisions[..first]
             .iter()
@@ -589,7 +687,7 @@ fn one_round(
         );
         created.insert(table.clone());
     }
-    for (table, r) in &parents {
+    for (table, r) in parents {
         s.define_derived(table, &r.sql)?;
         let extraction = made.derived.get(table).and_then(|d| d.extraction.clone());
         made.derived.insert(
@@ -601,16 +699,8 @@ fn one_round(
             },
         );
     }
-    for p in &mut planned {
+    for p in planned {
         s.define_derived(&p.x.name, &p.sql)?;
-        if let Some(why) = settle_key(s, &mut p.x)? {
-            for &j in &p.decisions {
-                decisions[j].evidence.push(why.clone());
-            }
-        }
-        for &j in &p.decisions {
-            decisions[j].extraction = Some(p.x.clone());
-        }
         made.keys.insert(p.x.name.clone(), p.x.key.clone());
         let built: BTreeSet<String> = table_columns(s)?
             .remove(&p.x.name)
@@ -629,8 +719,39 @@ fn one_round(
         );
         created.insert(p.x.name.clone());
     }
-    made.run.decisions.extend(decisions);
     Ok(created)
+}
+
+/// Run `plan` in one transaction. When it fails inside DuckDB all the same,
+/// the round is rolled back, every change it planned is kept nested with
+/// guard `failed`, and `None` says the rounds stop; the session and `made`
+/// stand as before the round.
+fn run_round(s: &mut Session, plan: RoundPlan, made: &mut Made) -> Option<BTreeSet<String>> {
+    let before = made.clone();
+    match s.rewrite(|s| execute_round(s, &plan, made)) {
+        Ok(created) => {
+            made.headers.extend(plan.headers);
+            made.run.decisions.extend(plan.decisions);
+            Some(created)
+        }
+        Err(e) => {
+            *made = before;
+            let mut decisions = plan.decisions;
+            let error = e.to_string();
+            for d in &mut decisions {
+                if d.action != Action::KeepNested {
+                    let shape = plan
+                        .shapes
+                        .get(&(d.table.clone(), d.column_path.clone()))
+                        .copied()
+                        .unwrap_or(Shape::Struct);
+                    fail(d, shape, &error);
+                }
+            }
+            made.run.decisions.extend(decisions);
+            None
+        }
+    }
 }
 
 /// What `x`, built with the columns `built`, hands on: its checked key, and
@@ -780,8 +901,12 @@ fn repack_keys(s: &Session, table: &str, sql: &Template) -> Result<Vec<String>, 
 /// row or repeats, the table is keyed by its pointers and its position when
 /// it has one and that holds, else by nothing; the sentence saying so is
 /// returned.
-fn settle_key(s: &Session, x: &mut Extraction) -> Result<Option<String>, EvidenceError> {
-    if key_holds(s, &x.name, &x.key)? {
+fn settle_key(
+    s: &Session,
+    relation: &str,
+    x: &mut Extraction,
+) -> Result<Option<String>, EvidenceError> {
+    if key_holds(s, relation, &x.key)? {
         return Ok(None);
     }
     let proposed = x.key.join(", ");
@@ -792,7 +917,7 @@ fn settle_key(s: &Session, x: &mut Extraction) -> Result<Option<String>, Evidenc
     };
     let mut fallback = x.pointer_columns();
     fallback.push(x.position_column());
-    if has_position && fallback != x.key && key_holds(s, &x.name, &fallback)? {
+    if has_position && fallback != x.key && key_holds(s, relation, &fallback)? {
         let why = format!(
             "the proposed key ({proposed}) did not hold on its rows, so it is keyed by ({})",
             fallback.join(", ")
@@ -806,9 +931,9 @@ fn settle_key(s: &Session, x: &mut Extraction) -> Result<Option<String>, Evidenc
     )))
 }
 
-/// Whether `key` is filled and unique on every row of the `src` relation
-/// `table`. An empty key holds nothing and is not checked.
-fn key_holds(s: &Session, table: &str, key: &[String]) -> Result<bool, EvidenceError> {
+/// Whether `key` is filled and unique on every row of `relation` (a
+/// subquery). An empty key holds nothing and is not checked.
+fn key_holds(s: &Session, relation: &str, key: &[String]) -> Result<bool, EvidenceError> {
     if key.is_empty() {
         return Ok(true);
     }
@@ -821,9 +946,9 @@ fn key_holds(s: &Session, table: &str, key: &[String]) -> Result<bool, EvidenceE
     let (rows, distinct, full): (i64, i64, i64) = s.conn().query_row(
         &format!(
             "SELECT count(*), count(DISTINCT ({})), count(*) FILTER (WHERE {filled}) \
-             FROM {SESSION_PREFIX}{}",
+             FROM {relation} AS {}",
             cols.join(", "),
-            quote(table)
+            quote("dovetail_rows")
         ),
         [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -1019,17 +1144,9 @@ mod tests {
             }
         }
         let mut made = Made::default();
-        s.rewrite(|s| {
-            one_round(
-                s,
-                &UnpickOptions::default(),
-                &keys,
-                &evidence,
-                true,
-                &mut made,
-            )
-        })
-        .unwrap();
+        let plan =
+            plan_round(&s, &UnpickOptions::default(), &keys, &evidence, true, &made).unwrap();
+        assert!(run_round(&mut s, plan, &mut made).is_some());
         let decisions = &made.run.decisions;
         let results: Vec<&Decision> = decisions
             .iter()
@@ -1051,6 +1168,79 @@ mod tests {
         assert!(decisions
             .iter()
             .all(|d| !d.evidence.iter().any(|e| e.contains("folded into"))));
+    }
+
+    /// Two tables with a list of records each, both keyed.
+    const TWO: &str = "CREATE TABLE a AS SELECT CAST(i AS INTEGER) AS a_id,
+             list_transform(range(1 + i % 3), lambda j: {'x': 'x' || j, 'y': j, 'z': j % 2}) AS items
+         FROM range(30) r(i);
+         CREATE TABLE b AS SELECT CAST(i AS INTEGER) AS b_id,
+             list_transform(range(1 + i % 3), lambda j: {'p': 'p' || j, 'q': j, 'r': j % 2}) AS parts
+         FROM range(30) r(i);";
+
+    fn derived_tables(s: &Session) -> Vec<String> {
+        rows_of(
+            s,
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_catalog = 'src' AND table_schema = 'main' ORDER BY 1",
+        )
+    }
+
+    #[test]
+    fn a_table_duckdb_will_not_bind_is_kept_before_anything_moves() {
+        use crate::finetype_ext::TypingRequest;
+        let mut s = Session::from_sql(TWO, TypingRequest::Floor).unwrap();
+        let keys = table_keys(&s).unwrap();
+        let mut evidence = measure_nested(&s, &keys, None).unwrap();
+        // `a.items` claims a field it does not have: DuckDB refuses its SQL.
+        for r in &mut evidence {
+            if r.table == "a" && r.column_path == "items" {
+                r.duckdb_type = "STRUCT(x VARCHAR, y BIGINT, nope VARCHAR)[]".into();
+            }
+        }
+        let mut made = Made::default();
+        let plan =
+            plan_round(&s, &UnpickOptions::default(), &keys, &evidence, true, &made).unwrap();
+        assert!(run_round(&mut s, plan, &mut made).is_some());
+        let a = made
+            .run
+            .decisions
+            .iter()
+            .find(|d| d.table == "a" && d.column_path == "items")
+            .unwrap();
+        assert_eq!(a.guard, Some(FAILED));
+        assert!(a.evidence[0].contains("nope"), "{:?}", a.evidence);
+        // The other table is unpicked; `a` keeps its list.
+        assert_eq!(derived_tables(&s), ["a", "b", "b_parts"]);
+        assert!(!s.is_derived("a") && s.is_derived("b_parts"));
+    }
+
+    #[test]
+    fn a_round_that_fails_inside_duckdb_rolls_back_and_says_so() {
+        use crate::finetype_ext::TypingRequest;
+        let mut s = Session::from_sql(TWO, TypingRequest::Floor).unwrap();
+        let keys = table_keys(&s).unwrap();
+        let evidence = measure_nested(&s, &keys, None).unwrap();
+        let mut made = Made::default();
+        let mut plan =
+            plan_round(&s, &UnpickOptions::default(), &keys, &evidence, true, &made).unwrap();
+        // A statement that fails only once the transaction has begun.
+        plan.parents.get_mut("b").unwrap().sql = Template {
+            text: "SELECT nope FROM {{b}}".into(),
+        };
+        assert!(run_round(&mut s, plan, &mut made).is_none());
+        // Nothing of the round is left, and every change it planned says why.
+        assert_eq!(derived_tables(&s), ["a", "b"]);
+        assert!(!s.is_derived("a_items") && !s.is_derived("b_parts"));
+        assert!(made.derived.is_empty());
+        for d in &made.run.decisions {
+            assert_eq!(d.action, Action::KeepNested, "{d:?}");
+            assert_eq!(d.guard, Some(FAILED));
+        }
+        // The session still rewrites.
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        assert!(run.failed.is_none());
+        assert!(s.is_derived("a_items") && s.is_derived("b_parts"));
     }
 
     #[test]

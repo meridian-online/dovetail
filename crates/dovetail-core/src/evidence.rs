@@ -416,16 +416,18 @@ impl Session {
             let target = format!("{SESSION_PREFIX}{}", quote(&t.name));
             let rows: i64 =
                 conn.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0))?;
-            let in_file = has_file_rowid(&conn, &t.relation)?;
-            // Only a table that may be unpicked needs its sample's places in
-            // the file; any other is sampled as it always was.
+            // Only a table that may be unpicked (one holding a nested
+            // column) is numbered by its rows' places in the file; any other
+            // is read and sampled exactly as it always was, with no query
+            // beyond those.
             let own: Vec<&ListedColumn> = full.iter().filter(|c| c.table == t.relation).collect();
             let nested = own.iter().any(|c| {
                 crate::nested_type::parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested())
             });
+            let in_file = nested && has_file_rowid(&conn, &t.relation)?;
             let mut map = None;
             match sample {
-                Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) && in_file && nested => {
+                Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) && in_file => {
                     // The sample is drawn with each row's place in the file,
                     // kept beside it, so it numbers its rows as the file does.
                     let place = format!("{SAMPLE_ROWS_SCHEMA}.{}", quote(&t.name));
@@ -632,7 +634,7 @@ impl Session {
         self.derivations.shapes.insert(name.to_string(), shape);
     }
 
-    fn refuse_file(&self) -> Result<(), EvidenceError> {
+    pub(crate) fn refuse_file(&self) -> Result<(), EvidenceError> {
         if self.src_is_file {
             return Err(EvidenceError::Session(format!(
                 "{} is attached as src itself, so nothing can be derived beside its tables; \
