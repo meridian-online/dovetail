@@ -544,5 +544,13 @@ mod tests {
         run.derived.retain(|d| d.name != "orders_line_items");
         let err = DerivedRelations::of(&s, &run).unwrap_err().to_string();
         assert!(err.contains("orders.line_items"), "{err}");
+        // With nothing derived at all, the first decision that changed its
+        // table is named.
+        run.derived.clear();
+        let err = DerivedRelations::of(&s, &run).unwrap_err().to_string();
+        assert!(
+            err.starts_with("orders.attributes: decided simplify_or_repack"),
+            "{err}"
+        );
     }
 }

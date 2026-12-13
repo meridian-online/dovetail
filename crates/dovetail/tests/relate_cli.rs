@@ -30,7 +30,9 @@ fn relate(args: &[&std::ffi::OsStr]) -> Output {
         .unwrap()
 }
 
-/// `dovetail relate <db>` with the failure `fault` planted in its unpicking.
+/// `dovetail relate <db>` with the failure `fault` planted in its unpicking;
+/// only a debug build reads it.
+#[cfg(debug_assertions)]
 fn relate_with_fault(db: &std::path::Path, fault: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dovetail"))
         .arg("relate")
@@ -292,6 +294,7 @@ fn every_resource_loads_from_the_file_or_its_sql() {
 /// A run that stops short says so on stderr and in the report, and makes
 /// nothing.
 #[test]
+#[cfg(debug_assertions)]
 fn a_run_that_stops_short_warns() {
     let dir = tmp_dir("stop");
     let db = common::nested_orders_db(&dir);
@@ -316,6 +319,7 @@ fn a_run_that_stops_short_warns() {
 /// When unpicking fails outright, relate still runs, over the tables as they
 /// landed, and says why on one warning line.
 #[test]
+#[cfg(debug_assertions)]
 fn a_failed_unpicking_relates_the_tables_as_they_landed() {
     let dir = tmp_dir("fail");
     let db = common::nested_orders_db(&dir);
@@ -381,5 +385,22 @@ fn a_nested_column_is_never_a_join_candidate() {
             "a nested column is a candidate: {line}"
         );
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A planted failure the binary does not know is refused, naming the ones
+/// it does.
+#[test]
+#[cfg(debug_assertions)]
+fn an_unknown_planted_failure_is_refused() {
+    let dir = tmp_dir("unknown-fault");
+    let db = common::nested_orders_db(&dir);
+    let o = relate_with_fault(&db, "explode");
+    assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("it takes `stop` or `fail`"),
+        "{}",
+        stderr(&o)
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

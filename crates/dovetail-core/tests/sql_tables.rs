@@ -594,9 +594,31 @@ fn a_failed_unpicking_falls_back_to_the_tables_as_they_landed() {
     let attached = Attached::open_with(&db, TypingRequest::Floor, true, &opts).unwrap();
     let fallen = Analysis::from_attached(attached).unwrap();
     let flat = Analysis::run_with(&db, TypingRequest::Floor, false).unwrap();
-    assert!(fallen.unpick_table().rows.is_empty());
+    assert!(flat.unpick_table().rows.is_empty());
     for name in FUNCTIONS {
-        assert_eq!(fallen.table(name), flat.table(name), "{name}");
+        if *name != "dovetail_unpick" {
+            assert_eq!(fallen.table(name), flat.table(name), "{name}");
+        }
+    }
+    // One status row says unpicking failed, and why.
+    let t = fallen.unpick_table();
+    assert_cells_fit("dovetail_unpick", &t);
+    assert_eq!(t.rows.len(), 1);
+    let row = &t.rows[0];
+    assert_eq!(text(&row[column(&t, "action")]), "failed");
+    match &row[column(&t, "evidence")] {
+        Cell::VarcharList(e) => {
+            assert_eq!(e.len(), 1);
+            assert!(
+                e[0].starts_with("unpicking failed, so the tables are related as they landed: ")
+            );
+        }
+        other => panic!("evidence is {other:?}"),
+    }
+    for (i, cell) in row.iter().enumerate() {
+        if ![column(&t, "action"), column(&t, "evidence")].contains(&i) {
+            assert_eq!(*cell, Cell::Null, "{}", t.columns[i].0);
+        }
     }
     let warnings = fallen.model.unpick.warnings();
     assert_eq!(warnings.len(), 1);
@@ -613,7 +635,13 @@ fn a_failed_unpicking_falls_back_to_the_tables_as_they_landed() {
     };
     let attached = Attached::open_with(&db, TypingRequest::Floor, true, &opts).unwrap();
     let stopped = Analysis::from_attached(attached).unwrap();
-    assert!(stopped.unpick_table().rows.is_empty());
+    let t = stopped.unpick_table();
+    assert_eq!(t.rows.len(), 1);
+    assert_eq!(text(&t.rows[0][column(&t, "action")]), "failed");
+    assert_eq!(
+        t.rows[0][column(&t, "evidence")],
+        Cell::VarcharList(stopped.model.unpick.warnings())
+    );
     assert!(stopped.model.unpick.failed.is_some());
     assert!(stopped
         .model

@@ -189,9 +189,31 @@ Warnings go to stderr, each line prefixed `dovetail relate: warning:`.
 ";
 
 /// Names a failure for `dovetail relate`'s unpicking to plant (`stop` or
-/// `fail`), so a test of the binary can see how it reports one. Unset in any
-/// real run.
+/// `fail`), so a test of the binary can see how it reports one. Read only by
+/// a debug build: a release build never looks at it.
 pub const UNPICK_FAULT_ENV: &str = "DOVETAIL_UNPICK_FAULT";
+
+/// The failure [`UNPICK_FAULT_ENV`] plants, in a debug build; a value that
+/// names none is an error naming the ones it can.
+#[cfg(debug_assertions)]
+fn planted_fault() -> Result<Option<dovetail_core::unpick_run::Fault>, String> {
+    use dovetail_core::unpick_run::Fault;
+    match std::env::var(UNPICK_FAULT_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(name) => Fault::parse(&name)
+            .map(Some)
+            .ok_or_else(|| format!("{UNPICK_FAULT_ENV} is {name:?}; it takes `stop` or `fail`")),
+        Err(e) => Err(format!(
+            "{UNPICK_FAULT_ENV}: {e}; it takes `stop` or `fail`"
+        )),
+    }
+}
+
+/// A release build plants no failure, whatever the environment holds.
+#[cfg(not(debug_assertions))]
+fn planted_fault() -> Result<Option<dovetail_core::unpick_run::Fault>, String> {
+    Ok(None)
+}
 
 const RELATE_USAGE: &str =
     "usage: dovetail relate <duckdb-path> [--out <datapackage.json>] [--no-unpick]";
@@ -200,7 +222,7 @@ fn run_relate(args: Vec<String>) -> ExitCode {
     use dovetail_core::finetype_ext::TypingRequest;
     use dovetail_core::relate::{constraint_ddl, EdgeStatus};
     use dovetail_core::roles::Attached;
-    use dovetail_core::unpick_run::{Fault, UnpickOptions};
+    use dovetail_core::unpick_run::UnpickOptions;
     if wants_help(&args) {
         print!("{RELATE_HELP}");
         return ExitCode::SUCCESS;
@@ -232,11 +254,15 @@ fn run_relate(args: Vec<String>) -> ExitCode {
     // One session and one typing: the descriptor and the roles read the same
     // column evidence. The descriptor and join summary are out before the
     // roles are scored, so a roles failure leaves them in place.
-    // A test plants a failure through this variable, to see it reported.
+    let fault = match planted_fault() {
+        Ok(fault) => fault,
+        Err(why) => {
+            eprintln!("dovetail relate: {why}");
+            return ExitCode::from(2);
+        }
+    };
     let opts = UnpickOptions {
-        fault: std::env::var(UNPICK_FAULT_ENV)
-            .ok()
-            .and_then(|f| Fault::parse(&f)),
+        fault,
         ..UnpickOptions::default()
     };
     let parts =
