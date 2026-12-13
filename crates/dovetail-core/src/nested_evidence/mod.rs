@@ -321,9 +321,11 @@ pub fn write_nested(s: &Session, rows: &[NestedColumnEvidence]) -> Result<(), Ev
     write_nested_evidence(s, rows)
 }
 
+/// A column's type. One that cannot be parsed (nested deeper than
+/// [`crate::nested_type::MAX_TYPE_DEPTH`]) is taken as a plain value, not
+/// nested, so it is measured as nothing and carried through as it is.
 fn column_type(c: &ListedColumn) -> Result<NestedType, EvidenceError> {
-    parse_type(&c.duckdb_type)
-        .map_err(|e| EvidenceError::Session(format!("the type of {}.{}: {e}", c.table, c.column)))
+    Ok(parse_type(&c.duckdb_type).unwrap_or_else(|_| NestedType::Scalar(c.duckdb_type.clone())))
 }
 
 /// One nested path of a table, ready to measure.

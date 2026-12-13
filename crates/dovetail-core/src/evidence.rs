@@ -729,23 +729,25 @@ impl Session {
     ///
     /// A name in `sql` reads the relation [`Session::move_to_base`] moved
     /// aside under that name when there is one, else the `src` relation of
-    /// that name. A table of `src` named `name` is refused rather than
-    /// replaced: it must be moved aside first.
+    /// that name. A relation of `src` named `name` that the session did not
+    /// derive itself is refused rather than replaced: it must be moved aside
+    /// first.
     pub(crate) fn define_derived(
         &mut self,
         name: &str,
         sql: &crate::unpick_sql::Template,
     ) -> Result<(), EvidenceError> {
         self.refuse_file()?;
-        let is_table: bool = self.conn.query_row(
-            "SELECT count(*) > 0 FROM duckdb_tables() \
-             WHERE database_name = 'src' AND schema_name = 'main' AND table_name = ?",
+        let exists: bool = self.conn.query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = 'src' AND table_schema = 'main' AND lower(table_name) = lower(?)",
             [name],
             |r| r.get(0),
         )?;
-        if is_table {
+        if exists && !self.derivations.derived.contains(name) {
             return Err(EvidenceError::Session(format!(
-                "{name} is a table of src; move it aside before deriving a view of that name"
+                "{name} is a relation of src the session did not derive; \
+                 move it aside before deriving one of that name"
             )));
         }
         let bases = &self.derivations.bases;

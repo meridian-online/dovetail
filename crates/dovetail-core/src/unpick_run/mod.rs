@@ -99,6 +99,9 @@ pub struct UnpickRun {
     /// data package names a nested leaf's label and the pinned FineType
     /// types none in place.
     pub typing: String,
+    /// Why `memory.nested_evidence` was not written, when it was not; the
+    /// rewrite stands either way.
+    pub evidence_not_written: Option<String>,
 }
 
 impl UnpickRun {
@@ -132,7 +135,8 @@ pub fn has_nested(s: &Session) -> Result<bool, EvidenceError> {
 /// column is returned untouched with an empty run.
 ///
 /// The evidence of every round is written to `memory.nested_evidence` once
-/// the rewrite has succeeded. A session whose `src` is the attached file
+/// the rewrite has succeeded; if that write fails, the run is still returned,
+/// with the failure in [`UnpickRun::evidence_not_written`]. A session whose `src` is the attached file
 /// (made by [`Session::attach`]) cannot be rewritten and is an error when it
 /// has a nested column.
 pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, EvidenceError> {
@@ -145,8 +149,12 @@ pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, Evidenc
     if matches!(s.typing, TypingSource::Profiled { .. }) {
         let _types_in_place = nested_support(s.conn());
     }
-    let (run, evidence) = s.rewrite(|s| rounds(s, opts))?;
-    write_nested(s, &evidence)?;
+    let (mut run, evidence) = s.rewrite(|s| rounds(s, opts))?;
+    // The rewrite has committed, so the run is returned whatever happens to
+    // its record.
+    if let Err(e) = write_nested(s, &evidence) {
+        run.evidence_not_written = Some(e.to_string());
+    }
     Ok(run)
 }
 
@@ -202,12 +210,14 @@ fn rounds(
 /// One table's columns and their types, by table, in column order.
 type Columns = BTreeMap<String, Vec<(String, NestedType)>>;
 
+/// A type that cannot be parsed (nested deeper than
+/// [`crate::nested_type::MAX_TYPE_DEPTH`]) is a plain value here, as in
+/// [`has_nested`] and [`measure_nested`]: not nested, carried through as it is.
 pub(super) fn table_columns(s: &Session) -> Result<Columns, EvidenceError> {
     let mut out: Columns = BTreeMap::new();
     for c in list_columns(s.conn(), "src")? {
-        let ty = parse_type(&c.duckdb_type).map_err(|e| {
-            EvidenceError::Session(format!("the type of {}.{}: {e}", c.table, c.column))
-        })?;
+        let ty = parse_type(&c.duckdb_type)
+            .unwrap_or_else(|_| NestedType::Scalar(c.duckdb_type.clone()));
         out.entry(c.table).or_default().push((c.column, ty));
     }
     Ok(out)
@@ -266,7 +276,18 @@ fn one_round(
         let Ok((sql, x, header)) = envelope(&table, cols, row) else {
             continue;
         };
-        decisions.extend(envelope_decisions(&table, row, x, header, evidence));
+        let mut found = envelope_decisions(&table, row, x, header, evidence);
+        if let Err(e) = binds(s, &sql, &|_| None) {
+            for d in &mut found {
+                if d.action != Action::KeepNested {
+                    let shape = shape_of_row(evidence, d);
+                    fail(d, shape, &e);
+                }
+            }
+            decisions.extend(found);
+            continue;
+        }
+        decisions.extend(found);
         if header {
             made.headers.insert(table.clone());
         }
@@ -377,6 +398,31 @@ fn one_round(
         });
     }
 
+    // Each proposed table's SQL bound before anything moves; one that does
+    // not bind is kept nested, its parent untouched by it.
+    let numbered_for = |table: &str| -> Option<Template> {
+        let cols = columns.get(table)?;
+        numbered_sql(table, cols).ok()
+    };
+    planned.retain(|p| {
+        let keyless = p.x.parent_key.is_empty();
+        let inline = |t: &str| {
+            (keyless && t == p.x.parent)
+                .then(|| numbered_for(t))
+                .flatten()
+        };
+        match binds(s, &p.sql, &inline) {
+            Ok(()) => true,
+            Err(e) => {
+                for &j in &p.decisions {
+                    let shape = shape_of(&shapes, &decisions[j]);
+                    fail(&mut decisions[j], shape, &e);
+                }
+                false
+            }
+        }
+    });
+
     // Neatenings: their keys read, and each checked to build.
     let mut repack: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
     for d in decisions.iter_mut().skip(first) {
@@ -390,7 +436,14 @@ fn one_round(
         let mut keys = Vec::new();
         if kind == SimplifyKind::RepackStruct {
             if let Ok(sql) = repack_keys_sql(&d.table, &path, ty) {
-                keys = repack_keys(s, &d.table, &sql)?;
+                match repack_keys(s, &d.table, &sql) {
+                    Ok(read) => keys = read,
+                    Err(e) => {
+                        let shape = shape_of(&shapes, d);
+                        fail(d, shape, &e.to_string());
+                        continue;
+                    }
+                }
             }
         }
         if let Err(e) = simplify_expr(&path, ty, kind, &keys) {
@@ -423,25 +476,47 @@ fn one_round(
             .iter()
             .any(|p| p.x.parent == table && p.x.parent_key.is_empty());
         let by_rowid = s.numbers_by_rowid(&table);
-        let numbered = match (keyless, by_rowid) {
-            (false, _) => None,
-            (true, true) => Some(rowid_numbered_sql(&table, cols).map_err(EvidenceError::Session)?),
-            (true, false) => Some(numbered_sql(&table, cols).map_err(EvidenceError::Session)?),
-        };
         let mine: Vec<Decision> = decisions[first..]
             .iter()
             .filter(|d| d.table == table)
             .cloned()
             .collect();
         let none = BTreeMap::new();
-        let sql = parent_sql(
-            &table,
-            cols,
-            &mine,
-            keyless,
-            repack.get(&table).unwrap_or(&none),
-        )
-        .map_err(EvidenceError::Session)?;
+        let built = (|| -> Result<(Template, Option<Template>), String> {
+            let numbered = match (keyless, by_rowid) {
+                (false, _) => None,
+                (true, true) => Some(rowid_numbered_sql(&table, cols)?),
+                (true, false) => Some(numbered_sql(&table, cols)?),
+            };
+            let sql = parent_sql(
+                &table,
+                cols,
+                &mine,
+                keyless,
+                repack.get(&table).unwrap_or(&none),
+            )?;
+            let check = match keyless {
+                true => Some(numbered_sql(&table, cols)?),
+                false => None,
+            };
+            binds(s, &sql, &|_| check.clone())?;
+            Ok((sql, numbered))
+        })();
+        let (sql, numbered) = match built {
+            Ok(built) => built,
+            Err(e) => {
+                // The table stays as it is: every change to it, and every
+                // table proposed from it, is kept nested.
+                for d in decisions.iter_mut().skip(first) {
+                    if d.table == table && d.action != Action::KeepNested {
+                        let shape = shape_of(&shapes, d);
+                        fail(d, shape, &e);
+                    }
+                }
+                planned.retain(|p| p.x.parent != table);
+                continue;
+            }
+        };
         parents.insert(
             table,
             Rewrite {
@@ -619,6 +694,44 @@ fn shape_of(shapes: &BTreeMap<(&str, &str), Shape>, d: &Decision) -> Shape {
         .get(&(d.table.as_str(), d.column_path.as_str()))
         .copied()
         .unwrap_or(Shape::Struct)
+}
+
+/// Keep `d` nested because its rewrite failed with `error`, saying so.
+fn fail(d: &mut Decision, shape: Shape, error: &str) {
+    let first = error.lines().next().unwrap_or(error);
+    keep(
+        d,
+        shape,
+        format!("keep nested: its rewrite failed ({first})"),
+    );
+    d.guard = Some(FAILED);
+}
+
+/// The guard on a decision whose rewrite failed.
+pub const FAILED: &str = "failed";
+
+/// The shape of `d`'s path among `evidence`.
+fn shape_of_row(evidence: &[NestedColumnEvidence], d: &Decision) -> Shape {
+    evidence
+        .iter()
+        .find(|r| r.table == d.table && r.column_path == d.column_path)
+        .map_or(Shape::Struct, |r| r.shape)
+}
+
+/// Whether `sql` binds over the session's relations as they are now, each
+/// name rendered as `inline` gives (a subquery), else as the `src` relation
+/// of that name; nothing is read. The error's text when it does not.
+fn binds(
+    s: &Session,
+    sql: &Template,
+    inline: &dyn Fn(&str) -> Option<Template>,
+) -> Result<(), String> {
+    let sql = sql.inline(inline);
+    let text = sql.render(&|t| format!("{SESSION_PREFIX}{}", quote(t)));
+    s.conn()
+        .prepare(&format!("SELECT * FROM ({text}) LIMIT 0"))
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 fn keep(d: &mut Decision, shape: Shape, why: String) {
@@ -814,6 +927,67 @@ mod tests {
              WHERE table_catalog = 'src' AND table_name = 'made'"
         )
         .contains(&HEADER_COLUMN.to_string()));
+    }
+
+    #[test]
+    fn a_query_that_does_not_bind_fails_its_decision_and_reads_nothing() {
+        use crate::finetype_ext::TypingRequest;
+        let s = Session::from_sql(
+            "CREATE TABLE t AS SELECT 1 AS a, [1, 2] AS xs;",
+            TypingRequest::Floor,
+        )
+        .unwrap();
+        let ok = Template {
+            text: "SELECT a, unnest(xs) AS x FROM {{t}}".into(),
+        };
+        assert_eq!(binds(&s, &ok, &|_| None), Ok(()));
+        let bad = Template {
+            text: "SELECT nope FROM {{t}}".into(),
+        };
+        let e = binds(&s, &bad, &|_| None).unwrap_err();
+        assert!(e.contains("nope"), "{e}");
+        let mut d = Decision {
+            table: "t".into(),
+            column_path: "xs".into(),
+            duckdb_type: "INTEGER[]".into(),
+            action: Action::ExtractTable,
+            extraction: None,
+            simplify: None,
+            kept_as: None,
+            scores: crate::unpick::Scores {
+                extract: 1.0,
+                simplify: 0.0,
+                keep: 0.0,
+            },
+            evidence: vec!["extract".into()],
+            guard: None,
+        };
+        fail(&mut d, Shape::ListScalar, &format!("{e}\nsecond line"));
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some(FAILED));
+        assert!(!d.evidence[0].contains("second line"), "{:?}", d.evidence);
+    }
+
+    #[test]
+    fn only_a_relation_the_session_derived_is_replaced() {
+        use crate::finetype_ext::TypingRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v.duckdb");
+        duckdb::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT 1 AS a;")
+            .unwrap();
+        let mut s = Session::attach_unpicked(&path, TypingRequest::Floor).unwrap();
+        let select = Template {
+            text: "SELECT a FROM {{t}}".into(),
+        };
+        // `t` is a view, of the file's table, that the session did not derive.
+        let refused = s.rewrite(|s| s.define_derived("t", &select)).unwrap_err();
+        assert!(refused.to_string().contains("did not derive"), "{refused}");
+        s.rewrite(|s| s.define_derived("u", &select)).unwrap();
+        // Its own derived view it may replace.
+        s.rewrite(|s| s.define_derived("u", &select)).unwrap();
+        assert!(s.is_derived("u"));
     }
 
     #[test]

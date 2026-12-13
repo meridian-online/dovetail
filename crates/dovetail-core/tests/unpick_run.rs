@@ -19,7 +19,7 @@ use dovetail_core::relate::EdgeStatus;
 use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::{run_path_with, run_session};
 use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
-use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, HEADER_COLUMN};
+use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, FAILED, HEADER_COLUMN};
 
 fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -612,6 +612,77 @@ fn a_keyless_parent_gives_its_children_parent_row() {
         ),
         items
     );
+}
+
+#[test]
+fn a_table_whose_rewrite_fails_is_kept_and_the_rest_go_on() {
+    // `events` has no key and already a column named parent_row, so its rows
+    // cannot be numbered under that name: its rewrite fails. `orders` is
+    // unpicked as usual.
+    let mut s = Session::from_sql(
+        &format!(
+            "{}
+             CREATE TABLE events AS SELECT i % 5 AS parent_row, 'kind ' || (i % 3) AS label,
+                 list_transform(range(1 + i % 3), lambda j:
+                     {{'sku': 's' || (j % 2), 'qty': j % 2, 'note': 'n' || i}}) AS items
+             FROM range(40) r(i);",
+            SECOND_ROUND
+        ),
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "events", "items");
+    assert_eq!(d.action, Action::KeepNested);
+    assert_eq!(d.guard, Some(FAILED));
+    assert!(
+        d.evidence[0].starts_with(
+            "keep nested: its rewrite failed (events already has a column named parent_row"
+        ),
+        "{:?}",
+        d.evidence
+    );
+    assert!(!s.is_derived("events"));
+    assert!(names(s.conn(), &src("events")).contains(&"items".to_string()));
+    assert!(s.is_derived("orders_line_items"));
+}
+
+#[test]
+fn a_type_too_deep_to_parse_is_carried_through_as_it_is() {
+    // Seventy structs, one inside the next: deeper than the parser reads.
+    let deep = format!("{}INTEGER{}", "STRUCT(a ".repeat(70), ")".repeat(70));
+    let mut s = Session::from_sql(
+        &format!(
+            "CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+                 CAST(NULL AS {deep}) AS deep,
+                 list_transform(range(1 + i % 3), lambda j: {{
+                     'sku': 's' || (j % 2), 'qty': j % 2, 'note': 'n' || i}}) AS line_items
+             FROM range(40) r(i);"
+        ),
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert!(run.decisions.iter().all(|d| d.column_path != "deep"));
+    assert_eq!(
+        decision(&run, "orders", "line_items").action,
+        Action::ExtractTable
+    );
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("orders")), ["order_id", "deep"]);
+    assert!(s.is_derived("orders_line_items"));
+}
+
+#[test]
+fn a_run_whose_record_cannot_be_written_is_still_returned() {
+    let mut s = Session::from_sql(KEYLESS, TypingRequest::Floor).unwrap();
+    // A view where the record goes: the table cannot replace it.
+    s.conn()
+        .execute_batch("CREATE VIEW memory.main.nested_evidence AS SELECT 1 AS x")
+        .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert!(run.evidence_not_written.is_some(), "{run:?}");
+    assert!(s.is_derived("events_items"));
 }
 
 #[test]
