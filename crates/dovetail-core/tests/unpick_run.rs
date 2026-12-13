@@ -322,16 +322,15 @@ fn a_flat_database_is_untouched() {
     assert!(with.render_summary().lines().count() > 10);
 }
 
+/// One row: a little metadata and one long list of results.
+const ENVELOPE: &str = "CREATE TABLE t AS SELECT
+         CAST({'total': 60} AS STRUCT(total INTEGER)) AS meta,
+         CAST(list_transform(range(60), lambda i: {'id': i, 'name': 'n' || i})
+              AS STRUCT(id INTEGER, name VARCHAR)[]) AS results;";
+
 #[test]
 fn a_one_row_envelope_becomes_its_rows() {
-    let mut s = Session::from_sql(
-        "CREATE TABLE t AS SELECT
-             CAST({'total': 60} AS STRUCT(total INTEGER)) AS meta,
-             CAST(list_transform(range(60), lambda i: {'id': i, 'name': 'n' || i})
-                  AS STRUCT(id INTEGER, name VARCHAR)[]) AS results;",
-        TypingRequest::Floor,
-    )
-    .unwrap();
+    let mut s = Session::from_sql(ENVELOPE, TypingRequest::Floor).unwrap();
     let run = apply(&mut s, &UnpickOptions::default()).unwrap();
     let d = decision(&run, "t", "results");
     assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
@@ -388,10 +387,131 @@ const KEYLESS: &str = "CREATE TABLE events AS SELECT
             AS items
     FROM range(40) r(i);";
 
+/// What `src.unpick_base` holds: each relation's name and kind.
+fn bases(s: &Session) -> Vec<String> {
+    let mut stmt = s
+        .conn()
+        .prepare(
+            "SELECT table_name || ':' || table_type FROM information_schema.tables \
+             WHERE table_catalog = 'src' AND table_schema = 'unpick_base' ORDER BY 1",
+        )
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn a_keyless_file_table_is_numbered_by_its_rowid_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_db(dir.path(), "events.duckdb", KEYLESS);
+    let mut s = Session::attach_unpicked(&path, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let x = decision(&run, "events", "items")
+        .extraction
+        .clone()
+        .unwrap();
+    assert_eq!(x.key, [PARENT_ROW, "position"]);
+    // Nothing of the file is copied: the base is a view over it.
+    assert_eq!(bases(&s), ["events:VIEW"]);
+    let conn = s.conn();
+    // parent_row is the file table's rowid.
+    assert_same(
+        conn,
+        &format!("SELECT parent_row, id, label FROM {}", src("events")),
+        "SELECT rowid, id, label FROM \"full\".main.events",
+    );
+    // Parent and children agree on it: each child row's note names the
+    // source row, whose id and label its parent row carries.
+    let items: i64 = conn
+        .query_row("SELECT sum(1 + i % 3) FROM range(40) r(i)", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT * FROM {} c JOIN {} p USING (parent_row)
+                 WHERE CAST(substr(c.note, 2) AS INTEGER) % 5 = p.id
+                   AND 'kind ' || (CAST(substr(c.note, 2) AS INTEGER) % 3) = p.label",
+                src("events_items"),
+                src("events")
+            )
+        ),
+        items
+    );
+}
+
+#[test]
+fn a_sampled_keyless_table_keeps_the_file_numbering() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_db(
+        dir.path(),
+        "events.duckdb",
+        &KEYLESS.replace("range(40)", "range(400)"),
+    );
+    let tables = [SourceTable {
+        name: "events".into(),
+        relation: "events".into(),
+        source_file: None,
+        source_part: None,
+        fields: Vec::new(),
+    }];
+    let mut s = Session::over(
+        &path,
+        &tables,
+        Some(50),
+        SessionTyping::Request(TypingRequest::Floor),
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert_eq!(
+        decision(&run, "events", "items").action,
+        Action::ExtractTable
+    );
+    let conn = s.conn();
+    assert_eq!(count(conn, &format!("SELECT * FROM {}", src("events"))), 50);
+    // The sample's numbers are the file's: each sampled row is the file row
+    // of that rowid, in the session and in its full relation alike.
+    let full = s.full_relation("events").unwrap().to_string();
+    let file = "SELECT rowid AS parent_row, id, label, items FROM \"full\".main.events";
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT parent_row, id, label FROM {} \
+                 EXCEPT ALL SELECT parent_row, id, label FROM ({file})",
+                src("events")
+            )
+        ),
+        0
+    );
+    assert_same(
+        conn,
+        &format!("SELECT parent_row, id, label FROM {full}"),
+        "SELECT rowid, id, label FROM \"full\".main.events",
+    );
+    // The children's full relation numbers its rows as the file does.
+    let children = s.full_relation("events_items").unwrap().to_string();
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT * FROM {children} c JOIN ({file}) f USING (parent_row)
+                 WHERE CAST(substr(c.note, 2) AS INTEGER) % 5 <> f.id"
+            )
+        ),
+        0
+    );
+}
+
+/// The no-rowid fallback: a session built in memory has no file table to
+/// number by, so its keyless parent is copied, numbered once.
 #[test]
 fn a_keyless_parent_gives_its_children_parent_row() {
     let mut s = Session::from_sql(KEYLESS, TypingRequest::Floor).unwrap();
     let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert_eq!(bases(&s), ["events:BASE TABLE"]);
     let d = decision(&run, "events", "items");
     assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
     let x = d.extraction.as_ref().unwrap();
@@ -501,20 +621,20 @@ fn a_rejected_extraction_stays_in_its_parent() {
     assert!(src_tables(&s).contains(&"orders_related_skus".to_string()));
 }
 
+/// Orders whose line items each hold a list of discounts: three fields,
+/// since a two-field list with no pointer is kept whole.
+const SECOND_ROUND: &str = "CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+         list_transform(range(1 + i % 3), lambda j: {
+             'sku': 's' || (j % 2),
+             'qty': CAST(1 + j % 2 AS INTEGER),
+             'discounts': list_transform(range((i + j) % 4), lambda k: {
+                 'code': 'D' || (k % 2), 'amount': CAST(k % 2 + 0.5 AS DECIMAL(9,2)),
+                 'reason': 'r' || (k % 2)})}) AS line_items
+     FROM range(1, 121) r(i);";
+
 #[test]
 fn a_second_round_looks_inside_a_new_table() {
-    let mut s = Session::from_sql(
-        "CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
-             list_transform(range(1 + i % 3), lambda j: {
-                 'sku': 's' || (j % 2),
-                 'qty': CAST(1 + j % 2 AS INTEGER),
-                 'discounts': list_transform(range((i + j) % 4), lambda k: {
-                     'code': 'D' || (k % 2), 'amount': CAST(k % 2 + 0.5 AS DECIMAL(9,2)),
-                     'reason': 'r' || (k % 2)})}) AS line_items
-         FROM range(1, 121) r(i);",
-        TypingRequest::Floor,
-    )
-    .unwrap();
+    let mut s = Session::from_sql(SECOND_ROUND, TypingRequest::Floor).unwrap();
     let run = apply(&mut s, &UnpickOptions::default()).unwrap();
     let d = decision(&run, "orders_line_items", "discounts");
     assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
@@ -656,25 +776,27 @@ fn derived_sql_runs_against_the_file_alone() {
     }
     assert!(run.sql_for("customers", &|t| quote(t)).is_none());
 
-    // A keyless parent's children are numbered by each read of the file, so
-    // only their counts are promised to agree.
-    let keyless = file_db(dir.path(), "events.duckdb", KEYLESS);
-    let mut s = Session::attach_unpicked(&keyless, TypingRequest::Floor).unwrap();
-    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
-    let file = read_only(&keyless);
-    assert_eq!(run.derived.len(), 2);
-    for d in &run.derived {
-        let sql = run.sql_for(&d.name, &|t| quote(t)).unwrap();
-        assert_eq!(
-            fingerprint(&file, &sql).0,
-            fingerprint(s.conn(), &format!("SELECT * FROM {}", src(&d.name))).0,
-            "{}",
-            d.name
-        );
-        assert_eq!(
-            names(&file, &format!("({sql})")),
-            names(s.conn(), &src(&d.name))
-        );
+    // A keyless file table is numbered by its rowid, so its tables' SQL
+    // gives the very rows; so does a second round's table and an envelope.
+    for (file_name, build, count) in [
+        ("events.duckdb", KEYLESS, 2),
+        ("rounds.duckdb", SECOND_ROUND, 3),
+        ("envelope.duckdb", ENVELOPE, 1),
+    ] {
+        let at = file_db(dir.path(), file_name, build);
+        let mut s = Session::attach_unpicked(&at, TypingRequest::Floor).unwrap();
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        let file = read_only(&at);
+        assert_eq!(run.derived.len(), count, "{file_name}");
+        for d in &run.derived {
+            let sql = run.sql_for(&d.name, &|t| quote(t)).unwrap();
+            assert_eq!(
+                fingerprint(&file, &sql),
+                fingerprint(s.conn(), &format!("SELECT * FROM {}", src(&d.name))),
+                "{file_name}: {}",
+                d.name
+            );
+        }
     }
 }
 

@@ -183,6 +183,24 @@ pub fn numbered_sql(table: &str, columns: &[(String, NestedType)]) -> Result<Tem
     })
 }
 
+/// The table `table` of a DuckDB file with its `rowid` first, as
+/// [`PARENT_ROW`]: a numbering read in place and the same on every run, for
+/// as long as the file's table is not rewritten. `table` must be a table,
+/// not a view, since only a table has a `rowid`.
+pub fn rowid_numbered_sql(
+    table: &str,
+    columns: &[(String, NestedType)],
+) -> Result<Template, String> {
+    refuse_parent_row(table, columns)?;
+    Ok(Template {
+        text: format!(
+            "SELECT rowid AS {}, * FROM {}",
+            q(PARENT_ROW),
+            relation(table)?
+        ),
+    })
+}
+
 fn refuse_parent_row(table: &str, columns: &[(String, NestedType)]) -> Result<(), String> {
     if columns
         .iter()

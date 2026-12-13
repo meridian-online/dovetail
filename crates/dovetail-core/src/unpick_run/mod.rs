@@ -28,7 +28,7 @@ use envelope::{envelope, envelope_decisions, envelope_paths};
 use leaves::type_leaves;
 
 use crate::evidence::{
-    list_columns, DerivedShape, EvidenceError, KnownPointer, Session, SESSION_PREFIX,
+    list_columns, DerivedShape, EvidenceError, KnownPointer, Numbering, Session, SESSION_PREFIX,
 };
 use crate::finetype_ext::{nested_support, TypingSource};
 use crate::nested_evidence::{
@@ -41,7 +41,8 @@ use crate::unpick::{
     propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW, POSITION,
 };
 use crate::unpick_sql::{
-    extraction_sql, numbered_sql, parent_sql, repack_keys_sql, simplify_expr, Template,
+    extraction_sql, numbered_sql, parent_sql, repack_keys_sql, rowid_numbered_sql, simplify_expr,
+    Template,
 };
 
 /// How many times [`apply`] measures and rewrites: the first round over every
@@ -70,8 +71,13 @@ pub struct DerivedTable {
     pub extraction: Option<Extraction>,
     /// Its query over the explorer's own tables only, earlier derived tables
     /// inlined. A child of a table with no key reads that table numbered
-    /// inline, as its parent's query does: the two agree only when the
-    /// source's row order is stable from one read to the next.
+    /// inline, as its parent's query does. A keyless table of the attached
+    /// file is numbered by its `rowid`, so the query gives the session's rows
+    /// exactly, on every run, while the file's table is not rewritten. Any
+    /// other keyless parent (a view, or a table unpicking made) is numbered
+    /// by `row_number()`: the session held one such numbering, and the query
+    /// numbers afresh, so the two agree only when the source's row order is
+    /// stable from one read to the next.
     pub sql: Template,
 }
 
@@ -86,7 +92,9 @@ pub struct UnpickRun {
     /// each text leaf's path (`city`, `[*]`, `[*].sku`, a map's `[*].key`)
     /// and the label the floor gives it. A leaf with no label is left out.
     pub nested_types: NestedTypes,
-    /// How nested leaves were typed: `floor`, `profiled` or `packages`.
+    /// How nested leaves were typed: always `floor` in this build, since no
+    /// data package names a nested leaf's label and the pinned FineType
+    /// types none in place.
     pub typing: String,
 }
 
@@ -213,6 +221,8 @@ struct Planned {
 struct Rewrite {
     sql: Template,
     numbered: Option<Template>,
+    /// Whether `numbered` reads the file table's rowid.
+    by_rowid: bool,
 }
 
 /// Measure nothing; decide and rewrite one round's tables. Returns the names
@@ -398,10 +408,11 @@ fn one_round(
         let keyless = planned
             .iter()
             .any(|p| p.x.parent == table && p.x.parent_key.is_empty());
-        let numbered = if keyless {
-            Some(numbered_sql(&table, cols).map_err(EvidenceError::Session)?)
-        } else {
-            None
+        let by_rowid = s.numbers_by_rowid(&table);
+        let numbered = match (keyless, by_rowid) {
+            (false, _) => None,
+            (true, true) => Some(rowid_numbered_sql(&table, cols).map_err(EvidenceError::Session)?),
+            (true, false) => Some(numbered_sql(&table, cols).map_err(EvidenceError::Session)?),
         };
         let mine: Vec<Decision> = decisions[first..]
             .iter()
@@ -417,12 +428,23 @@ fn one_round(
             repack.get(&table).unwrap_or(&none),
         )
         .map_err(EvidenceError::Session)?;
-        parents.insert(table, Rewrite { sql, numbered });
+        parents.insert(
+            table,
+            Rewrite {
+                sql,
+                numbered,
+                by_rowid,
+            },
+        );
     }
 
     // The rewrite: every relation moved aside first, then the views made.
     for (table, r) in &parents {
-        s.move_to_base(table, r.numbered.as_ref())?;
+        let numbering = r.numbered.as_ref().map(|t| match r.by_rowid {
+            true => Numbering::Rowid,
+            false => Numbering::Held(t),
+        });
+        s.move_to_base(table, numbering)?;
     }
     for table in envelopes.keys() {
         s.move_to_base(table, None)?;

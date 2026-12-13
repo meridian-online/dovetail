@@ -170,6 +170,60 @@ struct Derivations {
     full_sources: BTreeMap<String, String>,
     /// What unpicking found of each table it proposed, by name.
     shapes: BTreeMap<String, DerivedShape>,
+    /// Each `src` relation whose rows are a table of the attached file's,
+    /// so it can be numbered by that table's `rowid`, by name.
+    file_rows: BTreeMap<String, FileRows>,
+}
+
+/// Where a `src` relation's rows come from in the attached file, so they can
+/// be numbered by its `rowid` with no copy.
+#[derive(Debug, Clone)]
+struct FileRows {
+    /// The file's table, qualified.
+    table: String,
+    /// The table's columns the relation leaves out, quoted.
+    exclude: Vec<String>,
+    /// For a sampled relation (a copy), the table pairing each of its rows'
+    /// `rowid` (`sample_row`) with the file table's (`file_row`).
+    map: Option<String>,
+}
+
+/// The schema holding each sampled table's rows' places in the file.
+const SAMPLE_ROWS_SCHEMA: &str = "memory.sample_rows";
+
+/// The column a sample is drawn with, holding each row's place in the file,
+/// and dropped from the copy.
+const FILE_ROW: &str = "dovetail_file_row";
+
+/// How [`Session::move_to_base`] numbers a relation's rows as
+/// [`crate::unpick::PARENT_ROW`].
+pub(crate) enum Numbering<'a> {
+    /// By the `rowid` of the file table the rows are, read in place; only
+    /// for a relation [`Session::numbers_by_rowid`].
+    Rowid,
+    /// By this template's query (as [`crate::unpick_sql::numbered_sql`]
+    /// gives), held once as a table.
+    Held(&'a crate::unpick_sql::Template),
+}
+
+/// ` EXCLUDE (a, b)`, or nothing for no columns.
+fn exclude(columns: &[String]) -> String {
+    if columns.is_empty() {
+        String::new()
+    } else {
+        format!(" EXCLUDE ({})", columns.join(", "))
+    }
+}
+
+/// Whether `relation` (`"full".main."x"`) is a table of the attached file,
+/// so it has a `rowid`, rather than a view.
+fn is_file_table(conn: &Connection, name: &str) -> Result<bool, EvidenceError> {
+    Ok(conn.query_row(
+        "SELECT count(*) > 0 FROM duckdb_tables() \
+         WHERE database_name = 'full' AND schema_name = 'main' AND table_name = ?",
+        [name],
+        |r| r.get(0),
+    )?)
 }
 
 /// What unpicking found of a table it proposed: its key, checked on its rows,
@@ -277,11 +331,22 @@ impl Session {
             self.source.replace('\'', "''")
         ))?;
         for name in names {
-            let select = format!("SELECT * FROM {FULL_PREFIX}{}", quote(&name));
+            let table = format!("{FULL_PREFIX}{}", quote(&name));
+            let select = format!("SELECT * FROM {table}");
             self.conn.execute_batch(&format!(
                 "CREATE VIEW {SESSION_PREFIX}{} AS {select}",
                 quote(&name)
             ))?;
+            if is_file_table(&self.conn, &name)? {
+                self.derivations.file_rows.insert(
+                    name.clone(),
+                    FileRows {
+                        table,
+                        exclude: Vec::new(),
+                        map: None,
+                    },
+                );
+            }
             self.derivations.view_sources.insert(name, select);
         }
         self.src_is_file = false;
@@ -330,6 +395,7 @@ impl Session {
         let mut full_relations = BTreeMap::new();
         let mut full_rows = BTreeMap::new();
         let mut view_sources = BTreeMap::new();
+        let mut file_rows = BTreeMap::new();
         for t in tables {
             let present: Vec<String> = full
                 .iter()
@@ -345,7 +411,33 @@ impl Session {
             let target = format!("{SESSION_PREFIX}{}", quote(&t.name));
             let rows: i64 =
                 conn.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0))?;
+            let in_file = is_file_table(&conn, &t.relation)?;
+            let mut map = None;
             match sample {
+                Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) && in_file => {
+                    // The sample is drawn with each row's place in the file,
+                    // kept beside it, so it numbers its rows as the file does.
+                    let place = format!("{SAMPLE_ROWS_SCHEMA}.{}", quote(&t.name));
+                    let mut drop = present.clone();
+                    drop.push(quote(FILE_ROW));
+                    with_one_thread(&conn, |conn| {
+                        conn.execute_batch(&format!(
+                            "CREATE TEMP TABLE dovetail_sample AS \
+                             SELECT rowid AS {fr}, * FROM {from} \
+                             USING SAMPLE reservoir({n} ROWS) REPEATABLE (42); \
+                             CREATE TABLE {target} AS \
+                             SELECT * EXCLUDE ({drop}) FROM dovetail_sample ORDER BY rowid; \
+                             CREATE SCHEMA IF NOT EXISTS {SAMPLE_ROWS_SCHEMA}; \
+                             CREATE TABLE {place} AS \
+                             SELECT rowid AS sample_row, {fr} AS file_row FROM dovetail_sample; \
+                             DROP TABLE dovetail_sample;",
+                            fr = quote(FILE_ROW),
+                            drop = drop.join(", ")
+                        ))?;
+                        Ok(())
+                    })?;
+                    map = Some(place);
+                }
                 Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) => {
                     with_one_thread(&conn, |conn| {
                         conn.execute_batch(&format!(
@@ -360,6 +452,18 @@ impl Session {
                     conn.execute_batch(&format!("CREATE VIEW {target} AS {select}"))?;
                     view_sources.insert(t.name.clone(), select);
                 }
+            }
+            // A sample is numbered through its map; a view, or a whole copy,
+            // holds the file table's rows, so it is numbered by reading them.
+            if in_file {
+                file_rows.insert(
+                    t.name.clone(),
+                    FileRows {
+                        table: from.clone(),
+                        exclude: present.clone(),
+                        map,
+                    },
+                );
             }
             full_relations.insert(t.name.clone(), from);
             full_rows.insert(t.name.clone(), rows);
@@ -394,6 +498,7 @@ impl Session {
         session.full_rows = full_rows;
         session.sample = sample;
         session.derivations.view_sources = view_sources;
+        session.derivations.file_rows = file_rows;
         Ok(session)
     }
 
@@ -454,6 +559,13 @@ impl Session {
     /// it proposed or a parent it rewrote (see [`crate::unpick_run::apply`]).
     pub fn is_derived(&self, name: &str) -> bool {
         self.derivations.derived.contains(name)
+    }
+
+    /// Whether the `src` relation `name` is the rows of a table of the
+    /// attached file, or a sample of them, so [`Numbering::Rowid`] numbers it
+    /// by that table's `rowid`, reproducibly and with no copy of the file.
+    pub(crate) fn numbers_by_rowid(&self, name: &str) -> bool {
+        self.derivations.file_rows.contains_key(name)
     }
 
     /// What unpicking found of the table `name` it proposed; `None` for any
@@ -522,15 +634,19 @@ impl Session {
     /// Move the `src` relation `name` aside into [`BASE_SCHEMA`], so a view
     /// of that name can read it: a view the session made is recreated there
     /// from its query, any other relation copied as a table, and the original
-    /// dropped. With `numbered` (a template over `name`, as
-    /// [`crate::unpick_sql::numbered_sql`] gives) the copy is that query's
-    /// rows instead, held once so every reader sees one numbering; its full
-    /// data, for a session with full relations, is the same query over the
-    /// full relation, numbered afresh by each reader.
+    /// dropped. With `numbered`, the rows are numbered as
+    /// [`crate::unpick::PARENT_ROW`] first. [`Numbering::Rowid`] numbers a
+    /// table of the attached file by its `rowid` in a view, with no copy, and
+    /// a sample of one through the places it was drawn with, so the sample
+    /// and the full data carry the same numbers. [`Numbering::Held`] copies
+    /// the query's rows into a table, held once so every reader sees one
+    /// numbering; its full data, for a session with full relations, is the
+    /// same query over the full relation, numbered afresh by each reader, so
+    /// that numbering is not reproducible.
     pub(crate) fn move_to_base(
         &mut self,
         name: &str,
-        numbered: Option<&crate::unpick_sql::Template>,
+        numbered: Option<Numbering>,
     ) -> Result<(), EvidenceError> {
         self.refuse_file()?;
         let current = format!("{SESSION_PREFIX}{}", quote(name));
@@ -552,10 +668,31 @@ impl Session {
         }
         let base = format!("{BASE_SCHEMA}.{}", quote(&base_name));
         let source = self.derivations.view_sources.get(name).cloned();
-        let create = match (numbered, &source) {
-            (Some(t), _) => format!("CREATE TABLE {base} AS {}", t.render(&|_| current.clone())),
-            (None, Some(select)) if is_view => format!("CREATE VIEW {base} AS {select}"),
-            (None, _) => format!("CREATE TABLE {base} AS SELECT * FROM {current}"),
+        let file = self.derivations.file_rows.get(name).cloned();
+        let pr = quote(crate::unpick::PARENT_ROW);
+        let create = match (&numbered, &source, &file) {
+            (Some(Numbering::Rowid), _, Some(f)) => match &f.map {
+                None => format!(
+                    "CREATE VIEW {base} AS SELECT rowid AS {pr}, *{} FROM {}",
+                    exclude(&f.exclude),
+                    f.table
+                ),
+                Some(map) => format!(
+                    "CREATE TABLE {base} AS SELECT m.file_row AS {pr}, s.* \
+                     FROM {current} s JOIN {map} m ON s.rowid = m.sample_row \
+                     ORDER BY m.sample_row"
+                ),
+            },
+            (Some(Numbering::Rowid), _, None) => {
+                return Err(EvidenceError::Session(format!(
+                    "{name} is not a table of the attached file, so it has no rowid to number by"
+                )))
+            }
+            (Some(Numbering::Held(t)), _, _) => {
+                format!("CREATE TABLE {base} AS {}", t.render(&|_| current.clone()))
+            }
+            (None, Some(select), _) if is_view => format!("CREATE VIEW {base} AS {select}"),
+            (None, _, _) => format!("CREATE TABLE {base} AS SELECT * FROM {current}"),
         };
         let drop = if is_view { "DROP VIEW" } else { "DROP TABLE" };
         self.conn.execute_batch(&format!(
@@ -563,6 +700,7 @@ impl Session {
         ))?;
         self.derivations.base_names.insert(base_name.to_lowercase());
         self.derivations.view_sources.remove(name);
+        self.derivations.file_rows.remove(name);
         self.derivations.bases.insert(name.to_string(), base);
         // A derived relation's full view is replaced with the new one, so what
         // moves aside is its query.
@@ -571,9 +709,13 @@ impl Session {
             None => self.full_relations.get(name).cloned(),
         };
         if let Some(full) = full {
-            let full = match numbered {
-                Some(t) => format!("({})", t.render(&|_| full.clone())),
-                None => full,
+            let full = match (&numbered, &file) {
+                (Some(Numbering::Rowid), Some(f)) => {
+                    format!("(SELECT rowid AS {pr}, * FROM {})", f.table)
+                }
+                (Some(Numbering::Held(t)), _) => format!("({})", t.render(&|_| full.clone())),
+                // Refused above: a relation with no file rows has no rowid.
+                (Some(Numbering::Rowid), None) | (None, _) => full,
             };
             self.derivations.base_full.insert(name.to_string(), full);
         }
