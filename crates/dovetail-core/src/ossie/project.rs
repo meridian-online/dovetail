@@ -10,18 +10,24 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::{json, Map, Value};
 
 use super::{
-    Combination, Dataset, DatasetMeta, Datatype, DecidedBy, Evidence, Expression, Field, FieldMeta,
-    Grade, Model, ModelMeta, Relationship, RelationshipMeta, Role, Typing, Verified, OSSIE_VERSION,
+    Combination, Dataset, DatasetMeta, Datatype, DecidedBy, Evidence, Expression, ExtractedFrom,
+    Field, FieldMeta, Grade, KeptNestedColumn, Model, ModelMeta, Relationship, RelationshipMeta,
+    Role, SimplifiedColumn, Typing, Verified, OSSIE_VERSION,
 };
 use crate::combine::{self, view_column_evidence, CombinationKind};
+use crate::derived::DerivedRelations;
 use crate::evidence::{
     column_evidence, list_columns, ColumnEvidence, EvidenceError, Session, VIEW_PREFIX,
 };
 use crate::finetype_ext::TypingSource;
+use crate::nested_type::parse_type;
 use crate::packages::SourceTable;
 use crate::relate::{quote, Edge, EdgeStatus};
 use crate::role_key::Role as KeyRole;
 use crate::roles::{RoleCall, RoleModel};
+use crate::unpick::{Action, Decision, Scores};
+use crate::unpick_run::DerivedTable;
+use crate::unpick_sql::{row_numbering, RowNumbering};
 
 /// What produced a model, written into it as its provenance.
 #[derive(Debug, Clone)]
@@ -57,6 +63,14 @@ struct Column {
 /// with each `src` name replaced by that quoted relation, so it runs against the
 /// analyst's database alone.
 ///
+/// When unpicking ran (`model.unpick`), each table it proposed is a dataset too,
+/// whose `source` is its query over the analyst's relations, named the same way, with
+/// `extracted_from`, its evidence and scores; a table it rewrote is read through its
+/// query, and every dataset lists the nested columns it kept and neatened. Each field
+/// of a nested type is `Opaque`, with its text leaves' labels. Any other relation the
+/// session holds (an analyst's dataset defined before the run) is a dataset named and
+/// sourced as itself, for [`super::carry()`] to replace.
+///
 /// # Errors
 ///
 /// When the session's catalog cannot be read back.
@@ -75,6 +89,7 @@ pub fn project(
         columns,
         counted,
         reserved: reserved_words(session)?,
+        derived: DerivedRelations::of(session, &model.unpick)?,
     };
 
     let in_combination: BTreeMap<&str, &combine::Combination> = model
@@ -92,6 +107,21 @@ pub fn project(
     }
     for c in &model.combinations {
         datasets.push(ctx.combined(c));
+    }
+    for d in &model.unpick.derived {
+        if ctx.table_of(&d.name).is_none() {
+            datasets.push(ctx.proposed(d));
+        }
+    }
+    let known: BTreeSet<&str> = datasets.iter().map(|d| d.name.as_str()).collect();
+    let others: Vec<String> = ctx
+        .columns
+        .keys()
+        .filter(|n| !known.contains(n.as_str()))
+        .cloned()
+        .collect();
+    for name in others {
+        datasets.push(ctx.other(&name));
     }
     datasets.sort_by(|a, b| a.name.cmp(&b.name));
 
@@ -148,6 +178,8 @@ struct Context<'a> {
     counted: BTreeMap<String, i64>,
     /// DuckDB's keywords that cannot stand bare, lower case: a name among them is quoted in SQL.
     reserved: BTreeSet<String>,
+    /// What unpicking made, as the analyst's database makes it.
+    derived: DerivedRelations,
 }
 
 impl Context<'_> {
@@ -164,16 +196,24 @@ impl Context<'_> {
         }
     }
 
-    /// An untouched source table.
+    /// A source table: as it is, or as unpicking rewrote it under its own name.
     fn table(&self, t: &SourceTable) -> Dataset {
         let call = self.call(&t.name);
         let mut meta = self.meta(call, t.source_file.clone().unwrap_or_default());
         meta.source_part = t.source_part.clone();
         meta.rows = self.rows(&[t.name.as_str()]);
         self.fold(&mut meta, &t.name);
+        let source = match self.derived_table(&t.name) {
+            Some(d) => {
+                self.extraction(&mut meta, d);
+                self.derived_source(&t.name)
+            }
+            None => self.sql_name(&t.relation),
+        };
+        self.nested(&mut meta, &t.name);
         Dataset {
             name: t.name.clone(),
-            source: self.sql_name(&t.relation),
+            source,
             description: None,
             primary_key: call.map(|c| c.primary_key.clone()).unwrap_or_default(),
             fields: self.fields(&t.name, &[t.name.as_str()], call),
@@ -181,6 +221,157 @@ impl Context<'_> {
             meta,
             extensions: Vec::new(),
             extras: Default::default(),
+        }
+    }
+
+    /// A table unpicking proposed: a query over the analyst's tables, made from the
+    /// nested columns `extracted_from` names, filed under the source table it comes from.
+    fn proposed(&self, d: &DerivedTable) -> Dataset {
+        let call = self.call(&d.name);
+        let file = self
+            .root(&d.name)
+            .and_then(|t| t.source_file.clone())
+            .unwrap_or_default();
+        let mut meta = self.meta(call, file);
+        meta.rows = self.rows(&[d.name.as_str()]);
+        self.fold(&mut meta, &d.name);
+        self.extraction(&mut meta, d);
+        self.nested(&mut meta, &d.name);
+        Dataset {
+            name: d.name.clone(),
+            source: self.derived_source(&d.name),
+            description: None,
+            primary_key: call.map(|c| c.primary_key.clone()).unwrap_or_default(),
+            fields: self.fields(&d.name, &[], call),
+            metrics: Vec::new(),
+            meta,
+            extensions: Vec::new(),
+            extras: Default::default(),
+        }
+    }
+
+    /// A relation of the session that is no source table, combination or table
+    /// unpicking made: an analyst's dataset, defined before the run, which carry
+    /// replaces with the analyst's own.
+    fn other(&self, name: &str) -> Dataset {
+        let call = self.call(name);
+        let mut meta = self.meta(call, String::new());
+        meta.rows = self.rows(&[name]);
+        Dataset {
+            name: name.to_string(),
+            source: self.sql_name(name),
+            description: None,
+            primary_key: call.map(|c| c.primary_key.clone()).unwrap_or_default(),
+            fields: self.fields(name, &[], call),
+            metrics: Vec::new(),
+            meta,
+            extensions: Vec::new(),
+            extras: Default::default(),
+        }
+    }
+
+    fn derived_table(&self, name: &str) -> Option<&DerivedTable> {
+        self.model.unpick.derived.iter().find(|d| d.name == name)
+    }
+
+    /// The source table the derived table `name` was made from, through every table
+    /// unpicking made between them.
+    fn root(&self, name: &str) -> Option<&SourceTable> {
+        let mut at = name;
+        for _ in 0..=self.model.unpick.derived.len() {
+            if let Some(t) = self.table_of(at) {
+                return Some(t);
+            }
+            at = self.derived_table(at)?.extraction.as_ref()?.parent.as_str();
+        }
+        None
+    }
+
+    /// The derived table `name`'s query, each of the analyst's tables named by its
+    /// relation in the analyst's database, quoted, as a combination's parts are.
+    fn derived_source(&self, name: &str) -> String {
+        let relation = |t: &str| quote(self.table_of(t).map_or(t, |t| t.relation.as_str()));
+        self.model
+            .unpick
+            .sql_for(name, &relation)
+            .unwrap_or_else(|| self.sql_name(name))
+    }
+
+    /// Say on `meta` what `d` was extracted from, why, and how it scored, when it
+    /// was extracted; and when its query numbers rows afresh, that its source does
+    /// not give the same numbers on every run.
+    fn extraction(&self, meta: &mut DatasetMeta, d: &DerivedTable) {
+        if row_numbering(&d.sql) == Some(RowNumbering::Afresh) {
+            meta.warnings.push(format!(
+                "{} is numbered afresh each time this source runs, so it matches the rows \
+                 dovetail measured only while the rows it numbers keep their order",
+                crate::unpick::PARENT_ROW
+            ));
+        }
+        let Some(x) = &d.extraction else {
+            return;
+        };
+        let decisions: Vec<&Decision> = self
+            .model
+            .unpick
+            .decisions
+            .iter()
+            .filter(|dec| dec.action == Action::ExtractTable && dec.extraction.as_ref() == Some(x))
+            .collect();
+        meta.extracted_from = Some(ExtractedFrom {
+            dataset: x.parent.clone(),
+            column_path: x.paths.clone(),
+            kind: x.kind.as_str().to_string(),
+            extra: Map::new(),
+        });
+        for dec in &decisions {
+            for e in &dec.evidence {
+                if !meta.extraction_evidence.contains(e) {
+                    meta.extraction_evidence.push(e.clone());
+                }
+            }
+        }
+        meta.extraction_scores = decisions.first().map(|dec| scores(&dec.scores));
+    }
+
+    /// Say on `meta` which of the table `name`'s nested columns unpicking kept and
+    /// which it neatened.
+    fn nested(&self, meta: &mut DatasetMeta, name: &str) {
+        for d in self
+            .model
+            .unpick
+            .decisions
+            .iter()
+            .filter(|d| d.table == name)
+        {
+            let reason = d.evidence.first().cloned().unwrap_or_default();
+            match (d.action, d.simplify) {
+                (Action::KeepNested, _) => meta.kept_nested.push(KeptNestedColumn {
+                    column: d.column_path.clone(),
+                    kept_as: d
+                        .kept_as
+                        .map(|k| k.as_str())
+                        .unwrap_or_default()
+                        .to_string(),
+                    reason,
+                    extra: Map::new(),
+                }),
+                (Action::SimplifyOrRepack, Some(kind)) => {
+                    meta.simplified_columns.push(SimplifiedColumn {
+                        column: d.column_path.clone(),
+                        action: kind.as_str().to_string(),
+                        sql: self
+                            .derived
+                            .neatening(name, &d.column_path)
+                            .unwrap_or_default()
+                            .to_string(),
+                        reason,
+                        warning: None,
+                        extra: Map::new(),
+                    });
+                }
+                _ => {}
+            }
         }
     }
 
@@ -328,15 +519,33 @@ impl Context<'_> {
         let audit: BTreeSet<&str> = call
             .map(|c| c.audit_time_fields.iter().map(String::as_str).collect())
             .unwrap_or_default();
+        // Once unpicking has run, a column still nested is opaque to Ossie's types.
+        let unpicked = self.model.unpick.ran();
         self.columns
             .get(dataset)
             .into_iter()
             .flatten()
             .map(|c| {
-                let datatype = c
-                    .label
-                    .as_deref()
-                    .and_then(|l| self.datatype(from, &c.name, l, &c.duckdb_type));
+                let nested = unpicked && parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested());
+                let datatype = match nested {
+                    true => Some(Datatype::Opaque),
+                    false => c
+                        .label
+                        .as_deref()
+                        .and_then(|l| self.datatype(from, &c.name, l, &c.duckdb_type)),
+                };
+                let nested_types = self
+                    .model
+                    .unpick
+                    .nested_types
+                    .get(&(dataset.to_string(), c.name.clone()))
+                    .filter(|leaves| nested && !leaves.is_empty())
+                    .map(|leaves| {
+                        leaves
+                            .iter()
+                            .map(|(path, label)| (path.clone(), Value::from(label.as_str())))
+                            .collect()
+                    });
                 let mut extras = super::Extras::new();
                 let is_time = if times.contains(c.name.as_str()) {
                     Some(true)
@@ -358,6 +567,7 @@ impl Context<'_> {
                     meta: FieldMeta {
                         finetype: c.label.clone(),
                         decided_by: DecidedBy::Dovetail,
+                        nested_types,
                         extra: Map::new(),
                     },
                     extensions: Vec::new(),
@@ -464,6 +674,7 @@ impl Context<'_> {
                             types_agree,
                             name_similarity: e.evidence.name_similarity,
                             parent_duplicates: count(e.evidence.parent_duplicates),
+                            unpicked: e.evidence.unpicked.map(|u| u.as_str().to_string()),
                             extra: Map::new(),
                         },
                         cardinality: cardinality(
@@ -537,6 +748,19 @@ fn shared_in(names: &[String], name: &str) -> usize {
 
 fn count(n: i64) -> u64 {
     u64::try_from(n).unwrap_or(0)
+}
+
+/// Unpicking's scores for a column, rounded as role scores are.
+fn scores(s: &Scores) -> Map<String, Value> {
+    let round = |x: f64| json!((x * 10_000.0).round() / 10_000.0);
+    [
+        ("extract", s.extract),
+        ("simplify", s.simplify),
+        ("keep", s.keep),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), round(v)))
+    .collect()
 }
 
 fn role_name(r: KeyRole) -> &'static str {

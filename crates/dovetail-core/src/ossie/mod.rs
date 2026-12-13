@@ -20,8 +20,9 @@ mod wire;
 
 pub use carry::carry;
 pub use meridian::{
-    Combination, DatasetMeta, DecidedBy, Evidence, FieldMeta, Grade, ModelMeta, RelationshipMeta,
-    Role, SkippedSource, Typing, Verified,
+    Combination, DatasetMeta, DecidedBy, Evidence, ExtractedFrom, FieldMeta, Grade,
+    KeptNestedColumn, ModelMeta, RejectedExtraction, RelationshipMeta, Role, SimplifiedColumn,
+    SkippedSource, Typing, Verified,
 };
 pub use project::{project, Provenance};
 pub use run::{run_model, ModelError, ModelRequest};

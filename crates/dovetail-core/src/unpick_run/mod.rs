@@ -126,6 +126,12 @@ impl UnpickRun {
             .map(|d| d.sql.render(relation))
     }
 
+    /// Whether unpicking ran over the session: false when it was not asked to
+    /// or found no nested column.
+    pub fn ran(&self) -> bool {
+        !self.typing.is_empty()
+    }
+
     /// What went wrong in the run, as plain sentences, one per field set of
     /// [`UnpickRun::failed`], [`UnpickRun::leaves_not_typed`] and
     /// [`UnpickRun::evidence_not_written`]; empty when none is.

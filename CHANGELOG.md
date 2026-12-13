@@ -13,6 +13,8 @@ and date, then open a fresh `[Unreleased]` above it.
 
 - **`dovetail relate` unpicks nested columns** - on a database with a `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column, `relate`, the role scoring and the DuckDB extension first decide for each nested column whether to extract it into a table, neaten it in place or keep it nested, and relate and score the proposed tables with the rest. The report gains a `Nested columns:` section, one line per decision; the printed SQL makes each proposed table as a view over the file's own tables before the constraints, and a join of a proposed table is a comment rather than a constraint. In the descriptor, a table unpicking made has no path into the file and carries the SQL that makes it in `x-dovetailDerived`. `--no-unpick` relates the tables as they landed. The extension gains `dovetail_unpick`, one row per decision, and `dovetail_columns` and `dovetail_relate` gain a last column, `derived`. A database with no nested column gives the same output as before, `derived` false on every row.
 
+- **`dovetail model` unpicks nested columns** - the Ossie model of a database with nested columns holds each table unpicking proposes as a dataset whose `source` is its query over the database's own tables, with `extracted_from`, `extraction_evidence` and `extraction_scores` in Meridian's extension; each dataset lists the nested columns it kept (`kept_nested`) and neatened (`simplified_columns`), each nested field is `Opaque` with its text leaves' labels in `nested_types`, and a join unpicking found says so in its evidence (`unpicked`). The explorer's rulings come back through `--base`: `rejected_extractions` keeps a column nested and is carried forward, and an explorer's dataset with `extracted_from` is measured with the rest and carried as written. The full pass reads each proposed table from its `source`, re-checks its key on every row, and warns on a collapsed list that holds more than one element, or a repacked key-value list whose keys go beyond the struct or repeat in a row, without moving anything. `--no-unpick` models the tables as they landed. A database with no nested column gives the same model as before.
+
 - **A DuckDB extension** — `LOAD dovetail` adds five table functions over a
   DuckDB file: `dovetail_columns` (each column measured and typed),
   `dovetail_relate` (each candidate join with its evidence, confidence and
@@ -102,6 +104,8 @@ and date, then open a fresh `[Unreleased]` above it.
   the descriptor, as 2.0 requires.
 
 ### Fixed
+
+- **Nested columns are never join candidates** - `relate` no longer compares a list, struct, map or document column with another column as a possible key, a comparison that failed on a type DuckDB cannot compare.
 
 - `dovetail` no longer panics with "failed printing to stdout: Broken pipe"
   when the reader of its output closes early, as in `dovetail relate … | head`.

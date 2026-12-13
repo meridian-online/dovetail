@@ -392,11 +392,12 @@ fn run_survey(paths: &[PathBuf], nominations: Option<&Nominations>) -> ExitCode 
     }
 }
 
-const MODEL_USAGE: &str = "usage: dovetail model --db <duckdb> --pass <sample|full> --out <file> [--packages <dir>] [--base <file>] [--verify <file>] [--name <name>]";
+const MODEL_USAGE: &str = "usage: dovetail model --db <duckdb> --pass <sample|full> --out <file> [--packages <dir>] [--base <file>] [--verify <file>] [--name <name>] [--no-unpick]";
 
 const MODEL_HELP: &str = "\
 dovetail model --db <duckdb> --pass <sample|full> --out <file>
                [--packages <dir>] [--base <file>] [--verify <file>] [--name <name>]
+               [--no-unpick]
 
 Write an Ossie semantic model of the tables in a loaded DuckDB: its datasets and
 their fields, the joins between them, what each table is for, and the evidence
@@ -405,6 +406,12 @@ behind each decision. The database is only read.
 The sample pass discovers on a sample of each table and proposes the model. The
 full pass checks that proposal against every row, rewriting only grades and
 evidence; without a usable --verify it discovers afresh on the full data.
+
+A table with nested columns (STRUCT, LIST, MAP, JSON or VARIANT) is unpicked
+first: each nested column is extracted into a dataset of its own, neatened in
+place or kept nested, and the model says which. A proposed dataset's source is
+its query over the database's own tables. Extractions the --base model rejects
+stay nested, and its explorer's extracted datasets are measured with the rest.
 
 OPTIONS:
     --db <duckdb>           The DuckDB holding the tables.
@@ -419,6 +426,8 @@ OPTIONS:
     --verify <file>         For the full pass, the sample pass's model to check.
     --name <name>           The model's name. Defaults to the database file's
                             name without its extension.
+    --no-unpick             Leave nested columns as they landed and model the
+                            database's tables as they are.
 
 Warnings go to stderr, each line prefixed `dovetail model:`.
 ";
@@ -439,9 +448,14 @@ fn run_model_cmd(args: Vec<String>) -> ExitCode {
 
     let (mut db, mut pass, mut out) = (None, None, None);
     let (mut packages, mut base, mut verify, mut name) = (None, None, None, None);
+    let mut unpick = true;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
+            "--no-unpick" => {
+                unpick = false;
+                continue;
+            }
             "--db" => &mut db,
             "--pass" => &mut pass,
             "--out" => &mut out,
@@ -507,6 +521,7 @@ fn run_model_cmd(args: Vec<String>) -> ExitCode {
         verify: verify.map(PathBuf::from),
         name,
         typing: TypingRequest::Best,
+        unpick,
     };
     let (model, warnings) = match run_model(&req) {
         Ok(r) => r,

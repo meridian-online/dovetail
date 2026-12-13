@@ -205,6 +205,7 @@ fn model_help_exits_0_and_names_every_flag() {
         "--base",
         "--verify",
         "--name",
+        "--no-unpick",
     ] {
         assert!(text.contains(flag), "help lacks {flag}: {text}");
     }
@@ -218,6 +219,39 @@ fn top_level_help_lists_model() {
         .unwrap();
     assert!(o.status.success());
     assert!(String::from_utf8_lossy(&o.stdout).contains("model --db"));
+}
+
+#[test]
+fn nested_columns_are_unpicked_unless_asked_not_to_be() {
+    let dir = tmp_dir("unpick");
+    let db = common::nested_orders_db(&dir);
+    let datasets = |extra: &[&str]| {
+        let out = dir.join("m.ossie.yaml");
+        let mut args = vec!["--pass", "sample", "--out", out.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        let o = model(&db, &args);
+        assert!(o.status.success(), "{}", stderr(&o));
+        let names: Vec<String> = read_model(&out)
+            .datasets
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        names
+    };
+    assert_eq!(
+        datasets(&[]),
+        [
+            "customers",
+            "orders",
+            "orders_line_items",
+            "orders_related_skus",
+            "products"
+        ]
+    );
+    assert_eq!(
+        datasets(&["--no-unpick"]),
+        ["customers", "orders", "products"]
+    );
 }
 
 #[test]

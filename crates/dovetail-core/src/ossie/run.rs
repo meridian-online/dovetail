@@ -5,12 +5,18 @@ use std::path::{Path, PathBuf};
 
 use super::carry::{join_key, JoinKey};
 use super::{
-    carry, project, read, verify_full, DecidedBy, Model, OssieError, Provenance, Verified,
+    carry, project, read, verify_full, Dataset, DecidedBy, Model, OssieError, Provenance, Verified,
+    LINEAGE,
 };
-use crate::evidence::{EvidenceError, Session, SessionTyping, SAMPLE_ROWS};
+use crate::evidence::{
+    has_file_rowid, list_columns, EvidenceError, Session, SessionTyping, FULL_PREFIX, SAMPLE_ROWS,
+    SESSION_PREFIX,
+};
 use crate::finetype_ext::{TypingRequest, TypingSource};
 use crate::packages::{all_tables, read_packages, PackagesError, SourceTable};
+use crate::relate::quote;
 use crate::roles::run_session;
+use crate::unpick_run::{apply, UnpickOptions};
 
 /// What one run of `dovetail model` is asked to do.
 #[derive(Debug, Clone)]
@@ -30,6 +36,9 @@ pub struct ModelRequest {
     pub name: String,
     /// The typing asked for when there are no packages.
     pub typing: TypingRequest,
+    /// Whether discovery unpicks nested columns first. A database with no
+    /// nested column is modelled the same either way.
+    pub unpick: bool,
 }
 
 /// Why a model could not be written.
@@ -55,7 +64,9 @@ pub enum ModelError {
 /// no table, typing that fell back to the floor, and a `verify` proposal that could not
 /// be used.
 ///
-/// The sample pass discovers on samples of at most [`SAMPLE_ROWS`] rows of each table.
+/// The sample pass discovers on samples of at most [`SAMPLE_ROWS`] rows of each table,
+/// unpicking nested columns first when `unpick` is set and keeping nested each one
+/// `base` rejects extracting; what unpicking could not finish is among the warnings.
 /// The full pass verifies the proposal at `verify` with [`verify_full`] when it reads,
 /// was written by dovetail and names exactly the run's source tables; otherwise it
 /// discovers afresh on every row. Either pass then carries the decisions of the model at
@@ -94,12 +105,19 @@ pub fn run_model(req: &ModelRequest) -> Result<(Model, Vec<String>), ModelError>
                 }
                 Some(Err(why)) => {
                     warnings.push(format!("discovering afresh on the full data: {why}"));
-                    discover(req, &tables, typing, None, &mut warnings)?
+                    discover(req, &tables, typing, None, base.as_ref(), &mut warnings)?
                 }
-                None => discover(req, &tables, typing, None, &mut warnings)?,
+                None => discover(req, &tables, typing, None, base.as_ref(), &mut warnings)?,
             }
         }
-        Verified::Sample => discover(req, &tables, typing, Some(SAMPLE_ROWS), &mut warnings)?,
+        Verified::Sample => discover(
+            req,
+            &tables,
+            typing,
+            Some(SAMPLE_ROWS),
+            base.as_ref(),
+            &mut warnings,
+        )?,
         Verified::Unmeasured => return Err(ModelError::Pass(req.pass)),
     };
     Ok((
@@ -124,20 +142,50 @@ fn read_model(path: &Path) -> Result<Model, ModelError> {
 
 /// Run table roles over `tables`, sampled at `sample` rows or on every row, and project
 /// the result.
+///
+/// Unless the request says not to, nested columns are unpicked first, each extraction
+/// `base` rejects kept nested; then each dataset `base` holds that the analyst decided
+/// and that says what it was extracted from is made in the session from its `source`,
+/// so roles and joins are found with it present.
 fn discover(
     req: &ModelRequest,
     tables: &[SourceTable],
     typing: SessionTyping,
     sample: Option<u64>,
+    base: Option<&Model>,
     warnings: &mut Vec<String>,
 ) -> Result<Model, ModelError> {
-    let session = Session::over(&req.db, tables, sample, typing)?;
+    let mut session = Session::over(&req.db, tables, sample, typing)?;
     if let (SessionTyping::Request(TypingRequest::Best), TypingSource::Floor { reason }) =
         (typing, &session.typing)
     {
         warnings.push(format!("typing fell back to the floor: {reason}"));
     }
-    let roles = run_session(&session)?;
+    let unpicked = match req.unpick {
+        true => {
+            let rejected = base
+                .map_or(&[][..], |b| b.meta.rejected_extractions.as_slice())
+                .iter()
+                .map(|r| (r.dataset.clone(), r.column_path.clone()))
+                .collect();
+            let run = apply(&mut session, &UnpickOptions { rejected })?;
+            warnings.extend(run.warnings());
+            run
+        }
+        false => Default::default(),
+    };
+    for d in base.map_or(&[][..], |b| b.datasets.as_slice()) {
+        if d.meta.decided_by == DecidedBy::Analyst && d.meta.extracted_from.is_some() {
+            if let Err(why) = define_explorers(&session, tables, d) {
+                warnings.push(format!(
+                    "the explorer's dataset {} is not measured: {why}",
+                    d.name
+                ));
+            }
+        }
+    }
+    let mut roles = run_session(&session)?;
+    roles.unpick = unpicked;
     let provenance = Provenance {
         pass: if sample.is_some() {
             Verified::Sample
@@ -148,6 +196,67 @@ fn discover(
         sample_rows: sample,
     };
     Ok(project(&roles, tables, &session, &req.name, &provenance)?)
+}
+
+/// Make the analyst's dataset `d` in the session's `src`, as a view of its `source`
+/// with the names in it read as the analyst's database names its tables ([`over_file`]).
+/// It replaces a table unpicking proposed under its name, but never a source table.
+fn define_explorers(s: &Session, tables: &[SourceTable], d: &Dataset) -> Result<(), String> {
+    if tables.iter().any(|t| t.name.eq_ignore_ascii_case(&d.name)) {
+        return Err("a table of the database has its name".to_string());
+    }
+    let sql = over_file(s, &d.source).map_err(|e| e.to_string())?;
+    s.conn()
+        .execute_batch(&format!(
+            "CREATE OR REPLACE VIEW {SESSION_PREFIX}{} AS {sql}",
+            quote(&d.name)
+        ))
+        .map_err(|e| format!("its source does not run: {e}"))
+}
+
+/// `source`, a query naming tables as the analyst's database names them, as a query
+/// the session can run: each table of the attached database the text may name is
+/// bound to that table by a common table expression of its own name, without its
+/// lineage columns, so the query reads the database whatever the session's own
+/// relations are called. A view binds its names where it is created, so `USE` cannot
+/// do this for one. A table's `rowid` is carried as a column when the query reads one.
+pub(super) fn over_file(s: &Session, source: &str) -> Result<String, EvidenceError> {
+    let text = source.to_lowercase();
+    let wants_rowid = text.contains("rowid");
+    let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for c in list_columns(s.conn(), "full")? {
+        tables.entry(c.table).or_default().push(c.column);
+    }
+    let mut ctes = Vec::new();
+    for (table, columns) in tables {
+        if !text.contains(&table.to_lowercase()) {
+            continue;
+        }
+        let lineage: Vec<String> = columns
+            .iter()
+            .filter(|c| LINEAGE.contains(&c.as_str()))
+            .map(|c| quote(c))
+            .collect();
+        let exclude = match lineage.is_empty() {
+            true => String::new(),
+            false => format!(" EXCLUDE ({})", lineage.join(", ")),
+        };
+        let rowid = match wants_rowid && has_file_rowid(s.conn(), &table)? {
+            true => "rowid, ",
+            false => "",
+        };
+        ctes.push(format!(
+            "{} AS NOT MATERIALIZED (SELECT {rowid}*{exclude} FROM {FULL_PREFIX}{})",
+            quote(&table),
+            quote(&table)
+        ));
+    }
+    let body = source.trim().trim_end_matches(';').trim_end();
+    let select = format!("SELECT * FROM ({body}) AS {}", quote("dovetail_source"));
+    Ok(match ctes.is_empty() {
+        true => select,
+        false => format!("WITH {} {select}", ctes.join(", ")),
+    })
 }
 
 /// The proposal at `path` when the full pass can verify it, else why not.
@@ -161,6 +270,11 @@ fn discover(
 /// current `base`'s, as written: the sample pass carries the analyst's elements into the
 /// proposal, and one the analyst has since deleted or changed would otherwise come back.
 /// With no `base`, any such element makes the proposal stale.
+///
+/// A dataset dovetail decided that unpicking made is a table of the run when the
+/// datasets its `extracted_from` names lead to one. The proposal's rejected
+/// extractions must be the current base's, since an extraction rejected or allowed
+/// since changes which tables there are.
 fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<Model, String> {
     let model = read_model(path).map_err(|e| e.to_string())?;
     if !model.meta.generator.starts_with("dovetail ") {
@@ -190,7 +304,7 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
     for d in &model.datasets {
         let decided = d.meta.decided_by == DecidedBy::Dovetail;
         match &d.meta.combination {
-            None if decided && !run.contains(d.name.as_str()) => {
+            None if decided && !from_the_run(&model, d, &run) => {
                 return Err(stale(format!(
                     "its dataset {} is no table of this run",
                     d.name
@@ -227,6 +341,18 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
             r.name
         )));
     }
+    let rejections = |m: &Model| -> BTreeSet<(String, String)> {
+        m.meta
+            .rejected_extractions
+            .iter()
+            .map(|r| (r.dataset.clone(), r.column_path.clone()))
+            .collect()
+    };
+    if rejections(&model) != base.map(rejections).unwrap_or_default() {
+        return Err(stale(
+            "its rejected extractions are not the current base's".to_string(),
+        ));
+    }
     let current = base.map(analyst_elements).unwrap_or_default();
     if let Some((what, _)) = analyst_elements(&model)
         .into_iter()
@@ -237,6 +363,25 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
         )));
     }
     Ok(model)
+}
+
+/// Whether `d` is a table of `run`, or was extracted from datasets of `model` that
+/// lead to one.
+fn from_the_run(model: &Model, d: &Dataset, run: &BTreeSet<&str>) -> bool {
+    let mut at = d;
+    for _ in 0..=model.datasets.len() {
+        if run.contains(at.name.as_str()) {
+            return true;
+        }
+        let Some(from) = &at.meta.extracted_from else {
+            return false;
+        };
+        match model.datasets.iter().find(|p| p.name == from.dataset) {
+            Some(parent) => at = parent,
+            None => return false,
+        }
+    }
+    false
 }
 
 /// Whether the base's analyst elements `current` hold `what` as `held`. An analyst

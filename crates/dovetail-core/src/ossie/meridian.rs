@@ -89,6 +89,78 @@ pub struct DatasetMeta {
     pub source_part: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<u64>,
+    /// For a table unpicking made: the dataset and nested columns it was made from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extracted_from: Option<ExtractedFrom>,
+    /// Why unpicking made it, as sentences, the deciding one first.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extraction_evidence: Vec<String>,
+    /// Unpicking's scores for its column: `{extract, simplify, keep}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extraction_scores: Option<Map<String, Value>>,
+    /// The nested columns unpicking left nested, and why.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kept_nested: Vec<KeptNestedColumn>,
+    /// The nested columns unpicking neatened in place, and how.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simplified_columns: Vec<SimplifiedColumn>,
+    /// What the explorer should know of how the dataset is made or what the
+    /// full data showed of it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Where a table unpicking made comes from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedFrom {
+    /// The dataset whose nested columns it was made from.
+    pub dataset: String,
+    /// Every column path it consumes, sorted.
+    pub column_path: Vec<String>,
+    /// How it was made, such as `list_of_records`.
+    pub kind: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A nested column unpicking left nested.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeptNestedColumn {
+    /// Its path, dotted.
+    pub column: String,
+    /// `struct`, `list`, `map` or `variant`.
+    pub kept_as: String,
+    pub reason: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A nested column unpicking neatened in place.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SimplifiedColumn {
+    /// Its path, dotted.
+    pub column: String,
+    /// How it was neatened, such as `collapse_singleton` or `repack_struct`.
+    pub action: String,
+    /// The expression that neatens it, over its dataset's own columns.
+    pub sql: String,
+    pub reason: String,
+    /// What the full data showed that the sample did not.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A nested column the explorer refused to have extracted into a table of
+/// its own: unpicking keeps it nested.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RejectedExtraction {
+    pub dataset: String,
+    /// Its path, dotted.
+    pub column_path: String,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -99,6 +171,9 @@ pub struct FieldMeta {
     pub finetype: Option<String>,
     #[serde(default)]
     pub decided_by: DecidedBy,
+    /// For a nested field: the label of each text leaf, by its path.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nested_types: Option<Map<String, Value>>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -122,6 +197,11 @@ pub struct Evidence {
     /// Parent key values held by more than one parent row.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub parent_duplicates: u64,
+    /// For a join out of a table unpicking made, what unpicking knew of it:
+    /// `parent` for its pointer to the table it was made from, `target` for a
+    /// column made from a list of another table's key values.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unpicked: Option<String>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -210,6 +290,10 @@ pub struct ModelMeta {
     pub typing: Option<Typing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sample_rows: Option<u64>,
+    /// Nested columns the explorer refused to have extracted. Discovery reads
+    /// them before unpicking and keeps each nested.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rejected_extractions: Vec<RejectedExtraction>,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
@@ -227,6 +311,7 @@ impl Default for ModelMeta {
             pass: None,
             typing: None,
             sample_rows: None,
+            rejected_extractions: Vec::new(),
             extra: Map::new(),
         }
     }

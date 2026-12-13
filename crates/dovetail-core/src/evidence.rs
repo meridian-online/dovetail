@@ -219,7 +219,7 @@ fn exclude(columns: &[String]) -> String {
 /// Whether `name` is a table of the attached file (`"full".main`) whose
 /// `rowid` reads its row id: a table, not a view, with no column of its own
 /// named `rowid` in any case, which would shadow it.
-fn has_file_rowid(conn: &Connection, name: &str) -> Result<bool, EvidenceError> {
+pub(crate) fn has_file_rowid(conn: &Connection, name: &str) -> Result<bool, EvidenceError> {
     Ok(conn.query_row(
         "SELECT count(*) > 0 FROM duckdb_tables() t \
          WHERE t.database_name = 'full' AND t.schema_name = 'main' AND t.table_name = ? \
@@ -1384,6 +1384,25 @@ pub fn edge_evidence_with(
     skip: &dyn Fn(&str, &str) -> bool,
     reused: Vec<EdgeEvidence>,
 ) -> Result<Vec<EdgeEvidence>, EvidenceError> {
+    let known = s.known_edges();
+    let known = |child: &ColumnRef, parent: &ColumnRef| {
+        known.get(&(child.clone(), parent.clone())).copied()
+    };
+    edge_evidence_known(s, cols, datasets, pass, skip, reused, &known)
+}
+
+/// [`edge_evidence_with`], with what unpicking knew of each pair given by
+/// `known` rather than read from the session: for a pass that reads a
+/// proposal's tables from their sources, not from an unpicked session.
+pub(crate) fn edge_evidence_known(
+    s: &Session,
+    cols: &[ColumnEvidence],
+    datasets: &[Dataset],
+    pass: Pass,
+    skip: &dyn Fn(&str, &str) -> bool,
+    reused: Vec<EdgeEvidence>,
+    known: &dyn Fn(&ColumnRef, &ColumnRef) -> Option<relate::Unpicked>,
+) -> Result<Vec<EdgeEvidence>, EvidenceError> {
     let tables = dataset_names(datasets)?;
     // A combination's views over its parts' full tables, which only a sampled
     // session makes.
@@ -1411,10 +1430,6 @@ pub fn edge_evidence_with(
                 .then(|| format!("{FULL_VIEW_PREFIX}{}", quote(&d.name))),
         }
     };
-    let known = s.known_edges();
-    let known = |child: &ColumnRef, parent: &ColumnRef| {
-        known.get(&(child.clone(), parent.clone())).copied()
-    };
     let mut edges = measure_edges(
         s.conn(),
         &relation_of(datasets),
@@ -1422,7 +1437,7 @@ pub fn edge_evidence_with(
         cols,
         &tables,
         skip,
-        &known,
+        known,
     )?;
     if !reused.is_empty() {
         let position: std::collections::BTreeMap<(&str, &str), usize> = cols
@@ -1445,7 +1460,8 @@ pub fn edge_evidence_with(
 
 /// The candidate joins among `tables`, measured, in child then parent column
 /// order. A pair is a candidate when its columns sit in different tables,
-/// share a type family, the child has a non-null value, and the pair's name or
+/// neither is nested, they share a type family, the child has a non-null
+/// value, and the pair's name or
 /// semantic similarity reaches 0.3. Totals and distincts come from `cols`;
 /// one query per child column measures overlap and orphans against all its
 /// candidate parents. `relation` renders a table name as the relation to read;
@@ -1470,8 +1486,15 @@ pub(crate) fn measure_edges(
     skip: &dyn Fn(&str, &str) -> bool,
     known: &dyn Fn(&ColumnRef, &ColumnRef) -> Option<relate::Unpicked>,
 ) -> Result<Vec<EdgeEvidence>, EvidenceError> {
-    let in_scope: Vec<&ColumnEvidence> =
-        cols.iter().filter(|c| tables.contains(&c.table)).collect();
+    // A nested column holds no key: its values are lists, structs or documents,
+    // which neither point at a row nor are pointed at.
+    let in_scope: Vec<&ColumnEvidence> = cols
+        .iter()
+        .filter(|c| {
+            tables.contains(&c.table)
+                && !crate::nested_type::parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested())
+        })
+        .collect();
     let mut edges = Vec::new();
     // Each parent column's key shape, measured at most once.
     let mut shapes: std::collections::BTreeMap<(String, String), bool> = Default::default();
