@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    group_word, key_then, last_segment, multiple, single, singular, ExtractKind, Extraction,
-    Scored, Shape, Target, EXTRACT_PARALLEL, KEEP_GUARD, POSITION, SOURCE_COLUMN, TUPLE_MAX_LEN,
+    group_word, key_then, last_segment, multiple, renamed_item, single, singular, ExtractKind,
+    Extraction, Scored, Shape, Target, EXTRACT_PARALLEL, KEEP_GUARD, POSITION, SOURCE_COLUMN,
+    TUPLE_MAX_LEN,
 };
 use crate::nested_evidence::NestedColumnEvidence;
 
@@ -126,7 +127,8 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
     let mut paths: Vec<String> = members.iter().map(|m| m.ev.column_path.clone()).collect();
     paths.sort();
     // Lists sharing neither a struct nor a word take the first list's name.
-    let word = group_word(&paths).unwrap_or_else(|| singular(last_segment(&paths[0])));
+    let plural = group_word(&paths).unwrap_or_else(|| last_segment(&paths[0]).to_string());
+    let word = singular(&plural);
     let list = paths.join(", ");
     let candidates: Vec<&Extraction> = members
         .iter()
@@ -156,7 +158,11 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
             format!("zipped with {list}: their lengths agree row for row"),
         )
     } else {
-        let item = (first.kind == ExtractKind::ListOfKeys).then(|| word.clone());
+        // An item named as a column the table adds is renamed, as a lone
+        // list's is.
+        let renamed = renamed_item(&word, &plural, &[SOURCE_COLUMN], parent_key);
+        let item = (first.kind == ExtractKind::ListOfKeys)
+            .then(|| renamed.clone().unwrap_or_else(|| word.clone()));
         // Each list of keys' items land in the one item column.
         let targets: BTreeSet<Target> = candidates
             .iter()
@@ -167,25 +173,28 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
                 })
             })
             .collect();
-        // An item named as the pointer is renamed by the SQL: key by position
-        // and drop its pointers.
-        let clash = item
-            .as_ref()
-            .is_some_and(|i| parent_key.iter().any(|p| p.eq_ignore_ascii_case(i)));
-        let targets = if clash { BTreeSet::new() } else { targets };
+        // A record's field named as the source column is renamed, so it
+        // points at nothing.
+        let targets: BTreeSet<Target> = targets
+            .into_iter()
+            .filter(|t| !t.column.eq_ignore_ascii_case(SOURCE_COLUMN))
+            .collect();
         let mut key = key_then(parent_key, SOURCE_COLUMN);
-        key.push(match (&item, clash) {
-            (Some(i), false) => i.clone(),
-            _ => POSITION.to_string(),
-        });
+        key.push(item.clone().unwrap_or_else(|| POSITION.to_string()));
+        let mut sentence = format!(
+            "combined with {list}: one element type and target, {SOURCE_COLUMN} naming the list"
+        );
+        if let (Some(i), true) = (&item, renamed.is_some()) {
+            sentence.push_str(&format!(
+                "; its items are named {i}, since the table already adds a column named {word}"
+            ));
+        }
         (
             key,
             targets,
             item,
             Some(SOURCE_COLUMN.to_string()),
-            format!(
-                "combined with {list}: one element type and target, {SOURCE_COLUMN} naming the list"
-            ),
+            sentence,
         )
     };
     let x = Extraction {

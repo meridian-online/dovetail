@@ -41,6 +41,12 @@ use crate::nested_key::KeptAs;
 use crate::relate::type_family;
 
 mod group;
+mod names;
+
+use names::key_rank;
+pub use names::{
+    is_generated, is_real_pointer, item_column_for, pointer_name, renamed_item, singular,
+};
 
 // --- Thresholds and margins --------------------------------------------------
 
@@ -235,131 +241,6 @@ pub struct Decision {
     pub guard: Option<&'static str>,
 }
 
-// --- Pointers and names ------------------------------------------------------
-
-/// Whether values named `name`, of type `ty`, really are the keys `o` matched:
-/// at least [`KEY_OVERLAP_MIN`] of them fall in the key, their FineType labels
-/// do not disagree, and for integers, which match dense keys by chance, the
-/// name resembles the target. It resembles it when it shares a whole
-/// `_`-separated word, made singular and lower-cased, with the target key
-/// column or the target table's name, ignoring words that only say a column
-/// identifies something (`id`, `ids`, `key`, `keys`, `code`, `no`, `num`):
-/// `order_id`, `order_ids` and `parent_order` resemble `orders.order_id`;
-/// `qty`, `id` and `reorder_level` do not. Text needs no name.
-pub fn is_real_pointer(name: &str, ty: &str, o: &KeyOverlap) -> bool {
-    if o.overlap < KEY_OVERLAP_MIN || !o.types_agree {
-        return false;
-    }
-    if type_family(ty) != "int" {
-        return true;
-    }
-    let mine = name_words(name);
-    let theirs: BTreeSet<String> = name_words(&o.column)
-        .into_iter()
-        .chain(name_words(&o.table))
-        .collect();
-    !mine.is_disjoint(&theirs)
-}
-
-/// Words that name no thing, only that a column identifies one.
-const GENERIC_WORDS: &[&str] = &["id", "ids", "key", "keys", "code", "no", "num"];
-
-/// A name's words, lower-cased: split on any character that is not a letter
-/// or digit, where a lower-case letter or digit meets a capital (`userId`),
-/// and before the last capital of a run followed by a lower-case letter
-/// (`HTTPServer` → `http`, `server`).
-fn split_words(name: &str) -> Vec<String> {
-    let chars: Vec<char> = name.chars().collect();
-    let mut words = Vec::new();
-    let mut word = String::new();
-    for (i, &c) in chars.iter().enumerate() {
-        if !c.is_alphanumeric() {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-            continue;
-        }
-        if !word.is_empty() && c.is_uppercase() {
-            let prev = chars[i - 1];
-            let next_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
-            if prev.is_lowercase() || prev.is_ascii_digit() || (prev.is_uppercase() && next_lower) {
-                words.push(std::mem::take(&mut word));
-            }
-        }
-        word.push(c);
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words.into_iter().map(|w| w.to_lowercase()).collect()
-}
-
-/// A name's words ([`split_words`]), singular, less [`GENERIC_WORDS`].
-fn name_words(name: &str) -> BTreeSet<String> {
-    split_words(name)
-        .into_iter()
-        .filter(|w| !GENERIC_WORDS.contains(&w.as_str()))
-        .map(|w| singular(&w))
-        .filter(|w| !GENERIC_WORDS.contains(&w.as_str()))
-        .collect()
-}
-
-/// The name a child table gives its pointer to `parent`'s key column `key`:
-/// `<singular parent>_<key>`, or `key` unchanged when its words already hold
-/// the parent's singular name. `orders.order_id` → `order_id`, `orders.id` →
-/// `order_id`, `issues.number` → `issue_number`.
-pub fn pointer_name(parent: &str, key: &str) -> String {
-    let own = split_words(&singular(parent));
-    let words = split_words(key);
-    if !own.is_empty() && words.windows(own.len()).any(|w| w == own.as_slice()) {
-        key.to_string()
-    } else {
-        format!("{}_{key}", singular(parent))
-    }
-}
-
-/// How much a key column of `table` is preferred as the parent key, lowest
-/// first: 0 for `id` or `<singular table>_id`, 1 for a name ending in `id` or
-/// `key`, 2 for any other.
-fn key_rank(table: &str, column: &str) -> u8 {
-    let words = split_words(column);
-    let mut own_id = split_words(&singular(table));
-    own_id.push("id".into());
-    if words == ["id"] || words == own_id {
-        0
-    } else if matches!(words.last().map(String::as_str), Some("id" | "key")) {
-        1
-    } else {
-        2
-    }
-}
-
-/// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
-/// `formulae` → `formula`, `files` → `file`, `line_items` → `line_item`. A
-/// word ending in `ss` is left alone.
-pub fn singular(word: &str) -> String {
-    if word.len() > 3 {
-        if let Some(stem) = word.strip_suffix("ies") {
-            return format!("{stem}y");
-        }
-    }
-    if let Some(stem) = word.strip_suffix("ae") {
-        return format!("{stem}a");
-    }
-    for ending in ["sses", "xes", "zes", "ches", "shes"] {
-        if word.ends_with(ending) {
-            return word[..word.len() - 2].to_string();
-        }
-    }
-    if word.ends_with("ss") {
-        return word.to_string();
-    }
-    match word.strip_suffix('s') {
-        Some(stem) if !stem.is_empty() => stem.to_string(),
-        _ => word.to_string(),
-    }
-}
-
 fn last_segment(path: &str) -> &str {
     path.rsplit('.').next().unwrap_or(path)
 }
@@ -368,13 +249,13 @@ fn parent_path(path: &str) -> Option<&str> {
     path.rsplit_once('.').map(|(parent, _)| parent)
 }
 
-/// The word naming a table built from several lists: the struct holding
-/// them all, singular, or else the longest run of `_`-separated words their
-/// names end with, singular. `None` when they share neither.
+/// The word naming a table built from several lists, before it is made
+/// singular: the struct holding them all, or else the longest run of
+/// `_`-separated words their names end with. `None` when they share neither.
 fn group_word(paths: &[String]) -> Option<String> {
     let parents: BTreeSet<Option<&str>> = paths.iter().map(|p| parent_path(p)).collect();
     if let [Some(parent)] = parents.into_iter().collect::<Vec<_>>()[..] {
-        return Some(singular(last_segment(parent)));
+        return Some(last_segment(parent).to_string());
     }
     let words: Vec<Vec<&str>> = paths
         .iter()
@@ -389,7 +270,7 @@ fn group_word(paths: &[String]) -> Option<String> {
         }
         common += 1;
     }
-    (common > 0).then(|| singular(&words[0][words[0].len() - common..].join("_")))
+    (common > 0).then(|| words[0][words[0].len() - common..].join("_"))
 }
 
 fn percent(x: f64) -> String {
@@ -538,36 +419,7 @@ fn score<'a>(ev: &'a NestedColumnEvidence, cx: &Context) -> Scored<'a> {
     if let Some(x) = s.candidate.as_mut() {
         x.parent_key = cx.source_key.clone();
     }
-    avoid_pointer_clash(&mut s, cx);
     s
-}
-
-/// When an element column (the item, or a record's field) has the name of
-/// the parent pointer, the SQL renames that column, so it can be neither key
-/// nor pointer here: key by position instead and drop its target.
-fn avoid_pointer_clash(s: &mut Scored, cx: &Context) {
-    let Some(x) = s.candidate.as_mut() else {
-        return;
-    };
-    let fields = (s.ev.shape == Shape::ListStruct).then_some(&s.ev.fields);
-    let names = x
-        .item_column
-        .iter()
-        .chain(fields.into_iter().flatten().map(|(n, _)| n));
-    let clash = names
-        .filter(|n| cx.parent_key.iter().any(|p| p.eq_ignore_ascii_case(n)))
-        .cloned()
-        .collect::<Vec<String>>();
-    for name in clash {
-        let in_key = x.key.iter().any(|k| k.eq_ignore_ascii_case(&name));
-        if in_key {
-            x.key = key_then(&cx.parent_key, POSITION);
-        }
-        x.targets.retain(|t| !t.column.eq_ignore_ascii_case(&name));
-        s.evidence.push(format!(
-            "its {name} shares its name with the parent pointer, so it is renamed and is neither key nor pointer here"
-        ));
-    }
 }
 
 fn is_list_or_map(shape: Shape) -> bool {
@@ -724,7 +576,13 @@ fn score_value_list(s: &mut Scored, cx: &Context) {
         ),
     );
     multiple(s, lengths.max, lengths.median);
-    let item = singular(last_segment(&ev.column_path));
+    let item = item_column_for(&ev.column_path, &cx.parent_key);
+    if item != singular(last_segment(&ev.column_path)) {
+        s.evidence.push(format!(
+            "its items are named {item}, since the table already adds a column named {}",
+            singular(last_segment(&ev.column_path))
+        ));
+    }
     // A list may repeat a value within a row; the table is read with SELECT
     // DISTINCT, so the parent key and the item stay a key.
     s.candidate = Some(single(
@@ -760,9 +618,24 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
             .find(|(n, _)| n == name)
             .map_or("", |(_, t)| t.as_str())
     };
-    let pointers: Vec<(&InnerId, &KeyOverlap)> = ev
+    // A field named as a column the table adds (its pointer, `position`,
+    // `kind`, ...) is renamed in the table, so it is neither key nor pointer.
+    let generated = |f: &str| is_generated(f, &[POSITION], &cx.parent_key);
+    if records {
+        for (f, _) in ev.fields.iter().filter(|(f, _)| generated(f)) {
+            s.evidence.push(format!(
+                "its field {f} has the name of a column the table adds, so it is renamed and is neither key nor pointer"
+            ));
+        }
+    }
+    let ids: Vec<&InnerId> = ev
         .inner_ids
         .iter()
+        .filter(|id| !generated(&id.field))
+        .collect();
+    let pointers: Vec<(&InnerId, &KeyOverlap)> = ids
+        .iter()
+        .copied()
         .filter_map(|id| {
             let o = id.points_at.as_ref()?;
             is_real_pointer(&id.field, field_type(&id.field), o).then_some((id, o))
@@ -816,8 +689,8 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
         }
         return;
     }
-    let unique = ev.inner_ids.iter().find(|id| id.unique_overall);
-    let in_parent = ev.inner_ids.iter().find(|id| id.unique_in_parent);
+    let unique = ids.iter().copied().find(|id| id.unique_overall);
+    let in_parent = ids.iter().copied().find(|id| id.unique_in_parent);
     // A substantial record: several fields, or one that identifies the
     // element or points at a table.
     let identified = unique.or(in_parent).is_some() || pointing.is_some();
@@ -2048,21 +1921,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn words_split_on_case_and_punctuation() {
-        assert_eq!(split_words("userId"), ["user", "id"]);
-        assert_eq!(split_words("HTTPServer-name"), ["http", "server", "name"]);
-        assert_eq!(split_words("order_ids"), ["order", "ids"]);
-        assert_eq!(split_words("sha256"), ["sha256"]);
-    }
-
-    #[test]
-    fn a_pointer_is_named_for_its_parent() {
-        assert_eq!(pointer_name("orders", "order_id"), "order_id");
-        assert_eq!(pointer_name("orders", "id"), "order_id");
-        assert_eq!(pointer_name("issues", "number"), "issue_number");
-    }
-
     fn comments() -> NestedColumnEvidence {
         let mut r = at(row(Shape::ListStruct), "posts", "comments");
         r.fields = fields(&[
@@ -2127,7 +1985,80 @@ mod tests {
         assert!(
             d.evidence
                 .iter()
-                .any(|e| e.contains("shares its name with the parent pointer")),
+                .any(|e| e.contains("order_id has the name of a column the table adds")),
+            "{:?}",
+            d.evidence
+        );
+    }
+
+    #[test]
+    fn a_back_pointer_is_no_identifier_so_a_pair_is_held() {
+        // The element's order_id repeats the parent's key: it is renamed in
+        // the table, so it neither points nor keys, and the pair is small.
+        let mut r = at(row(Shape::ListStruct), "orders", "notes");
+        r.fields = fields(&[("order_id", "INTEGER"), ("text", "VARCHAR")]);
+        r.inner_ids = vec![InnerId {
+            field: "order_id".into(),
+            unique_overall: false,
+            unique_in_parent: false,
+            points_at: Some(overlap("orders", "id", 1.0)),
+        }];
+        let d = propose(&[r], &[key("orders", "id", "INTEGER")], &[]).remove(0);
+        assert_eq!(d.action, Action::KeepNested);
+        assert_eq!(d.guard, Some("small_pair"));
+        assert_eq!(d.scores.extract, 0.0, "{:?}", d.evidence);
+    }
+
+    #[test]
+    fn a_list_of_keys_named_as_its_pointer_renames_its_items() {
+        // issues.issue_numbers under a parent keyed number: the pointer is
+        // issue_number, so the items keep the list's own name.
+        let mut r = at(row(Shape::ListScalar), "issues", "issue_numbers");
+        r.element_type = Some("INTEGER".into());
+        r.key_overlaps = vec![overlap("issues", "number", 1.0)];
+        let d = propose(&[r], &[key("issues", "number", "INTEGER")], &[]).remove(0);
+        assert_eq!(d.action, Action::ExtractTable);
+        let x = d.extraction.unwrap();
+        assert_eq!(x.item_column.as_deref(), Some("issue_numbers"));
+        assert_eq!(x.key, vec!["issue_number", "issue_numbers"]);
+        assert_eq!(x.targets, vec![t("issue_numbers", "issues", "number")]);
+        assert!(
+            d.evidence.iter().any(|e| e.contains(
+                "named issue_numbers, since the table already adds a column named issue_number"
+            )),
+            "{:?}",
+            d.evidence
+        );
+    }
+
+    #[test]
+    fn combined_lists_of_keys_named_as_their_pointer_rename_their_items() {
+        let group = vec![
+            "build_dependency_names".to_string(),
+            "test_dependency_names".to_string(),
+        ];
+        let rows: Vec<_> = group
+            .iter()
+            .map(|p| {
+                let mut r = key_list("dependencies", p, ("dependencies", "name"));
+                r.sibling_group = group.clone();
+                r
+            })
+            .collect();
+        let d = propose(&rows, &[key("dependencies", "name", "VARCHAR")], &[]).remove(0);
+        let x = d.extraction.unwrap();
+        assert_eq!(x.kind, ExtractKind::CombinedSiblings);
+        assert_eq!(x.parent_key, vec!["name"]);
+        assert_eq!(x.item_column.as_deref(), Some("dependency_names"));
+        assert_eq!(x.key, vec!["dependency_name", "kind", "dependency_names"]);
+        assert_eq!(
+            x.targets,
+            vec![t("dependency_names", "dependencies", "name")]
+        );
+        assert!(
+            d.evidence
+                .iter()
+                .any(|e| e.contains("items are named dependency_names")),
             "{:?}",
             d.evidence
         );
@@ -2159,64 +2090,6 @@ mod tests {
         let d = one(records);
         assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
         assert_eq!(d.extraction.unwrap().kind, ExtractKind::ListOfRecords);
-    }
-
-    #[test]
-    fn singular_handles_ies_es_s() {
-        assert_eq!(singular("dependencies"), "dependency");
-        assert_eq!(singular("files"), "file");
-        assert_eq!(singular("line_items"), "line_item");
-        assert_eq!(singular("addresses"), "address");
-        assert_eq!(singular("boxes"), "box");
-        assert_eq!(singular("matches"), "match");
-        assert_eq!(singular("versioned_formulae"), "versioned_formula");
-        assert_eq!(singular("related_skus"), "related_sku");
-        assert_eq!(singular("address"), "address");
-        assert_eq!(singular("data"), "data");
-    }
-
-    // --- Pointers and constants ----------------------------------------------
-
-    #[test]
-    fn a_pointer_needs_overlap_agreement_and_for_integers_a_name() {
-        let o = overlap("orders", "order_id", 1.0);
-        // The fixture's coincidence: quantities 1 to 4 are order ids too.
-        assert!(!is_real_pointer("qty", "INTEGER", &o));
-        assert!(is_real_pointer("order_id", "INTEGER", &o));
-        assert!(is_real_pointer("order_ids", "BIGINT", &o));
-        assert!(is_real_pointer("parent_order", "INTEGER", &o));
-        // Whole words only, and generic words name nothing.
-        assert!(!is_real_pointer("id", "INTEGER", &o));
-        assert!(!is_real_pointer("reorder_level", "INTEGER", &o));
-        assert!(!is_real_pointer("paid_cents", "INTEGER", &o));
-        assert!(!is_real_pointer(
-            "width",
-            "INTEGER",
-            &overlap("shapes", "id", 1.0)
-        ));
-        // Camel case splits into words.
-        assert!(is_real_pointer(
-            "userId",
-            "INTEGER",
-            &overlap("users", "id", 1.0)
-        ));
-        assert!(is_real_pointer("orderIds", "INTEGER", &o));
-        assert!(!is_real_pointer(
-            "reorder_level",
-            "INTEGER",
-            &overlap("orders", "id", 1.0)
-        ));
-        // Text needs no name.
-        let sku = overlap("products", "sku", 0.95);
-        assert!(is_real_pointer("anything", "VARCHAR", &sku));
-        assert!(!is_real_pointer(
-            "anything",
-            "VARCHAR",
-            &overlap("products", "sku", 0.79)
-        ));
-        let mut disagree = sku.clone();
-        disagree.types_agree = false;
-        assert!(!is_real_pointer("sku", "VARCHAR", &disagree));
     }
 
     #[test]

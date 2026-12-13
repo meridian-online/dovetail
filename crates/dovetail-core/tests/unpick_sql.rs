@@ -676,7 +676,10 @@ fn the_pointer_is_named_for_the_parent_and_a_key_column_cannot_be_renamed() {
             v(id, line_items);
         CREATE TABLE clashes AS SELECT * FROM (VALUES
             (1, [{'clash_id': 7, 'position': 9}]))
-            v(id, line_items);");
+            v(id, line_items);
+        CREATE TABLE pairs AS SELECT * FROM (VALUES
+            (1, [{'sku': 'P1'}], [{'sku': 'P2'}]))
+            v(id, a, b);");
     // The element's own id keys the table; the pointer reads the parent's id
     // under its own name.
     let x = extraction(
@@ -692,8 +695,9 @@ fn the_pointer_is_named_for_the_parent_and_a_key_column_cannot_be_renamed() {
         &["order_id", "position", "id", "sku"],
     );
 
-    // An element column named like a key or pointing column cannot move
-    // aside, so the clash is an error naming it.
+    // A key entry naming a column the table adds is that column: an
+    // element column of its name, like one named like the pointer, takes
+    // `_2`.
     let mut y = extraction(
         ExtractKind::ListOfRecords,
         "clashes",
@@ -702,24 +706,30 @@ fn the_pointer_is_named_for_the_parent_and_a_key_column_cannot_be_renamed() {
     );
     y.parent_key = strings(&["id"]);
     let types = path_types(&conn, "clashes", &["line_items"]);
-    let err = extraction_sql(&y, &types).unwrap_err();
-    assert!(err.contains("position"), "{err}");
-    let mut pointing = y.clone();
-    pointing.key = strings(&["clash_id", "seq"]);
-    pointing.targets = vec![Target {
-        column: "position".into(),
-        table: "other".into(),
-        key: "id".into(),
-    }];
-    assert!(extraction_sql(&pointing, &types).is_err());
-    // One in neither, even one named like the pointer, takes `_2`.
-    y.key = strings(&["clash_id", "seq"]);
     assert_same(
         &conn,
         &rendered(&extraction_sql(&y, &types).unwrap()),
         "VALUES (1, 1, 7, 9)",
         &["clash_id", "position", "clash_id_2", "position_2"],
     );
+
+    // Two element columns of one name, one of them pointing, cannot both
+    // keep it, so the clash is an error naming it.
+    let mut z = extraction(
+        ExtractKind::ZippedArrays,
+        "pairs",
+        &["a", "b"],
+        &["position"],
+    );
+    z.parent_key = strings(&["id"]);
+    z.targets = vec![Target {
+        column: "sku".into(),
+        table: "products".into(),
+        key: "sku".into(),
+    }];
+    let types = path_types(&conn, "pairs", &["a", "b"]);
+    let err = extraction_sql(&z, &types).unwrap_err();
+    assert!(err.contains("sku"), "{err}");
 }
 
 #[test]
@@ -988,5 +998,139 @@ fn the_orders_fixture_unpicks_into_its_answer() {
         names(&conn, "got_orders"),
         names(&conn, "orders"),
         "the parent's columns, in order"
+    );
+}
+
+// --- Names the table adds ------------------------------------------------------
+
+/// What `propose` decides for the one nested column of `table` that `build`
+/// makes, and the connection holding it.
+fn proposed(build: &str, table: &str) -> (Connection, Extraction) {
+    let session = Session::from_sql(build, TypingRequest::Floor).unwrap();
+    let keys = table_keys(&session).unwrap();
+    let evidence = nested_evidence(&session, &keys).unwrap();
+    let decisions = propose(&evidence, &keys, &[]);
+    let x = decisions
+        .iter()
+        .find(|d| d.table == table && d.action == Action::ExtractTable)
+        .and_then(|d| d.extraction.clone())
+        .unwrap_or_else(|| panic!("nothing extracted: {decisions:#?}"));
+    (db(build), x)
+}
+
+/// Builds `x` as table `got`, checks each column `key` and `targets` name is
+/// in it, and returns its column names.
+fn built(conn: &Connection, x: &Extraction) -> Vec<String> {
+    let paths: Vec<&str> = x.paths.iter().map(String::as_str).collect();
+    let types = path_types(conn, &x.parent, &paths);
+    let sql = extraction_sql(x, &types).unwrap_or_else(|e| panic!("{e}"));
+    conn.execute_batch(&format!("CREATE TABLE got AS {}", rendered(&sql)))
+        .unwrap();
+    let got = names(conn, "got");
+    for c in x.key.iter().chain(x.targets.iter().map(|t| &t.column)) {
+        assert!(got.contains(c), "{c} is not among {got:?}");
+    }
+    got
+}
+
+#[test]
+fn a_list_of_keys_named_as_its_pointer_keeps_its_key_and_target() {
+    let build = "CREATE TABLE customers AS SELECT * FROM (VALUES
+            (1, [2, 3]), (2, [1, 3, 3]), (3, [1, 2]), (4, [1, 2, 3]))
+            v(id, customer_ids);";
+    let (conn, x) = proposed(build, "customers");
+    assert_eq!(x.kind, ExtractKind::ListOfKeys);
+    assert_eq!(x.key, vec!["customer_id", "customer_ids"]);
+    assert_eq!(
+        x.targets,
+        vec![Target {
+            column: "customer_ids".into(),
+            table: "customers".into(),
+            key: "id".into()
+        }]
+    );
+    assert_eq!(built(&conn, &x), ["customer_id", "customer_ids"]);
+    assert_same(
+        &conn,
+        "SELECT * FROM got",
+        "SELECT * FROM (VALUES (1, 2), (1, 3), (2, 1), (2, 3), (3, 1), (3, 2),
+                (4, 1), (4, 2), (4, 3)) v(customer_id, customer_ids)",
+        &["customer_id", "customer_ids"],
+    );
+}
+
+#[test]
+fn a_record_field_named_position_is_renamed() {
+    let build = "CREATE TABLE shots AS SELECT * FROM (VALUES
+            (1, [{'position': 'GK', 'teammate': true, 'x': 1.5},
+                 {'position': 'CB', 'teammate': false, 'x': 2.5}]),
+            (2, [{'position': 'ST', 'teammate': true, 'x': 3.5},
+                 {'position': 'GK', 'teammate': true, 'x': 4.5},
+                 {'position': 'LB', 'teammate': false, 'x': 5.5}]))
+            v(id, freeze_frame);";
+    let (conn, x) = proposed(build, "shots");
+    assert_eq!(x.kind, ExtractKind::ListOfRecords);
+    assert_eq!(x.key, vec!["shot_id", "position"]);
+    assert_eq!(
+        built(&conn, &x),
+        ["shot_id", "position", "position_2", "teammate", "x"]
+    );
+    assert_same(
+        &conn,
+        "SELECT shot_id, position, position_2 FROM got",
+        "SELECT * FROM (VALUES (1, 1, 'GK'), (1, 2, 'CB'), (2, 1, 'ST'), (2, 2, 'GK'),
+                (2, 3, 'LB')) v(shot_id, position, position_2)",
+        &["shot_id", "position", "position_2"],
+    );
+}
+
+#[test]
+fn a_map_value_field_named_key_is_renamed() {
+    let build = "CREATE TABLE players AS SELECT * FROM (VALUES
+            (1, MAP {'goals': {'key': 'g', 'n': 3}, 'assists': {'key': 'a', 'n': 1}}),
+            (2, MAP {'goals': {'key': 'g', 'n': 5}, 'saves': {'key': 's', 'n': 2},
+                     'assists': {'key': 'a', 'n': 4}}))
+            v(id, stats);";
+    let (conn, x) = proposed(build, "players");
+    assert_eq!(x.kind, ExtractKind::MapKeys);
+    assert_eq!(x.key, vec!["player_id", "key"]);
+    assert_eq!(built(&conn, &x), ["player_id", "key", "key_2", "n"]);
+    assert_same(
+        &conn,
+        "SELECT * FROM got",
+        "SELECT * FROM (VALUES (1, 'goals', 'g', 3), (1, 'assists', 'a', 1),
+                (2, 'goals', 'g', 5), (2, 'saves', 's', 2), (2, 'assists', 'a', 4))
+                v(player_id, key, key_2, n)",
+        &["player_id", "key", "key_2", "n"],
+    );
+}
+
+#[test]
+fn a_combined_record_field_named_kind_is_renamed() {
+    let build = "CREATE TABLE matches AS SELECT * FROM (VALUES
+            (1, [{'kind': 'goal', 'minute': 10, 'by': 'A'},
+                 {'kind': 'card', 'minute': 20, 'by': 'B'}],
+                [{'kind': 'goal', 'minute': 30, 'by': 'C'}]),
+            (2, [{'kind': 'card', 'minute': 40, 'by': 'D'}],
+                [{'kind': 'goal', 'minute': 50, 'by': 'E'},
+                 {'kind': 'goal', 'minute': 60, 'by': 'F'},
+                 {'kind': 'card', 'minute': 70, 'by': 'G'}]))
+            v(id, home_events, away_events);";
+    let (conn, x) = proposed(build, "matches");
+    assert_eq!(x.kind, ExtractKind::CombinedSiblings);
+    assert_eq!(x.key, vec!["match_id", "kind", "position"]);
+    assert_eq!(
+        built(&conn, &x),
+        ["match_id", "kind", "position", "kind_2", "minute", "by"]
+    );
+    assert_same(
+        &conn,
+        "SELECT match_id, kind, position, kind_2, minute FROM got",
+        "SELECT * FROM (VALUES (1, 'home_events', 1, 'goal', 10),
+                (1, 'home_events', 2, 'card', 20), (1, 'away_events', 1, 'goal', 30),
+                (2, 'home_events', 1, 'card', 40), (2, 'away_events', 1, 'goal', 50),
+                (2, 'away_events', 2, 'goal', 60), (2, 'away_events', 3, 'card', 70))
+                v(match_id, kind, position, kind_2, minute)",
+        &["match_id", "kind", "position", "kind_2", "minute"],
     );
 }

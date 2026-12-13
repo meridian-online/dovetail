@@ -24,8 +24,8 @@ use crate::nested_evidence::{KEY_VALUE_EXTRA_NAMES, KEY_VALUE_KEY_NAMES, KEY_VAL
 use crate::nested_type::{path_text, NestedType};
 use crate::relate::quote;
 use crate::unpick::{
-    pointer_name, singular, Action, Decision, ExtractKind, Extraction, SimplifyKind, KEY_COLUMN,
-    PARENT_ROW, POSITION, SOURCE_COLUMN,
+    item_column_for, pointer_name, singular, Action, Decision, ExtractKind, Extraction,
+    SimplifyKind, KEY_COLUMN, PARENT_ROW, POSITION, SOURCE_COLUMN,
 };
 
 /// The column a map's or a struct's values land in when they are not a
@@ -174,15 +174,31 @@ fn refuse_parent_row(table: &str, columns: &[(String, NestedType)]) -> Result<()
 // --- Column names ------------------------------------------------------------
 
 /// The output columns of one SELECT, names compared ignoring case as DuckDB
-/// does. An element column whose name is taken takes `_2`, `_3` and so on,
-/// unless the extraction names it as a key or pointer column: renaming that
-/// would leave the key or pointer naming the wrong column, so it is an error.
+/// does. The columns the table adds (the pointers, the position, a map's
+/// key, a combined table's source column) take their names first, through
+/// [`Names::generate`]. An element column whose name is taken then takes
+/// `_2`, `_3` and so on, unless the extraction names it as a key or pointer
+/// column: renaming that would leave the key or pointer naming the wrong
+/// column, so it is an error. A key entry that is an added column's name is
+/// that column, never an element's.
 struct Names {
     taken: BTreeSet<String>,
     fixed: BTreeSet<String>,
 }
 
 impl Names {
+    /// A column the table adds: it satisfies any key entry of its name, so an
+    /// element column of that name is renamed rather than refused.
+    fn generate(&mut self, want: &str) -> Result<String, String> {
+        if !self.taken.insert(want.to_lowercase()) {
+            return Err(format!(
+                "the column {want} the table adds shares its name with a pointer column"
+            ));
+        }
+        self.fixed.remove(&want.to_lowercase());
+        Ok(want.to_string())
+    }
+
     fn take(&mut self, want: &str) -> Result<String, String> {
         if self.taken.insert(want.to_lowercase()) {
             return Ok(want.to_string());
@@ -296,7 +312,7 @@ impl<'a> Child<'a> {
         let mut inner = self.inner();
         let mut outer = self.outer();
         if let Some((source, label)) = tag {
-            let name = q(&names.take(source)?);
+            let name = q(&names.generate(source)?);
             inner.push(format!("{} AS {name}", lit(label)));
             outer.push(name);
         }
@@ -465,7 +481,7 @@ fn list_of_records(
     let mut names = child.names();
     let (mut inner, mut outer) = child.lead(tag, &mut names)?;
     let list = expr(&parts(path));
-    let position = q(&names.take(POSITION)?);
+    let position = q(&names.generate(POSITION)?);
     inner.push(format!("generate_subscripts({list}, 1) AS {position}"));
     outer.push(position);
     let mut only_filled = String::new();
@@ -542,7 +558,7 @@ fn unpivoted(
 ) -> Result<String, String> {
     let mut names = child.names();
     let el = q(ELEMENT);
-    let key = q(&names.take(e.item_column.as_deref().unwrap_or(KEY_COLUMN))?);
+    let key = q(&names.generate(e.item_column.as_deref().unwrap_or(KEY_COLUMN))?);
     let mut inner = child.inner();
     inner.push(format!("unnest({entries}) AS {el}"));
     let mut outer = child.outer();
@@ -566,11 +582,13 @@ fn unpivoted(
 }
 
 /// Lists unnested in lockstep, one row per position up to the longest list in
-/// the row, the shorter padded with NULL. A scalar list lands in a column
-/// named for its path's last segment, singular; a list of structs spreads.
+/// the row, the shorter padded with NULL. A scalar list lands in the column
+/// the proposer names its items ([`item_column_for`]); a list of structs
+/// spreads.
 fn zipped(child: &Child, lists: &[(&str, &NestedType)]) -> Result<String, String> {
     let mut names = child.names();
-    let position = q(&names.take(POSITION)?);
+    let position = q(&names.generate(POSITION)?);
+    let pointers: Vec<String> = child.pointers.iter().map(|(_, n)| n.clone()).collect();
     let lengths: Vec<String> = lists
         .iter()
         .map(|(p, _)| format!("coalesce(len({}), 0)", expr(&parts(p))))
@@ -589,7 +607,7 @@ fn zipped(child: &Child, lists: &[(&str, &NestedType)]) -> Result<String, String
         outer.extend(spread(
             &held,
             element,
-            &singular(last_segment(path)),
+            &item_column_for(path, &pointers),
             &mut names,
         )?);
     }
@@ -832,7 +850,7 @@ pub fn repack_duplicates_sql(
     let keys = format!("list_transform({}, lambda {x}: {x}.{k})", expr(path));
     Ok(Template {
         text: format!(
-            "SELECT count(*) AS {} FROM {} WHERE len(list_filter({keys}, lambda {y}: {y} IS NOT NULL))              > len(list_distinct({keys}))",
+            "SELECT count(*) AS {} FROM {} WHERE len(list_filter({keys}, lambda {y}: {y} IS NOT NULL)) > len(list_distinct({keys}))",
             q("repeated_rows"),
             from(table)?
         ),
