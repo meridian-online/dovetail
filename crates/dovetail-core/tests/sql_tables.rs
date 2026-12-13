@@ -372,9 +372,9 @@ fn columns_and_relate_mark_derived_rows() {
     let customers = rows_where(&columns, "table_name", "customers");
     assert!(!customers.is_empty());
     assert!(customers.iter().all(|r| r[derived] == Cell::Boolean(false)));
-    // Of the rewritten orders, a column as the file holds it is the file's;
-    // one unpicking neatened is not.
-    assert_eq!(flag("orders", "customer_id"), Cell::Boolean(false));
+    // The rewritten orders is not as the file holds it, so every one of its
+    // rows is derived, a column it kept as it was included.
+    assert_eq!(flag("orders", "customer_id"), Cell::Boolean(true));
     assert_eq!(flag("orders", "note"), Cell::Boolean(true));
 
     let relate = analysis.relate_table();
@@ -395,9 +395,21 @@ fn columns_and_relate_mark_derived_rows() {
     assert!(out_of_items
         .iter()
         .all(|r| r[derived] == Cell::Boolean(true)));
+    // A join with the rewritten orders at one end is derived too.
     let own = edge("orders", "customer_id", "customers");
-    assert_eq!(own[derived], Cell::Boolean(false));
+    assert_eq!(own[derived], Cell::Boolean(true));
     assert_eq!(text(&own[column(&relate, "status")]), "accepted");
+    let between_files = relate
+        .rows
+        .iter()
+        .filter(|r| {
+            ["customers", "products"].contains(&text(&r[0]))
+                && ["customers", "products"].contains(&text(&r[2]))
+        })
+        .collect::<Vec<_>>();
+    assert!(between_files
+        .iter()
+        .all(|r| r[derived] == Cell::Boolean(false)));
 
     // What unpicking knew of an edge is in its reason.
     let reason = column(&relate, "reason");
@@ -552,4 +564,59 @@ fn a_join_on_parent_row_says_how_the_rows_are_numbered() {
         ),
         items
     );
+}
+
+/// When the nested leaves could not be typed, the decisions say so.
+#[test]
+fn untyped_leaves_show_on_every_decision() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = common::nested_orders_db(dir.path());
+    let mut analysis = Analysis::run(&db, TypingRequest::Floor).unwrap();
+    analysis.model.unpick.leaves_not_typed = Some("no types".into());
+    let t = analysis.unpick_table();
+    let typing = column(&t, "typing");
+    assert_eq!(t.rows.len(), 7);
+    assert!(t.rows.iter().all(|r| text(&r[typing]) == "untyped"));
+}
+
+/// When unpicking errors outright, the run relates the tables as they
+/// landed: no decision, and every other table as a run that never unpicks.
+#[test]
+fn a_failed_unpicking_falls_back_to_the_tables_as_they_landed() {
+    use dovetail_core::roles::Attached;
+    use dovetail_core::unpick_run::{Fault, UnpickOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let db = common::nested_orders_db(dir.path());
+    let opts = UnpickOptions {
+        fault: Some(Fault::Fail),
+        ..UnpickOptions::default()
+    };
+    let attached = Attached::open_with(&db, TypingRequest::Floor, true, &opts).unwrap();
+    let fallen = Analysis::from_attached(attached).unwrap();
+    let flat = Analysis::run_with(&db, TypingRequest::Floor, false).unwrap();
+    assert!(fallen.unpick_table().rows.is_empty());
+    for name in FUNCTIONS {
+        assert_eq!(fallen.table(name), flat.table(name), "{name}");
+    }
+    let warnings = fallen.model.unpick.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].starts_with("unpicking failed, so the tables are related as they landed: "));
+    assert!(fallen
+        .model
+        .render_summary()
+        .contains("\nNested columns:\nwarning: unpicking failed"));
+
+    // A run that stops short makes nothing and says why.
+    let opts = UnpickOptions {
+        fault: Some(Fault::Stop),
+        ..UnpickOptions::default()
+    };
+    let attached = Attached::open_with(&db, TypingRequest::Floor, true, &opts).unwrap();
+    let stopped = Analysis::from_attached(attached).unwrap();
+    assert!(stopped.unpick_table().rows.is_empty());
+    assert!(stopped.model.unpick.failed.is_some());
+    assert!(stopped
+        .model
+        .render_summary()
+        .contains("warning: unpicking stopped short"));
 }

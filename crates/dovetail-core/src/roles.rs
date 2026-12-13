@@ -972,22 +972,47 @@ impl Attached {
         typing: TypingRequest,
         unpick: bool,
     ) -> Result<Attached, EvidenceError> {
+        Attached::open_with(path, typing, unpick, &UnpickOptions::default())
+    }
+
+    /// [`Attached::open`], unpicking with `opts`. When unpicking errors
+    /// outright, the file is attached afresh and related as it landed, with
+    /// the error in [`UnpickRun::abandoned`]: a file that ran before
+    /// unpicking existed keeps running.
+    pub fn open_with(
+        path: &Path,
+        typing: TypingRequest,
+        unpick: bool,
+        opts: &UnpickOptions,
+    ) -> Result<Attached, EvidenceError> {
+        let flat = |session: Session, unpick: UnpickRun| Attached {
+            session,
+            unpick,
+            derived: DerivedRelations::default(),
+        };
         let s = Session::attach(path, typing)?;
         if !unpick || !has_nested(&s)? {
-            return Ok(Attached {
-                session: s,
-                unpick: UnpickRun::default(),
-                derived: DerivedRelations::default(),
-            });
+            return Ok(flat(s, UnpickRun::default()));
         }
-        let mut s = s.into_unpicked()?;
-        let run = apply(&mut s, &UnpickOptions::default())?;
-        let derived = DerivedRelations::of(&s, &run)?;
-        Ok(Attached {
-            session: s,
-            unpick: run,
-            derived,
-        })
+        let unpicked = s.into_unpicked().and_then(|mut s| {
+            let run = apply(&mut s, opts)?;
+            let derived = DerivedRelations::of(&s, &run)?;
+            Ok(Attached {
+                session: s,
+                unpick: run,
+                derived,
+            })
+        });
+        match unpicked {
+            Ok(attached) => Ok(attached),
+            Err(e) => {
+                let run = UnpickRun {
+                    abandoned: Some(e.to_string()),
+                    ..UnpickRun::default()
+                };
+                Ok(flat(Session::attach(path, typing)?, run))
+            }
+        }
     }
 
     /// [`run_parts`] over the session, its descriptor marking each resource
@@ -1009,7 +1034,10 @@ impl Attached {
 impl RoleModel {
     /// The typing, then one line per table sorted by role and name (its
     /// score, the runner-up and the first sentence of evidence after the
-    /// typing), then one line per fold and per combination.
+    /// typing), then one line per fold and per combination. When unpicking
+    /// decided anything or went wrong, a `Nested columns:` section follows:
+    /// a line mapping its words to `dovetail_unpick`'s actions, one line per
+    /// decision, and one `warning:` line per [`UnpickRun::warnings`].
     pub fn render_summary(&self) -> String {
         let mut out = match &self.typing {
             TypingSource::Profiled {
@@ -1076,9 +1104,19 @@ impl RoleModel {
                 c.parts.join(", ")
             ));
         }
-        if !self.unpick.decisions.is_empty() {
+        let warnings = self.unpick.warnings();
+        if !self.unpick.decisions.is_empty() || !warnings.is_empty() {
             out.push_str("\nNested columns:\n");
+            if !self.unpick.decisions.is_empty() {
+                out.push_str(
+                    "(extract, simplify and keep are dovetail_unpick's extract_table, \
+                     simplify_or_repack and keep_nested)\n",
+                );
+            }
             out.push_str(&render_decisions(&self.unpick));
+            for w in warnings {
+                out.push_str(&format!("warning: {w}\n"));
+            }
         }
         out
     }

@@ -166,7 +166,13 @@ first: each nested column is extracted into a table of its own, neatened in
 place or kept nested, and the tables it proposes are related and scored with
 the rest. The report then lists each nested column's decision, and the printed
 SQL makes each proposed table as a view over the file's own tables before the
-constraints; a join of a proposed table is a comment, not a constraint.
+constraints; a join of a proposed table is a comment, not a constraint. A table
+of the file that unpicking rewrote, or replaced by an envelope's rows, is
+printed as a commented query, since a view of that name would hide the
+explorer's table. Only the views block is meant to run as it is: the
+constraints are ALTER TABLE ... ADD FOREIGN KEY, which DuckDB does not accept.
+If unpicking fails outright, the tables are related as they landed and a
+warning says why.
 
 ARGS:
     <duckdb-path>           A DuckDB database the explorer has already loaded.
@@ -182,6 +188,11 @@ OPTIONS:
 Warnings go to stderr, each line prefixed `dovetail relate: warning:`.
 ";
 
+/// Names a failure for `dovetail relate`'s unpicking to plant (`stop` or
+/// `fail`), so a test of the binary can see how it reports one. Unset in any
+/// real run.
+pub const UNPICK_FAULT_ENV: &str = "DOVETAIL_UNPICK_FAULT";
+
 const RELATE_USAGE: &str =
     "usage: dovetail relate <duckdb-path> [--out <datapackage.json>] [--no-unpick]";
 
@@ -189,6 +200,7 @@ fn run_relate(args: Vec<String>) -> ExitCode {
     use dovetail_core::finetype_ext::TypingRequest;
     use dovetail_core::relate::{constraint_ddl, EdgeStatus};
     use dovetail_core::roles::Attached;
+    use dovetail_core::unpick_run::{Fault, UnpickOptions};
     if wants_help(&args) {
         print!("{RELATE_HELP}");
         return ExitCode::SUCCESS;
@@ -220,15 +232,23 @@ fn run_relate(args: Vec<String>) -> ExitCode {
     // One session and one typing: the descriptor and the roles read the same
     // column evidence. The descriptor and join summary are out before the
     // roles are scored, so a roles failure leaves them in place.
-    let parts = match Attached::open(std::path::Path::new(db), TypingRequest::Best, unpick)
-        .and_then(|a| a.parts().map(|p| (a, p)))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("dovetail relate: {db}: {e}");
-            return ExitCode::FAILURE;
-        }
+    // A test plants a failure through this variable, to see it reported.
+    let opts = UnpickOptions {
+        fault: std::env::var(UNPICK_FAULT_ENV)
+            .ok()
+            .and_then(|f| Fault::parse(&f)),
+        ..UnpickOptions::default()
     };
+    let parts =
+        match Attached::open_with(std::path::Path::new(db), TypingRequest::Best, unpick, &opts)
+            .and_then(|a| a.parts().map(|p| (a, p)))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("dovetail relate: {db}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
     let (attached, parts) = parts;
     for w in attached.unpick.warnings() {
         eprintln!("dovetail relate: warning: {w}");

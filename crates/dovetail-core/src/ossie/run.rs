@@ -168,7 +168,13 @@ fn discover(
                 .iter()
                 .map(|r| (r.dataset.clone(), r.column_path.clone()))
                 .collect();
-            let run = apply(&mut session, &UnpickOptions { rejected })?;
+            let run = apply(
+                &mut session,
+                &UnpickOptions {
+                    rejected,
+                    ..UnpickOptions::default()
+                },
+            )?;
             warnings.extend(run.warnings());
             run
         }

@@ -18,9 +18,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::evidence::{list_columns, EvidenceError, Session};
 use crate::nested_type::{parse_type, NestedType};
 use crate::relate::{accepted, quote, Edge};
+use crate::unpick::Decision;
 use crate::unpick::{Action, SimplifyKind, PARENT_ROW};
 use crate::unpick_run::UnpickRun;
-use crate::unpick_sql::{row_numbering, simplify_expr, RowNumbering, Template};
+use crate::unpick_sql::{simplify_expr, RowNumbering, Template};
 
 /// The descriptor property marking a resource the file does not hold as it
 /// is, holding the file it is made from and its SQL.
@@ -57,18 +58,34 @@ pub struct DerivedRelations {
     /// The file's name, as the descriptor names it.
     database: String,
     tables: BTreeMap<String, DerivedRelation>,
-    /// Each neatened column's expression, by `(table, column_path)`.
-    neatened: BTreeMap<(String, String), String>,
+    /// Each decision's SQL, in the run's order: an extracted table's query,
+    /// a neatened column's expression, `None` for a column kept nested.
+    decisions: Vec<Option<String>>,
+    /// Where each neatened column's expression is in `decisions`, by
+    /// `(table, column_path)`.
+    neatened: BTreeMap<(String, String), usize>,
 }
 
 impl DerivedRelations {
     /// Read the session `s` that `run` rewrote: its relations' columns
     /// beside the file's (attached as `"full"`), and each derived relation's
-    /// SQL over the file's own names. A run that derived nothing reads
-    /// nothing.
+    /// SQL over the file's own names, and each decision's SQL. A run that
+    /// derived nothing reads nothing. An extracted table with no derived
+    /// relation, or a neatening that cannot be written out, is an error,
+    /// never a missing SQL.
     pub fn of(s: &Session, run: &UnpickRun) -> Result<DerivedRelations, EvidenceError> {
         if run.derived.is_empty() {
-            return Ok(DerivedRelations::default());
+            if let Some(d) = run
+                .decisions
+                .iter()
+                .find(|d| d.action != Action::KeepNested)
+            {
+                return Err(made_nothing(d));
+            }
+            return Ok(DerivedRelations {
+                decisions: vec![None; run.decisions.len()],
+                ..DerivedRelations::default()
+            });
         }
         let mut file: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
         for c in list_columns(s.conn(), "full")? {
@@ -102,14 +119,26 @@ impl DerivedRelations {
                     proposed,
                     names_a_file_table: file.contains_key(&d.name),
                     schema_is_file: !proposed && own == now,
-                    numbering: row_numbering(&d.sql),
+                    numbering: d.numbering,
                     columns,
                 },
             );
         }
+        let mut decisions = Vec::with_capacity(run.decisions.len());
         let mut neatened = BTreeMap::new();
         for d in &run.decisions {
+            if d.action == Action::ExtractTable {
+                let sql = d
+                    .extraction
+                    .as_ref()
+                    .and_then(|x| tables.get(&x.name))
+                    .map(|t: &DerivedRelation| t.sql.clone())
+                    .ok_or_else(|| made_nothing(d))?;
+                decisions.push(Some(sql));
+                continue;
+            }
             let Some(kind) = d.simplify.filter(|_| d.action == Action::SimplifyOrRepack) else {
+                decisions.push(None);
                 continue;
             };
             let fail = |e: String| {
@@ -127,14 +156,16 @@ impl DerivedRelations {
                 _ => Vec::new(),
             };
             let expr = simplify_expr(&path, &ty, kind, &keys).map_err(fail)?;
+            decisions.push(Some(Template { text: expr }.render(&|_| String::new())));
             neatened.insert(
                 (d.table.clone(), d.column_path.clone()),
-                Template { text: expr }.render(&|_| String::new()),
+                decisions.len() - 1,
             );
         }
         Ok(DerivedRelations {
             database: database_name(s.source()),
             tables,
+            decisions,
             neatened,
         })
     }
@@ -154,27 +185,52 @@ impl DerivedRelations {
         self.tables.values()
     }
 
+    /// Whether the relation `name` is not as the file holds it: a table
+    /// unpicking proposed, an envelope's rows, or a table it rewrote whose
+    /// columns are no longer the file table's. The same test marks a
+    /// resource derived in the descriptor; the table functions' `derived`
+    /// column reads it.
+    pub fn relation(&self, name: &str) -> bool {
+        self.tables.get(name).is_some_and(|t| !t.schema_is_file)
+    }
+
+    /// Whether either end of `e` is a relation not as the file holds it.
+    pub fn edge(&self, e: &Edge) -> bool {
+        self.relation(&e.child.table) || self.relation(&e.parent.table)
+    }
+
     /// Whether the column `table.column` is not the file's own as it is: a
     /// column of a table unpicking proposed, or one it added to or changed
-    /// in a table it rewrote.
-    pub fn column(&self, table: &str, column: &str) -> bool {
+    /// in a table it rewrote. Finer than [`DerivedRelations::relation`], for
+    /// the constraint DDL alone: a join between two columns the file holds
+    /// still compiles to a constraint.
+    fn column(&self, table: &str, column: &str) -> bool {
         self.tables
             .get(table)
             .is_some_and(|t| t.columns.contains(column))
     }
 
     /// Whether either end of `e` is a column the file does not hold as it is.
-    pub fn edge(&self, e: &Edge) -> bool {
+    fn edge_columns(&self, e: &Edge) -> bool {
         self.column(&e.child.table, &e.child.column)
             || self.column(&e.parent.table, &e.parent.column)
+    }
+
+    /// The SQL of the run's decision at `index` (in [`UnpickRun::decisions`]
+    /// order): the proposed table's query over the file's own tables, or the
+    /// expression neatening the column, reading its table's columns; `None`
+    /// for a column kept nested.
+    pub fn decision_sql(&self, index: usize) -> Option<&str> {
+        self.decisions.get(index).and_then(Option::as_deref)
     }
 
     /// The expression neatening the nested column at `column_path` of
     /// `table`, reading that table's columns, when unpicking neatened it.
     pub fn neatening(&self, table: &str, column_path: &str) -> Option<&str> {
-        self.neatened
-            .get(&(table.to_string(), column_path.to_string()))
-            .map(String::as_str)
+        let i = self
+            .neatened
+            .get(&(table.to_string(), column_path.to_string()))?;
+        self.decision_sql(*i)
     }
 
     /// Mark each resource of `descriptor` that the file does not hold as it
@@ -253,7 +309,7 @@ impl DerivedRelations {
         let mut out =
             String::from("-- Generated by dovetail relate \u{2014} accepted foreign keys\n");
         for e in accepted {
-            if !self.edge(e) {
+            if !self.edge_columns(e) {
                 out.push_str(&e.constraint_ddl());
                 out.push('\n');
                 continue;
@@ -286,6 +342,17 @@ impl DerivedRelations {
         }
         out
     }
+}
+
+/// The error for a decision that changed its table but whose result the run
+/// does not hold.
+fn made_nothing(d: &Decision) -> EvidenceError {
+    EvidenceError::Session(format!(
+        "{}.{}: decided {}, but the run holds no table it made",
+        d.table,
+        d.column_path,
+        d.action.as_str()
+    ))
 }
 
 /// The field names of the struct a repack made at `path` among `columns`
@@ -379,6 +446,7 @@ mod tests {
         DerivedRelations {
             database: "db.duckdb".into(),
             tables: tables.into_iter().map(|t| (t.name.clone(), t)).collect(),
+            decisions: Vec::new(),
             neatened: BTreeMap::new(),
         }
     }
@@ -437,14 +505,44 @@ mod tests {
     }
 
     #[test]
-    fn a_column_of_a_rewritten_table_is_derived_only_when_changed() {
+    fn a_rewritten_table_is_derived_whole_but_its_kept_columns_still_compile() {
         let mut t = relation("orders", None, &["note"]);
         t.proposed = false;
         let d = derived(vec![t]);
+        // For the constraints, a column the file holds as it is.
         assert!(d.column("orders", "note"));
         assert!(!d.column("orders", "order_id"));
         assert!(!d.column("customers", "note"));
-        assert!(d.edge(&edge(("x", "note_id"), ("orders", "note"))));
-        assert!(!d.edge(&edge(("orders", "customer_id"), ("customers", "id"))));
+        assert!(d.edge_columns(&edge(("x", "note_id"), ("orders", "note"))));
+        assert!(!d.edge_columns(&edge(("orders", "customer_id"), ("customers", "id"))));
+        // For the table functions, the whole relation is not the file's.
+        assert!(d.relation("orders"));
+        assert!(!d.relation("customers"));
+        assert!(d.edge(&edge(("orders", "customer_id"), ("customers", "id"))));
+        assert!(!d.edge(&edge(("a", "b_id"), ("customers", "id"))));
+        // A rewritten table whose columns are still the file's is the file's.
+        let mut same = relation("t", None, &[]);
+        same.proposed = false;
+        same.schema_is_file = true;
+        assert!(!derived(vec![same]).relation("t"));
+    }
+
+    #[test]
+    fn an_extraction_whose_table_is_missing_is_an_error() {
+        use crate::finetype_ext::TypingRequest;
+        use crate::unpick_run::{apply, UnpickOptions};
+        let build = include_str!("../../../tests/role-fixtures/nested-orders/build.sql");
+        let mut s = Session::from_sql(build, TypingRequest::Floor).unwrap();
+        let mut run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        let whole = DerivedRelations::of(&s, &run).unwrap();
+        let line_items = run
+            .decisions
+            .iter()
+            .position(|d| d.column_path == "line_items")
+            .unwrap();
+        assert!(whole.decision_sql(line_items).unwrap().contains("unnest"));
+        run.derived.retain(|d| d.name != "orders_line_items");
+        let err = DerivedRelations::of(&s, &run).unwrap_err().to_string();
+        assert!(err.contains("orders.line_items"), "{err}");
     }
 }

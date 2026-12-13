@@ -25,6 +25,17 @@ fn relate(args: &[&std::ffi::OsStr]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_dovetail"))
         .arg("relate")
         .args(args)
+        .env_remove(dovetail::UNPICK_FAULT_ENV)
+        .output()
+        .unwrap()
+}
+
+/// `dovetail relate <db>` with the failure `fault` planted in its unpicking.
+fn relate_with_fault(db: &std::path::Path, fault: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dovetail"))
+        .arg("relate")
+        .arg(db)
+        .env(dovetail::UNPICK_FAULT_ENV, fault)
         .output()
         .unwrap()
 }
@@ -96,7 +107,11 @@ fn relate_reports_nested_decisions_and_runnable_sql() {
         .split_once("\nNested columns:\n")
         .unwrap_or_else(|| panic!("no Nested columns: section in\n{out}"))
         .1;
-    let lines: Vec<&str> = section.lines().take_while(|l| !l.is_empty()).collect();
+    let mut lines: Vec<&str> = section.lines().take_while(|l| !l.is_empty()).collect();
+    assert_eq!(
+        lines.remove(0),
+        "(extract, simplify and keep are dovetail_unpick's extract_table, simplify_or_repack and keep_nested)"
+    );
     assert_eq!(lines.len(), 7, "{section}");
     assert!(
         lines
@@ -271,5 +286,54 @@ fn every_resource_loads_from_the_file_or_its_sql() {
         derived,
         ["orders", "orders_line_items", "orders_related_skus"]
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A run that stops short says so on stderr and in the report, and makes
+/// nothing.
+#[test]
+fn a_run_that_stops_short_warns() {
+    let dir = tmp_dir("stop");
+    let db = common::nested_orders_db(&dir);
+    let o = relate_with_fault(&db, "stop");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    assert!(
+        err.lines().any(|l| l.starts_with(
+            "dovetail relate: warning: unpicking stopped short, and what it would have changed stays nested: "
+        )),
+        "{err}"
+    );
+    let out = stdout(&o);
+    assert!(
+        out.contains("\nNested columns:\nwarning: unpicking stopped short"),
+        "{out}"
+    );
+    assert!(!out.contains("CREATE OR REPLACE VIEW"), "{out}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// When unpicking fails outright, relate still runs, over the tables as they
+/// landed, and says why on one warning line.
+#[test]
+fn a_failed_unpicking_relates_the_tables_as_they_landed() {
+    let dir = tmp_dir("fail");
+    let db = common::nested_orders_db(&dir);
+    let o = relate_with_fault(&db, "fail");
+    assert!(o.status.success(), "{}", stderr(&o));
+    let err = stderr(&o);
+    let warnings: Vec<&str> = err
+        .lines()
+        .filter(|l| l.starts_with("dovetail relate: warning:"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{err}");
+    assert!(warnings[0].starts_with(
+        "dovetail relate: warning: unpicking failed, so the tables are related as they landed: "
+    ));
+    let out = stdout(&o);
+    assert!(!out.contains("orders_line_items"), "{out}");
+    assert!(!out.contains("CREATE OR REPLACE VIEW"), "{out}");
+    let flat = run_path_with(&db, TypingRequest::Best, false).unwrap();
+    assert!(out.contains(flat.render_summary().trim_end()), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }

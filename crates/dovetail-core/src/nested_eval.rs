@@ -494,6 +494,7 @@ mod tests {
             sql: crate::unpick_sql::Template {
                 text: String::new(),
             },
+            numbering: None,
         }
     }
 

@@ -27,7 +27,7 @@ use crate::role_key::Role as KeyRole;
 use crate::roles::{RoleCall, RoleModel};
 use crate::unpick::{Action, Decision, Scores};
 use crate::unpick_run::DerivedTable;
-use crate::unpick_sql::{row_numbering, RowNumbering};
+use crate::unpick_sql::RowNumbering;
 
 /// What produced a model, written into it as its provenance.
 #[derive(Debug, Clone)]
@@ -301,7 +301,7 @@ impl Context<'_> {
     /// was extracted; and when its query numbers rows afresh, that its source does
     /// not give the same numbers on every run.
     fn extraction(&self, meta: &mut DatasetMeta, d: &DerivedTable) {
-        if row_numbering(&d.sql) == Some(RowNumbering::Afresh) {
+        if d.numbering == Some(RowNumbering::Afresh) {
             meta.warnings.push(format!(
                 "{} is numbered afresh each time this source runs, so it matches the rows \
                  dovetail measured only while the rows it numbers keep their order",

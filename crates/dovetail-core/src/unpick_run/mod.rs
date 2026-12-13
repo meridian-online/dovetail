@@ -42,7 +42,7 @@ use crate::unpick::{
 };
 use crate::unpick_sql::{
     extraction_sql, numbered_sql, parent_sql, repack_keys_sql, rowid_numbered_sql, simplify_expr,
-    Template,
+    RowNumbering, Template,
 };
 
 /// How many times [`apply`] measures and rewrites: the first round over every
@@ -82,6 +82,10 @@ pub struct DerivedTable {
     /// numbers afresh, so the two agree only when the source's row order is
     /// stable from one read to the next.
     pub sql: Template,
+    /// How `sql` numbers a keyless parent's rows as [`PARENT_ROW`], its own
+    /// or an inlined table's; `None` when it numbers none. Set where the
+    /// numbering is chosen; afresh wins when the query holds both.
+    pub numbering: Option<RowNumbering>,
 }
 
 /// What [`apply`] decided and made.
@@ -114,6 +118,11 @@ pub struct UnpickRun {
     /// run must print this when it is set ([`UnpickRun::warnings`]), so a
     /// missing record is never reported as success.
     pub evidence_not_written: Option<String>,
+    /// Why unpicking was given up altogether, when it errored outright: the
+    /// run then holds no decision, and the caller relates the tables as they
+    /// landed ([`crate::roles::Attached::open`]). Every caller that renders a
+    /// run must print this when it is set.
+    pub abandoned: Option<String>,
 }
 
 impl UnpickRun {
@@ -133,10 +142,16 @@ impl UnpickRun {
     }
 
     /// What went wrong in the run, as plain sentences, one per field set of
-    /// [`UnpickRun::failed`], [`UnpickRun::leaves_not_typed`] and
-    /// [`UnpickRun::evidence_not_written`]; empty when none is.
+    /// [`UnpickRun::abandoned`], [`UnpickRun::failed`],
+    /// [`UnpickRun::leaves_not_typed`] and [`UnpickRun::evidence_not_written`];
+    /// empty when none is.
     pub fn warnings(&self) -> Vec<String> {
         let mut out = Vec::new();
+        if let Some(why) = &self.abandoned {
+            out.push(format!(
+                "unpicking failed, so the tables are related as they landed: {why}"
+            ));
+        }
         if let Some(why) = &self.failed {
             out.push(format!(
                 "unpicking stopped short, and what it would have changed stays nested: {why}"
@@ -159,6 +174,31 @@ impl UnpickRun {
 pub struct UnpickOptions {
     /// `(table, column_path)` pairs never to extract.
     pub rejected: Vec<(String, String)>,
+    /// A failure to plant, for testing how the surfaces that render a run
+    /// report one; `None` in every real run.
+    pub fault: Option<Fault>,
+}
+
+/// A failure [`apply`] plants when asked, so a test reaches the paths a real
+/// failure takes without building a database that fails.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    /// Planning the first round fails: the run stops short with
+    /// [`UnpickRun::failed`] set and nothing rewritten.
+    Stop,
+    /// [`apply`] returns an error.
+    Fail,
+}
+
+impl Fault {
+    /// The fault a test names by `stop` or `fail`.
+    pub fn parse(name: &str) -> Option<Fault> {
+        match name {
+            "stop" => Some(Fault::Stop),
+            "fail" => Some(Fault::Fail),
+            _ => None,
+        }
+    }
 }
 
 /// Whether any column of the session's `src` is nested. A type that does not
@@ -189,6 +229,11 @@ pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, Evidenc
         let _types_in_place = nested_support(s.conn());
     }
     s.refuse_file()?;
+    if opts.fault == Some(Fault::Fail) {
+        return Err(EvidenceError::Session(
+            "unpicking was made to fail, for a test".to_string(),
+        ));
+    }
     let (mut run, evidence) = rounds(s, opts)?;
     // Each round's rewrite has committed or been rolled back, so the run is
     // returned whatever happens to its record.
@@ -225,6 +270,11 @@ fn rounds(
         // with what earlier rounds made, and says why.
         let planned =
             (|| -> Result<Option<(Vec<NestedColumnEvidence>, RoundPlan)>, EvidenceError> {
+                if opts.fault == Some(Fault::Stop) {
+                    return Err(EvidenceError::Session(
+                        "planning was made to fail, for a test".to_string(),
+                    ));
+                }
                 let keys = table_keys(s)?;
                 let mut evidence = measure_nested(s, &keys, scope.as_ref())?;
                 evidence.retain(|r| {
@@ -725,6 +775,31 @@ fn execute_round(
         .iter()
         .filter_map(|(t, r)| Some((t.clone(), r.numbered.clone()?)))
         .collect();
+    // How each relation a query may read numbers rows: a parent numbered
+    // this round as its rewrite chose, else as an earlier round recorded.
+    let numbered_as: BTreeMap<String, RowNumbering> = made
+        .derived
+        .iter()
+        .filter_map(|(n, d)| Some((n.clone(), d.numbering?)))
+        .chain(
+            parents
+                .iter()
+                .filter(|(_, r)| r.numbered.is_some())
+                .map(|(t, r)| {
+                    let n = match r.by_rowid {
+                        true => RowNumbering::Rowid,
+                        false => RowNumbering::Afresh,
+                    };
+                    (t.clone(), n)
+                }),
+        )
+        .collect();
+    let numbering_of = |sql: &Template| -> Option<RowNumbering> {
+        sql.tables()
+            .iter()
+            .filter_map(|t| numbered_as.get(t).copied())
+            .max()
+    };
     let explorer_terms = |sql: &Template| -> Template {
         sql.inline(&|t| {
             let earlier = at_start.get(t).cloned();
@@ -750,6 +825,7 @@ fn execute_round(
                 name: table.clone(),
                 extraction: x,
                 sql: explorer_terms(sql),
+                numbering: numbering_of(sql),
             },
         );
         created.insert(table.clone());
@@ -763,6 +839,7 @@ fn execute_round(
                 name: table.clone(),
                 extraction,
                 sql: explorer_terms(&r.sql),
+                numbering: numbering_of(&r.sql),
             },
         );
     }
@@ -782,6 +859,7 @@ fn execute_round(
                 name: p.x.name.clone(),
                 extraction: Some(p.x.clone()),
                 sql: explorer_terms(&p.sql),
+                numbering: numbering_of(&p.sql),
             },
         );
         created.insert(p.x.name.clone());
@@ -1136,6 +1214,7 @@ mod tests {
         // The explorer's own table stays as it is, so the made one reads it.
         let opts = UnpickOptions {
             rejected: vec![("base".into(), "items".into())],
+            ..UnpickOptions::default()
         };
         let run = apply(&mut s, &opts).unwrap();
         assert!(

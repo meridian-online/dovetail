@@ -84,7 +84,12 @@ impl Analysis {
         typing: TypingRequest,
         unpick: bool,
     ) -> Result<Analysis, EvidenceError> {
-        let attached = Attached::open(db, typing, unpick)?;
+        Analysis::from_attached(Attached::open(db, typing, unpick)?)
+    }
+
+    /// The run over a file already attached (and unpicked, or fallen back to
+    /// its tables as they landed; see [`Attached::open_with`]).
+    pub fn from_attached(attached: Attached) -> Result<Analysis, EvidenceError> {
         let parts = attached.parts()?;
         let columns = parts.columns.clone();
         let model = attached.roles(parts)?;
@@ -110,8 +115,8 @@ impl Analysis {
     }
 
     /// One row per column of the tables the run read: what was measured, the
-    /// FineType label when the typing gave one, and whether the column is one
-    /// unpicking made rather than the file's own as it is.
+    /// FineType label when the typing gave one, and whether its table is not
+    /// as the file holds it ([`DerivedRelations::relation`]).
     pub fn columns_table(&self) -> SqlTable {
         use SqlType::*;
         SqlTable {
@@ -141,7 +146,7 @@ impl Analysis {
                         opt_text(c.label.as_deref()),
                         Cell::Boolean(c.audit_name),
                         text(&typing_name(&self.model.typing)),
-                        Cell::Boolean(self.derived.column(&c.table, &c.column)),
+                        Cell::Boolean(self.derived.relation(&c.table)),
                     ]
                 })
                 .collect(),
@@ -150,8 +155,8 @@ impl Analysis {
 
     /// One row per candidate join between the tables the run read, every
     /// status included: the joins `dovetail relate` reports and writes to the
-    /// descriptor's `foreignKeys`. `derived` is true when either end is a
-    /// column unpicking made.
+    /// descriptor's `foreignKeys`. `derived` is true when either end's table
+    /// is not as the file holds it.
     pub fn relate_table(&self) -> SqlTable {
         edges_table(&self.model.relate.edges, &self.derived)
     }
@@ -245,30 +250,30 @@ impl Analysis {
                 .unpick
                 .decisions
                 .iter()
-                .map(|d| self.unpick_row(d))
+                .enumerate()
+                .map(|(i, d)| self.unpick_row(i, d))
                 .collect(),
         }
     }
 
-    fn unpick_row(&self, d: &Decision) -> Vec<Cell> {
+    /// The row of the run's decision `d`, at `index` among its decisions.
+    /// The SQL is the one [`DerivedRelations::of`] read for it, which errs
+    /// rather than leave a decision that made something without its SQL.
+    fn unpick_row(&self, index: usize, d: &Decision) -> Vec<Cell> {
         let proposed = d
             .extraction
             .as_ref()
             .filter(|_| d.action == Action::ExtractTable);
-        let (kind, score, sql) = match d.action {
-            Action::ExtractTable => (
-                proposed.map(|x| x.kind.as_str()),
-                d.scores.extract,
-                proposed
-                    .and_then(|x| self.derived.get(&x.name))
-                    .map(|t| t.sql.as_str()),
-            ),
-            Action::SimplifyOrRepack => (
-                d.simplify.map(|k| k.as_str()),
-                d.scores.simplify,
-                self.derived.neatening(&d.table, &d.column_path),
-            ),
-            Action::KeepNested => (d.kept_as.map(|k| k.as_str()), d.scores.keep, None),
+        let (kind, score) = match d.action {
+            Action::ExtractTable => (proposed.map(|x| x.kind.as_str()), d.scores.extract),
+            Action::SimplifyOrRepack => (d.simplify.map(|k| k.as_str()), d.scores.simplify),
+            Action::KeepNested => (d.kept_as.map(|k| k.as_str()), d.scores.keep),
+        };
+        let sql = self.derived.decision_sql(index);
+        // The leaves' typing, or `untyped` when typing them failed.
+        let typing = match &self.model.unpick.leaves_not_typed {
+            Some(_) => "untyped",
+            None => self.model.unpick.typing.as_str(),
         };
         vec![
             text(&d.table),
@@ -283,7 +288,7 @@ impl Analysis {
             Cell::Double(d.scores.keep),
             Cell::VarcharList(d.evidence.clone()),
             opt_text(sql),
-            text(&self.model.unpick.typing),
+            text(typing),
         ]
     }
 }

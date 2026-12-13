@@ -178,8 +178,7 @@ pub fn numbered_sql(table: &str, columns: &[(String, NestedType)]) -> Result<Tem
     refuse_parent_row(table, columns)?;
     Ok(Template {
         text: format!(
-            "SELECT {} {}, {} FROM {}",
-            NUMBERED_AFRESH,
+            "SELECT row_number() OVER () AS {}, {} FROM {}",
             q(PARENT_ROW),
             column_list(columns),
             relation(table)?
@@ -187,13 +186,9 @@ pub fn numbered_sql(table: &str, columns: &[(String, NestedType)]) -> Result<Tem
     })
 }
 
-/// How [`numbered_sql`] numbers rows, before the column's name.
-const NUMBERED_AFRESH: &str = "row_number() OVER () AS";
-/// How [`rowid_numbered_sql`] numbers rows, before the column's name.
-const NUMBERED_BY_ROWID: &str = "rowid AS";
-
 /// How a query numbers the rows of a parent with no key as [`PARENT_ROW`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Ordered so the less reproducible is greater.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RowNumbering {
     /// By a table's `rowid` in the file ([`rowid_numbered_sql`]): the same on
     /// every run, for as long as the file's table is not rewritten.
@@ -201,21 +196,6 @@ pub enum RowNumbering {
     /// By `row_number()` ([`numbered_sql`]): afresh each time the query runs,
     /// so two runs agree only while the source's row order does.
     Afresh,
-}
-
-/// How `t` numbers a parent's rows as [`PARENT_ROW`], read from the text
-/// [`numbered_sql`] and [`rowid_numbered_sql`] write; `None` when it numbers
-/// none. A query that numbers both ways is [`RowNumbering::Afresh`], since
-/// one numbering made afresh is enough to tie a join to one run.
-pub fn row_numbering(t: &Template) -> Option<RowNumbering> {
-    let pr = q(PARENT_ROW);
-    if t.text.contains(&format!("{NUMBERED_AFRESH} {pr}")) {
-        Some(RowNumbering::Afresh)
-    } else if t.text.contains(&format!("{NUMBERED_BY_ROWID} {pr}")) {
-        Some(RowNumbering::Rowid)
-    } else {
-        None
-    }
 }
 
 /// `columns`' names, quoted, comma separated.
@@ -239,8 +219,7 @@ pub fn rowid_numbered_sql(
     refuse_parent_row(table, columns)?;
     Ok(Template {
         text: format!(
-            "SELECT {} {}, {} FROM {}",
-            NUMBERED_BY_ROWID,
+            "SELECT rowid AS {}, {} FROM {}",
             q(PARENT_ROW),
             column_list(columns),
             relation(table)?

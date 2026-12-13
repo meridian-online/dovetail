@@ -20,6 +20,7 @@ use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::{run_path_with, run_session};
 use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
 use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, FAILED, HEADER_COLUMN};
+use dovetail_core::unpick_sql::RowNumbering;
 
 fn quote(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
@@ -452,6 +453,16 @@ fn a_keyless_file_table_is_numbered_by_its_rowid_in_place() {
         .clone()
         .unwrap();
     assert_eq!(x.key, [PARENT_ROW, "position"]);
+    // The numbering is the file's row id, and each table reading it says so.
+    let numbering = |name: &str| {
+        run.derived
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap()
+            .numbering
+    };
+    assert_eq!(numbering("events"), Some(RowNumbering::Rowid));
+    assert_eq!(numbering("events_items"), Some(RowNumbering::Rowid));
     // Nothing of the file is copied: the base is a view over it.
     assert_eq!(bases(&s), ["events:VIEW"]);
     let conn = s.conn();
@@ -874,6 +885,7 @@ fn a_rejected_extraction_stays_in_its_parent() {
     let (mut s, _) = orders_session(dir.path(), "");
     let opts = UnpickOptions {
         rejected: vec![("orders".into(), "line_items".into())],
+        ..UnpickOptions::default()
     };
     let run = apply(&mut s, &opts).unwrap();
     let d = decision(&run, "orders", "line_items");
@@ -1089,4 +1101,30 @@ fn the_pinned_finetype_has_no_nested_support() {
         return;
     }
     assert!(!nested_support(s.conn()));
+}
+
+/// A keyless table that is not the file's has no row id: it is numbered
+/// afresh, and the tables reading that numbering say so.
+#[test]
+fn a_keyless_table_built_in_memory_is_numbered_afresh() {
+    let mut s = Session::from_sql(KEYLESS, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let numbering = |name: &str| {
+        run.derived
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap()
+            .numbering
+    };
+    assert_eq!(numbering("events"), Some(RowNumbering::Afresh));
+    assert_eq!(numbering("events_items"), Some(RowNumbering::Afresh));
+}
+
+/// A table with a key numbers nothing.
+#[test]
+fn a_keyed_parents_tables_number_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = orders_session(dir.path(), "");
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert!(run.derived.iter().all(|d| d.numbering.is_none()));
 }
