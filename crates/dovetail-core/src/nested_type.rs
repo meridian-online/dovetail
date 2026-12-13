@@ -324,16 +324,31 @@ pub struct NestedPath {
 /// The nested places in `column`, outermost first and struct fields in order.
 /// A scalar column has none.
 pub fn nested_paths(column: &str, ty: &NestedType, max_depth: usize) -> Vec<NestedPath> {
+    nested_paths_within(column, ty, max_depth, usize::MAX)
+}
+
+/// As [`nested_paths`], but a struct of more than `max_fields` fields is listed
+/// and not walked into.
+pub fn nested_paths_within(
+    column: &str,
+    ty: &NestedType,
+    max_depth: usize,
+    max_fields: usize,
+) -> Vec<NestedPath> {
     let mut out = Vec::new();
-    collect_paths(vec![column.to_string()], ty, 0, max_depth, &mut out);
+    let limits = (max_depth, max_fields);
+    collect_paths(vec![column.to_string()], ty, 0, limits, &mut out);
     out
 }
+
+/// `(max_depth, max_fields)`.
+type Limits = (usize, usize);
 
 fn collect_paths(
     path: Vec<String>,
     ty: &NestedType,
     depth: usize,
-    max_depth: usize,
+    limits: Limits,
     out: &mut Vec<NestedPath>,
 ) {
     if !ty.is_nested() {
@@ -344,11 +359,12 @@ fn collect_paths(
         ty: ty.clone(),
     });
     if let NestedType::Struct(fields) = ty {
-        if depth < max_depth {
+        let (max_depth, max_fields) = limits;
+        if depth < max_depth && fields.len() <= max_fields {
             for (name, field) in fields {
                 let mut next = path.clone();
                 next.push(name.clone());
-                collect_paths(next, field, depth + 1, max_depth, out);
+                collect_paths(next, field, depth + 1, limits, out);
             }
         }
     }
@@ -479,6 +495,8 @@ mod tests {
             ]
         );
         assert_eq!(nested_paths("bottle", &ty, 1).len(), 3);
+        assert_eq!(nested_paths_within("bottle", &ty, 4, 2).len(), 4);
+        assert_eq!(nested_paths_within("bottle", &ty, 4, 1).len(), 1);
         assert_eq!(path_sql(&["a".into(), "#text".into()]), "\"a\".\"#text\"");
         let list = parse_type("STRUCT(a VARCHAR)[]").unwrap();
         assert_eq!(nested_paths("items", &list, 4).len(), 1);

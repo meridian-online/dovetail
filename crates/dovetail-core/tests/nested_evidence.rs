@@ -151,7 +151,84 @@ fn parallel_and_sibling_lists() {
     );
     assert_eq!(deps.sibling_group, ["build_deps", "deps"]);
     assert_eq!(ev["t.build_deps"].sibling_group, ["build_deps", "deps"]);
-    assert!(!ev["t.names"].sibling_group.contains(&"deps".to_string()));
+    // Lists of values with no target are not siblings, whatever their type.
+    for lone in ["t.names", "t.reasons", "t.others"] {
+        assert!(ev[lone].sibling_group.is_empty(), "{lone}");
+    }
+}
+
+#[test]
+fn record_lists_with_no_target_are_siblings() {
+    let ev = by_path(&run("CREATE TABLE f AS SELECT
+             'f' || i AS name,
+             {'open': CAST(list_transform(range(i % 3), lambda k: {'id': 'v' || i || k, 'summary': 's'})
+                          AS STRUCT(id VARCHAR, summary VARCHAR)[]),
+              'patched': CAST(list_transform(range(i % 2), lambda k: {'id': 'w' || i || k, 'summary': 't'})
+                          AS STRUCT(id VARCHAR, summary VARCHAR)[])} AS vulnerabilities
+         FROM range(10) r(i);"));
+    let pair = ["vulnerabilities.open", "vulnerabilities.patched"];
+    assert_eq!(ev["f.vulnerabilities.open"].sibling_group, pair);
+    assert_eq!(ev["f.vulnerabilities.patched"].sibling_group, pair);
+}
+
+#[test]
+fn many_sibling_lists_skip_parallel_comparison() {
+    let fields: Vec<String> = (0..200).map(|k| format!("l{k} := [r.i, {k}]")).collect();
+    let sql = format!(
+        "CREATE TABLE s AS SELECT r.i AS id, struct_pack({}) AS lists FROM range(3) r(i);",
+        fields.join(", ")
+    );
+    let started = std::time::Instant::now();
+    let ev = by_path(&run(&sql));
+    assert!(
+        started.elapsed().as_secs() < 60,
+        "took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(ev.len(), 201);
+    for k in 0..200 {
+        let row = &ev[&format!("s.lists.l{k}")];
+        assert!(row.parallel_group.is_empty());
+        let bounded = row.bounded.as_deref().unwrap_or_default();
+        assert!(bounded.contains("200 sibling lists"), "{bounded}");
+    }
+    assert!(ev["s.lists"].bounded.is_none());
+}
+
+#[test]
+fn json_lists_arrays_and_maps() {
+    let ev = by_path(&run(
+        r#"CREATE TABLE k AS SELECT * FROM (VALUES ('a'), ('b'), ('c')) v(code);
+         CREATE TABLE j AS SELECT
+             i AS id,
+             CAST(['"a"', '{"b": 1}', '"c"'] AS JSON[]) AS deps,
+             CAST([i, 2.0, 3.0] AS DOUBLE[3]) AS point,
+             MAP {'a': i, 'c': 2} AS flags
+         FROM range(4) r(i);"#,
+    ));
+    let deps = &ev["j.deps"];
+    assert_eq!(deps.shape, Shape::ListJson);
+    assert_eq!(
+        (
+            deps.key_overlaps[0].table.as_str(),
+            deps.key_overlaps[0].column.as_str()
+        ),
+        ("k", "code")
+    );
+    assert_eq!(deps.key_overlaps[0].overlap, 1.0);
+    assert_eq!(deps.lengths.as_ref().unwrap().distinct_elements, Some(3));
+    let point = &ev["j.point"];
+    assert_eq!(point.shape, Shape::ListScalar);
+    assert_eq!(point.lengths.as_ref().unwrap().fixed, Some(3));
+    let flags = &ev["j.flags"];
+    assert_eq!(flags.shape, Shape::Map);
+    assert_eq!(
+        (
+            flags.key_overlaps[0].table.as_str(),
+            flags.key_overlaps[0].overlap
+        ),
+        ("k", 1.0)
+    );
 }
 
 #[test]

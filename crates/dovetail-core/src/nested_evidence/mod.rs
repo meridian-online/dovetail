@@ -22,7 +22,7 @@ use crate::evidence::{
     floor_labels, group_by_table, list_columns, measure_counts, with_one_thread, EvidenceError,
     ListedColumn, Session, SESSION_PREFIX,
 };
-use crate::nested_type::{nested_paths, parse_type, path_text, NestedType};
+use crate::nested_type::{nested_paths_within, parse_type, path_text, NestedType};
 use crate::relate::{quote, semantic_mismatch, type_family, FIELD_SAMPLE_N};
 use crate::typing::deterministic_semantic_type;
 
@@ -35,6 +35,10 @@ pub const ELEMENT_SAMPLE: u64 = 100_000;
 /// The share of rows on which sibling lists must have one length to be
 /// parallel.
 pub const PARALLEL_MIN_AGREEMENT: f64 = 0.98;
+/// The most sibling lists under one parent compared pair by pair for
+/// parallel lengths; past it none of them is compared, and each says so in
+/// `bounded`.
+pub const PARALLEL_MAX_SIBLINGS: usize = 32;
 /// The share of rows a discriminator must explain.
 pub const DISCRIMINATOR_MIN_EXPLAINED: f64 = 0.90;
 /// The most values a discriminator column may hold.
@@ -112,7 +116,8 @@ impl Shape {
     }
 }
 
-/// How long a list, array or map runs, over its populated rows.
+/// How long a list, array or map runs, over its non-empty rows only: `min` is
+/// at least 1, and `fixed` ignores rows holding `[]` or an empty map.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Lengths {
     pub min: i64,
@@ -177,7 +182,8 @@ pub struct NestedColumnEvidence {
     pub duckdb_type: String,
     pub shape: Shape,
     pub rows: i64,
-    /// Non-null rows, and for a list or map non-empty ones.
+    /// Non-null rows, and for a list or map non-empty ones; `lengths` is
+    /// measured over these rows only.
     pub non_null_rows: i64,
     /// For lists, arrays and maps with a populated row.
     pub lengths: Option<Lengths>,
@@ -197,7 +203,8 @@ pub struct NestedColumnEvidence {
     /// alone.
     pub parallel_group: Vec<String>,
     /// Sibling lists of one element type and target, self included, sorted;
-    /// empty when alone.
+    /// empty when alone. Lists of scalars or `JSON` group only on a shared
+    /// target key; lists of structs or maps also group with no target.
     pub sibling_group: Vec<String>,
     pub key_value: Option<KeyValue>,
     pub discriminator: Option<Discriminator>,
@@ -327,22 +334,12 @@ impl Probe {
     }
 }
 
-/// The nested paths of a table's columns, outermost first, leaving out
-/// everything below a struct wider than [`NESTED_MAX_FIELDS`].
+/// The nested paths of a table's columns, outermost first, not walking below
+/// a struct wider than [`NESTED_MAX_FIELDS`].
 fn probes_of(columns: &[(&ListedColumn, NestedType)]) -> Vec<Probe> {
     let mut probes = Vec::new();
     for (c, ty) in columns {
-        let mut wide: Vec<Vec<String>> = Vec::new();
-        for p in nested_paths(&c.column, ty, NESTED_MAX_DEPTH) {
-            if wide
-                .iter()
-                .any(|w| p.path.len() > w.len() && p.path.starts_with(w))
-            {
-                continue;
-            }
-            if matches!(&p.ty, NestedType::Struct(f) if f.len() > NESTED_MAX_FIELDS) {
-                wide.push(p.path.clone());
-            }
+        for p in nested_paths_within(&c.column, ty, NESTED_MAX_DEPTH, NESTED_MAX_FIELDS) {
             let Some(shape) = Shape::of(&p.ty) else {
                 continue;
             };
@@ -404,19 +401,37 @@ impl Measurer<'_> {
         columns: &[(&ListedColumn, NestedType)],
         probes: &[Probe],
     ) -> Result<Vec<NestedColumnEvidence>, EvidenceError> {
+        let mut lists_under: BTreeMap<&[String], usize> = BTreeMap::new();
+        for p in probes.iter().filter(|p| p.is_list()) {
+            *lists_under.entry(p.parent()).or_default() += 1;
+        }
+        let too_many = |p: &Probe| lists_under[p.parent()] > PARALLEL_MAX_SIBLINGS;
         let pairs: Vec<(usize, usize)> = (0..probes.len())
             .flat_map(|i| (i + 1..probes.len()).map(move |j| (i, j)))
             .filter(|&(i, j)| {
                 probes[i].is_list()
                     && probes[j].is_list()
                     && probes[i].parent() == probes[j].parent()
+                    && !too_many(&probes[i])
             })
             .collect();
         let (rows, counted, agreement) = self.count(table, probes, &pairs)?;
 
         let mut out = Vec::with_capacity(probes.len());
         for (p, counted) in probes.iter().zip(counted) {
-            out.push(self.path(table, columns, p, rows, counted)?);
+            let mut ev = self.path(table, columns, p, rows, counted)?;
+            if p.is_list() && too_many(p) {
+                let reason = format!(
+                    "{} sibling lists, over the {PARALLEL_MAX_SIBLINGS} compared for parallel \
+                     lengths: not compared",
+                    lists_under[p.parent()]
+                );
+                ev.bounded = Some(match ev.bounded.take() {
+                    Some(earlier) => format!("{earlier}; {reason}"),
+                    None => reason,
+                });
+            }
+            out.push(ev);
         }
 
         let mut groups = Groups::new(probes.len());
@@ -436,6 +451,12 @@ impl Measurer<'_> {
                 .first()
                 .filter(|k| k.overlap >= SIBLING_TARGET_MIN_OVERLAP)
                 .map(|k| (k.table.clone(), k.column.clone()));
+            // Lists of records group on their element type alone; lists of
+            // values only when they point at one key.
+            let records = matches!(p.shape, Shape::ListStruct | Shape::ListMap);
+            if !records && target.is_none() {
+                continue;
+            }
             siblings
                 .entry((p.parent(), out[i].element_type.clone(), target))
                 .or_default()
@@ -1023,245 +1044,8 @@ impl Groups {
     }
 }
 
-// --- memory.nested_evidence -------------------------------------------------
-
-fn struct_type(fields: &[(&str, &str)]) -> String {
-    let fields: Vec<String> = fields
-        .iter()
-        .map(|(n, t)| format!("{} {t}", quote(n)))
-        .collect();
-    format!("STRUCT({})", fields.join(", "))
-}
-
-fn key_overlap_type() -> String {
-    struct_type(&[
-        ("table", "VARCHAR"),
-        ("column", "VARCHAR"),
-        ("matched", "BIGINT"),
-        ("distinct", "BIGINT"),
-        ("overlap", "DOUBLE"),
-        ("types_agree", "BOOLEAN"),
-    ])
-}
-
-/// The columns of `memory.nested_evidence`, named as
-/// [`NestedColumnEvidence`]'s fields, with their types.
-fn evidence_columns() -> Vec<(&'static str, String)> {
-    let lengths = struct_type(&[
-        ("min", "BIGINT"),
-        ("median", "DOUBLE"),
-        ("p95", "DOUBLE"),
-        ("max", "BIGINT"),
-        ("total_elements", "BIGINT"),
-        ("distinct_elements", "BIGINT"),
-        ("fixed", "BIGINT"),
-    ]);
-    let field = struct_type(&[("name", "VARCHAR"), ("type", "VARCHAR")]);
-    let overlap = key_overlap_type();
-    let inner_id = struct_type(&[
-        ("field", "VARCHAR"),
-        ("unique_overall", "BOOLEAN"),
-        ("unique_in_parent", "BOOLEAN"),
-        ("points_at", &overlap),
-    ]);
-    let key_value = struct_type(&[
-        ("key_field", "VARCHAR"),
-        ("value_field", "VARCHAR"),
-        ("distinct_keys", "BIGINT"),
-        ("max_duplicate_keys_per_row", "BIGINT"),
-        ("key_reuse", "DOUBLE"),
-    ]);
-    let discriminator = struct_type(&[("column", "VARCHAR"), ("explained", "DOUBLE")]);
-    let text = || "VARCHAR".to_string();
-    vec![
-        ("table", text()),
-        ("column_path", text()),
-        ("duckdb_type", text()),
-        ("shape", text()),
-        ("rows", "BIGINT".to_string()),
-        ("non_null_rows", "BIGINT".to_string()),
-        ("lengths", lengths),
-        ("element_type", text()),
-        ("key_type", text()),
-        ("fields", format!("{field}[]")),
-        ("all_fields_same_type", "BOOLEAN".to_string()),
-        ("field_names_look_like_values", "BOOLEAN".to_string()),
-        ("key_overlaps", format!("{overlap}[]")),
-        ("inner_ids", format!("{inner_id}[]")),
-        ("parallel_group", "VARCHAR[]".to_string()),
-        ("sibling_group", "VARCHAR[]".to_string()),
-        ("key_value", key_value),
-        ("discriminator", discriminator),
-        ("bounded", text()),
-    ]
-}
-
-/// SQL literals for the values written to `memory.nested_evidence`.
-mod lit {
-    pub fn text(s: &str) -> String {
-        super::text_literal(s)
-    }
-
-    pub fn opt_text(s: Option<&str>) -> String {
-        s.map_or_else(|| "NULL".to_string(), text)
-    }
-
-    pub fn int(n: i64) -> String {
-        n.to_string()
-    }
-
-    pub fn opt_int(n: Option<i64>) -> String {
-        n.map_or_else(|| "NULL".to_string(), int)
-    }
-
-    pub fn float(f: f64) -> String {
-        if f.is_finite() {
-            format!("{f:?}")
-        } else {
-            "NULL".to_string()
-        }
-    }
-
-    pub fn boolean(b: bool) -> String {
-        b.to_string()
-    }
-
-    /// A struct literal from `(field, literal)` pairs.
-    pub fn record(fields: &[(&str, String)]) -> String {
-        let fields: Vec<String> = fields
-            .iter()
-            .map(|(n, v)| format!("{}: {v}", text(n)))
-            .collect();
-        format!("{{{}}}", fields.join(", "))
-    }
-
-    /// A list literal of already-typed elements.
-    pub fn list(items: impl IntoIterator<Item = String>) -> String {
-        format!("[{}]", items.into_iter().collect::<Vec<_>>().join(", "))
-    }
-}
-
-fn key_overlap_literal(k: &KeyOverlap) -> String {
-    format!(
-        "CAST({} AS {})",
-        lit::record(&[
-            ("table", lit::text(&k.table)),
-            ("column", lit::text(&k.column)),
-            ("matched", lit::int(k.matched)),
-            ("distinct", lit::int(k.distinct)),
-            ("overlap", lit::float(k.overlap)),
-            ("types_agree", lit::boolean(k.types_agree)),
-        ]),
-        key_overlap_type()
-    )
-}
-
-fn row_literals(r: &NestedColumnEvidence) -> Vec<String> {
-    let lengths = r.lengths.as_ref().map_or_else(
-        || "NULL".to_string(),
-        |l| {
-            lit::record(&[
-                ("min", lit::int(l.min)),
-                ("median", lit::float(l.median)),
-                ("p95", lit::float(l.p95)),
-                ("max", lit::int(l.max)),
-                ("total_elements", lit::int(l.total_elements)),
-                ("distinct_elements", lit::opt_int(l.distinct_elements)),
-                ("fixed", lit::opt_int(l.fixed)),
-            ])
-        },
-    );
-    let fields = lit::list(
-        r.fields
-            .iter()
-            .map(|(n, t)| lit::record(&[("name", lit::text(n)), ("type", lit::text(t))])),
-    );
-    let overlaps = lit::list(r.key_overlaps.iter().map(key_overlap_literal));
-    let inner_ids = lit::list(r.inner_ids.iter().map(|i| {
-        lit::record(&[
-            ("field", lit::text(&i.field)),
-            ("unique_overall", lit::boolean(i.unique_overall)),
-            ("unique_in_parent", lit::boolean(i.unique_in_parent)),
-            (
-                "points_at",
-                i.points_at.as_ref().map_or_else(
-                    || format!("CAST(NULL AS {})", key_overlap_type()),
-                    key_overlap_literal,
-                ),
-            ),
-        ])
-    }));
-    let key_value = r.key_value.as_ref().map_or_else(
-        || "NULL".to_string(),
-        |kv| {
-            lit::record(&[
-                ("key_field", lit::text(&kv.key_field)),
-                ("value_field", lit::text(&kv.value_field)),
-                ("distinct_keys", lit::int(kv.distinct_keys)),
-                (
-                    "max_duplicate_keys_per_row",
-                    lit::int(kv.max_duplicate_keys_per_row),
-                ),
-                ("key_reuse", lit::float(kv.key_reuse)),
-            ])
-        },
-    );
-    let discriminator = r.discriminator.as_ref().map_or_else(
-        || "NULL".to_string(),
-        |d| {
-            lit::record(&[
-                ("column", lit::text(&d.column)),
-                ("explained", lit::float(d.explained)),
-            ])
-        },
-    );
-    vec![
-        lit::text(&r.table),
-        lit::text(&r.column_path),
-        lit::text(&r.duckdb_type),
-        lit::text(r.shape.as_str()),
-        lit::int(r.rows),
-        lit::int(r.non_null_rows),
-        lengths,
-        lit::opt_text(r.element_type.as_deref()),
-        lit::opt_text(r.key_type.as_deref()),
-        fields,
-        lit::boolean(r.all_fields_same_type),
-        lit::boolean(r.field_names_look_like_values),
-        overlaps,
-        inner_ids,
-        lit::list(r.parallel_group.iter().map(|p| lit::text(p))),
-        lit::list(r.sibling_group.iter().map(|p| lit::text(p))),
-        key_value,
-        discriminator,
-        lit::opt_text(r.bounded.as_deref()),
-    ]
-}
-
-/// Replace `memory.nested_evidence` with `rows`.
-fn write_nested_evidence(s: &Session, rows: &[NestedColumnEvidence]) -> Result<(), EvidenceError> {
-    let columns = evidence_columns();
-    let defs: Vec<String> = columns
-        .iter()
-        .map(|(n, t)| format!("{} {t}", quote(n)))
-        .collect();
-    s.conn().execute_batch(&format!(
-        "CREATE OR REPLACE TABLE memory.main.nested_evidence ({})",
-        defs.join(", ")
-    ))?;
-    for r in rows {
-        let values: Vec<String> = row_literals(r)
-            .into_iter()
-            .zip(&columns)
-            .map(|(v, (_, t))| format!("CAST({v} AS {t})"))
-            .collect();
-        s.conn().execute_batch(&format!(
-            "INSERT INTO memory.main.nested_evidence VALUES ({})",
-            values.join(", ")
-        ))?;
-    }
-    Ok(())
-}
+mod write;
+use write::write_nested_evidence;
 
 #[cfg(test)]
 mod tests {
