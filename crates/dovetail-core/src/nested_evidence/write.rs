@@ -36,6 +36,9 @@ fn evidence_columns() -> Vec<(&'static str, String)> {
         ("distinct_elements", "BIGINT"),
         ("fixed", "BIGINT"),
         ("top_key_share", "DOUBLE"),
+        ("value_kinds", "BIGINT"),
+        ("few_aligned_rows", "BIGINT"),
+        ("apart_from", "VARCHAR[]"),
     ]);
     let field = struct_type(&[("name", "VARCHAR"), ("type", "VARCHAR")]);
     let overlap = key_overlap_type();
@@ -153,6 +156,12 @@ fn row_literals(r: &NestedColumnEvidence) -> Vec<String> {
                     "top_key_share",
                     l.top_key_share
                         .map_or_else(|| "NULL".to_string(), lit::float),
+                ),
+                ("value_kinds", lit::opt_int(l.value_kinds)),
+                ("few_aligned_rows", lit::opt_int(l.few_aligned_rows)),
+                (
+                    "apart_from",
+                    lit::list(l.apart_from.iter().map(|p| lit::text(p))),
                 ),
             ])
         },

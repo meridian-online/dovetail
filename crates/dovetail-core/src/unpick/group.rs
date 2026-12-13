@@ -52,11 +52,24 @@ fn hide_records(members: &[&NestedColumnEvidence]) -> bool {
 }
 
 /// Score the lists of each parallel group that zips. A group zips when one of
-/// its lists makes a table alone, or when [`hide_records`] holds. Each list of
+/// its lists makes a table alone, or when [`hide_records`] holds and every
+/// list was aligned on enough rows (none has
+/// [`few_aligned_rows`](crate::nested_evidence::Lengths::few_aligned_rows)).
+/// A list whose lengths agree with a sibling's on too few rows filling both,
+/// or whose group does not zip for that reason, says so. Each list of
 /// such a group sheds the [`CODE_BAG`] guard and gains [`EXTRACT_PARALLEL`],
 /// and [`EXTRACT_MULTIPLE`](super::EXTRACT_MULTIPLE) if it lacks it. A list
 /// with no table of its own rides as a plain column.
 pub(super) fn align<'a>(scored: &mut [Scored<'a>]) {
+    for s in scored.iter_mut() {
+        let apart = s.ev.lengths.as_ref().map(|l| l.apart_from.clone());
+        if let Some(apart) = apart.filter(|a| !a.is_empty()) {
+            s.evidence.push(format!(
+                "its lengths agree with {} where both are filled, but too few rows fill both to show they are aligned, so it is judged alone",
+                apart.join(", ")
+            ));
+        }
+    }
     let mut groups: BTreeMap<(&str, &[String]), Vec<usize>> = BTreeMap::new();
     for (i, s) in scored.iter().enumerate() {
         let ev: &'a NestedColumnEvidence = s.ev;
@@ -71,7 +84,25 @@ pub(super) fn align<'a>(scored: &mut [Scored<'a>]) {
     for members in groups {
         let anchors: Vec<bool> = members.iter().map(|&i| alone(&scored[i])).collect();
         let evs: Vec<&'a NestedColumnEvidence> = members.iter().map(|&i| scored[i].ev).collect();
-        if !anchors.contains(&true) && !hide_records(&evs) {
+        let few = evs
+            .iter()
+            .filter_map(|e| e.lengths.as_ref()?.few_aligned_rows)
+            .min();
+        if !anchors.contains(&true) && (few.is_some() || !hide_records(&evs)) {
+            if let Some(rows) = few {
+                for &i in &members {
+                    let s = &mut scored[i];
+                    let others: Vec<&str> = evs
+                        .iter()
+                        .map(|e| e.column_path.as_str())
+                        .filter(|p| *p != s.ev.column_path)
+                        .collect();
+                    s.evidence.push(format!(
+                        "its lengths agree with {} on only {rows} rows filling both, which chance could explain, and no list of them makes a table alone, so it is judged alone",
+                        others.join(", ")
+                    ));
+                }
+            }
             continue;
         }
         let paths: Vec<&str> = evs.iter().map(|e| e.column_path.as_str()).collect();

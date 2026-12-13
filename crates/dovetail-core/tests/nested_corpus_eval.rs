@@ -24,6 +24,7 @@
 //! The record is written before the checks on the score, so a failing run is
 //! still recorded.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -33,12 +34,12 @@ use dovetail_core::nested_eval::{render_nested, score_nested, NESTED_HEADING};
 use dovetail_core::nested_key::load_nested_key;
 use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::run_path_with;
-use dovetail_core::unpick::Action;
-use dovetail_core::unpick_run::FAILED;
+use dovetail_core::unpick::{Action, ExtractKind};
+use dovetail_core::unpick_run::{UnpickRun, FAILED};
 
 /// What the record says above its table: how it is made, what the test
 /// asserts and what it only records, and what the kept count cannot see.
-const RECORD_PREAMBLE: &str = "brewtrend landed by survey, unpicked with the proposer's weights as built (not tuned against this set) and scored against `nested/brewtrend.json`. Written by the `nested_corpus_eval` test's `brewtrend_baseline` with `DOVETAIL_UPDATE_RESULTS=1`; Homebrew publishes only the current day's files, so a later fetch may move the counts.\n\nThe test asserts that every landing and derived SQL ran, that unpicking ran to the end, that at least one proposed table matched the key and that nothing the scorer can see is over-split; precision, recall and the rest are recorded, not asserted, since the key's own grouping caps precision.\n\nKept retained is a lower bound. The scorer finds a kept column by the key's table name, so it cannot see one split inside a second-round table whose proposed name differs from the key's (in the recorded run, `cask_language_variation.artifacts` is split as `cask_language_variations_artifacts` and is not counted), and it never checks the kept columns of the two install tables, which no proposal matches.\n\n";
+const RECORD_PREAMBLE: &str = "brewtrend landed by survey, unpicked with the proposer's weights as built (not tuned against this set) and scored against `nested/brewtrend.json`. Written by the `nested_corpus_eval` test's `brewtrend_baseline` with `DOVETAIL_UPDATE_RESULTS=1`; Homebrew publishes only the current day's files, so a later fetch may move the counts.\n\nThe test asserts that every landing and derived SQL ran, that unpicking ran to the end, that at least one proposed table matched the key and that nothing the scorer can see is over-split; precision, recall and the rest are recorded, not asserted, since the key's own grouping caps precision.\n\nKept retained is a lower bound. The scorer finds a kept column by the key's table name, so it cannot see one split inside a second-round table whose proposed name differs from the key's, and it never checks the kept columns of a key table no proposal matches.";
 
 /// Each landed table and the file, under the set's directory, it lands from.
 const FILES: &[(&str, &str)] = &[
@@ -96,6 +97,45 @@ fn fetched_on(data: &Path) -> String {
         |r| r.get(0),
     )
     .expect("format the fetch date")
+}
+
+/// The record's sentence naming this run's tables made in a second round,
+/// from a table unpicking proposed, that the key does not have: the splits
+/// kept retained cannot see.
+fn second_round_note(run: &UnpickRun, extra: &[String]) -> String {
+    let proposed: BTreeSet<&str> = run
+        .derived
+        .iter()
+        .filter(|d| {
+            d.extraction
+                .as_ref()
+                .is_some_and(|x| x.kind != ExtractKind::Envelope)
+        })
+        .map(|d| d.name.as_str())
+        .collect();
+    let unseen: Vec<String> = run
+        .derived
+        .iter()
+        .filter_map(|d| {
+            let x = d.extraction.as_ref()?;
+            let second = proposed.contains(x.parent.as_str());
+            let from: Vec<String> = x
+                .paths
+                .iter()
+                .map(|p| format!("`{}.{p}`", x.parent))
+                .collect();
+            (second && extra.contains(&d.name))
+                .then(|| format!("`{}` (from {})", d.name, from.join(", ")))
+        })
+        .collect();
+    if unseen.is_empty() {
+        " In this run, no table made in a second round is missing from the key.\n\n".to_string()
+    } else {
+        format!(
+            " In this run, the tables made in a second round that the key does not have are {}.\n\n",
+            unseen.join(", ")
+        )
+    }
 }
 
 #[test]
@@ -181,6 +221,7 @@ fn brewtrend_baseline() {
         );
         let mut section = format!("{NESTED_HEADING}\n\n");
         section.push_str(RECORD_PREAMBLE);
+        section.push_str(&second_round_note(run, &result.extra_tables));
         section.push_str(&format!("Stamp: {stamp}\n\n"));
         section.push_str(&table);
         let path = repo_root().join("tests/role-corpus/RESULTS.md");

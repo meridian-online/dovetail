@@ -65,12 +65,25 @@ fn split_words(name: &str) -> Vec<String> {
     words.into_iter().map(|w| w.to_lowercase()).collect()
 }
 
-/// A name's words ([`split_words`]), singular, less [`GENERIC_WORDS`].
+/// A word's forms a name is compared by: the word, its [`singular`], and the
+/// word with a final `s` stripped, so a comparison never hangs on which
+/// endings `singular` leaves alone (`status` and `statu`, `photos` and
+/// `photo`).
+fn forms(word: &str) -> Vec<String> {
+    let mut forms = vec![word.to_string(), singular(word)];
+    if let Some(stem) = word.strip_suffix('s').filter(|s| !s.is_empty()) {
+        forms.push(stem.to_string());
+    }
+    forms
+}
+
+/// A name's words ([`split_words`]) in each of their [`forms`], less
+/// [`GENERIC_WORDS`].
 fn name_words(name: &str) -> BTreeSet<String> {
     split_words(name)
         .into_iter()
         .filter(|w| !GENERIC_WORDS.contains(&w.as_str()))
-        .map(|w| singular(&w))
+        .flat_map(|w| forms(&w))
         .filter(|w| !GENERIC_WORDS.contains(&w.as_str()))
         .collect()
 }
@@ -148,9 +161,16 @@ pub fn item_column_for(path: &str, pointers: &[String]) -> String {
 /// `key`, 2 for any other.
 pub(super) fn key_rank(table: &str, column: &str) -> u8 {
     let words = split_words(column);
-    let mut own_id = split_words(&singular(table));
-    own_id.push("id".into());
-    if words == ["id"] || words == own_id {
+    // The table's name in each of its forms, then `id`.
+    let mut table_words = split_words(table);
+    let last = table_words.pop().unwrap_or_default();
+    let own_id = |form: String| {
+        let mut own = table_words.clone();
+        own.push(form);
+        own.push("id".into());
+        own
+    };
+    if words == ["id"] || forms(&last).into_iter().any(|f| words == own_id(f)) {
         0
     } else if matches!(words.last().map(String::as_str), Some("id" | "key")) {
         1
@@ -159,21 +179,28 @@ pub(super) fn key_rank(table: &str, column: &str) -> u8 {
     }
 }
 
+/// Words ending in `s` that are singular, kept small and general: English
+/// and computing words whose `-us`, `-os` or `-is` is part of the word. The
+/// rules of [`singular`] handle `-ss`, `-sis`, `-xis` and `-ous` without it.
+pub const SINGULAR_WORDS: &[&str] = &[
+    "bonus", "campus", "census", "chaos", "corpus", "focus", "ios", "kudos", "macos", "nexus",
+    "radius", "status", "virus",
+];
+
 /// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
-/// `formulae` → `formula`, `files` → `file`, `line_items` → `line_item`. A
-/// word ending in `ss` is left alone, and so is one whose last `_`-separated
-/// word ends in `os`, `us` or `is` after a stem holding a vowel (`macos`,
-/// `status`, `analysis`, `various`): those endings are usually part of the
-/// word, and a plural left as it is reads better than a wrong singular. After
-/// a stem of consonants alone the word is an initialism's plural and loses
-/// its `s` (`skus` → `sku`, `cpus` → `cpu`).
+/// `formulae` → `formula`, `files` → `file`, `photos` → `photo`, `skus` →
+/// `sku`, `line_items` → `line_item`. The last `_`-separated word is left as
+/// it is when it ends in `ss` (`address`), `sis` or `xis` (`analysis`,
+/// `axis`) or `ous` (`various`), or is one of [`SINGULAR_WORDS`] (`status`,
+/// `macos`). Joins do not hang on this rule: [`is_real_pointer`] and the
+/// parent key's rank also compare a word with its `s` stripped.
 pub fn singular(word: &str) -> String {
     let last = word.rsplit('_').next().unwrap_or(word).to_ascii_lowercase();
-    let latin = ["os", "us", "is"].iter().any(|ending| {
-        last.strip_suffix(ending)
-            .is_some_and(|stem| stem.is_empty() || stem.chars().any(|c| "aeiouy".contains(c)))
-    });
-    if latin {
+    let kept = SINGULAR_WORDS.contains(&last.as_str())
+        || ["ss", "sis", "xis", "ous"]
+            .iter()
+            .any(|ending| last.ends_with(ending));
+    if kept {
         return word.to_string();
     }
     if word.len() > 3 {
@@ -257,7 +284,7 @@ mod tests {
     }
 
     #[test]
-    fn singular_leaves_latin_and_greek_endings_alone() {
+    fn singular_leaves_true_singulars_alone() {
         // Words whose -os, -us or -is is part of the word, not a plural.
         for word in [
             "macos",
@@ -265,6 +292,7 @@ mod tests {
             "status",
             "address",
             "analysis",
+            "axis",
             "census",
             "various",
             "ios",
@@ -278,6 +306,47 @@ mod tests {
         // An ending after a stem with no vowel is a plural of an initialism.
         assert_eq!(singular("related_skus"), "related_sku");
         assert_eq!(singular("cpus"), "cpu");
+        // Plurals in -os, -us and -is lose their s by default.
+        for (plural, one) in [
+            ("photos", "photo"),
+            ("videos", "video"),
+            ("repos", "repo"),
+            ("ratios", "ratio"),
+            ("scenarios", "scenario"),
+            ("menus", "menu"),
+            ("uris", "uri"),
+            ("apis", "api"),
+            ("emojis", "emoji"),
+        ] {
+            assert_eq!(singular(plural), one, "{plural}");
+        }
+    }
+
+    #[test]
+    fn joins_compare_a_word_with_its_s_stripped() {
+        // An integer list of photo ids points at photos.id.
+        let o = KeyOverlap {
+            table: "photos".into(),
+            column: "id".into(),
+            matched: 10,
+            distinct: 10,
+            overlap: 1.0,
+            types_agree: true,
+        };
+        assert!(is_real_pointer("photo_ids", "BIGINT", &o));
+        // A table named status keeps status_id as its own id, and an integer
+        // status_id points at it, whatever singular makes of status.
+        assert_eq!(key_rank("status", "status_id"), 0);
+        assert_eq!(key_rank("photos", "photo_id"), 0);
+        assert_eq!(key_rank("photos", "photos_id"), 0);
+        let status = KeyOverlap {
+            table: "status".into(),
+            column: "status_id".into(),
+            ..o
+        };
+        assert!(is_real_pointer("status_id", "INTEGER", &status));
+        assert_eq!(pointer_name("status", "status_id"), "status_id");
+        assert_eq!(pointer_name("photos", "id"), "photo_id");
     }
 
     // --- Pointers and constants ----------------------------------------------

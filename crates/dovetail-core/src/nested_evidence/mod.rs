@@ -41,8 +41,11 @@ pub const PARALLEL_MIN_AGREEMENT: f64 = 0.98;
 /// count as agreeing. A row filling one list says nothing of alignment, and
 /// short lists agree by chance: two lists of one or two elements match on a
 /// row about half the time, so five rows agreeing by chance alone happens
-/// about once in thirty-two (0.5^5). A table with fewer rows filling either
-/// list cannot show five, so there every row filling either must fill both.
+/// about once in thirty-two (0.5^5). Fewer rows align two lists only when
+/// chance agreement is ruled out from the lengths seen (see
+/// [`chance_ruled_out`]), or, on at least two rows, when a list of the group
+/// makes a table alone (the proposer's call, from
+/// [`Lengths::few_aligned_rows`]). One row never aligns.
 pub const PARALLEL_MIN_COFILLED_ROWS: i64 = 5;
 /// The least share of the rows filling either of two sibling lists that must
 /// fill both. Lists storing one list of records column by column are filled
@@ -146,10 +149,21 @@ pub struct Lengths {
     /// The one length every populated row has, when they share one.
     pub fixed: Option<i64>,
     /// For a map, the share of its populated rows holding its commonest key,
-    /// among the elements read: near 1 when every row sets one option, low
-    /// when each row's keys are its own values. `None` for a list, and for a
-    /// map whose keys were not read.
+    /// counted over every row, never a sample: near 1 when every row sets one
+    /// key, low when each row's keys are its own values. `None` for a list.
     pub top_key_share: Option<f64>,
+    /// For a map of `JSON` or `VARIANT` values, how many kinds of value its
+    /// non-null values hold (object, array, text, number, boolean), counted
+    /// over every row. `None` for a list and for a map of any other values.
+    pub value_kinds: Option<i64>,
+    /// For a list that joined its parallel group on fewer than
+    /// [`PARALLEL_MIN_COFILLED_ROWS`] rows filling both, with chance agreement
+    /// not ruled out: the fewest such rows. A group holding such a list zips
+    /// only when one of its lists makes a table alone.
+    pub few_aligned_rows: Option<i64>,
+    /// Sibling lists whose lengths agree on the rows filling both, but which
+    /// are filled together too seldom to count as aligned, sorted.
+    pub apart_from: Vec<String>,
 }
 
 /// How far a path's distinct values fall inside one table key.
@@ -454,18 +468,57 @@ struct PairCounts {
     either: i64,
 }
 
+/// How far two sibling lists' lengths show them aligned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Alignment {
+    /// Lengths disagree, or nothing was compared.
+    None,
+    /// Lengths agree where both are filled, but too few rows fill both.
+    Apart,
+    /// Aligned on fewer than [`PARALLEL_MIN_COFILLED_ROWS`] rows, chance not
+    /// ruled out: the proposer zips them only beside a list that makes a
+    /// table alone.
+    Few,
+    /// Aligned.
+    Full,
+}
+
 impl PairCounts {
-    /// Whether the lists are parallel: filled together on at least
-    /// [`PARALLEL_MIN_COFILLED_ROWS`] rows (or on every row filling either,
-    /// when fewer fill either) and [`PARALLEL_MIN_COFILLED_SHARE`] of the
-    /// rows filling either, with lengths agreeing on at least
+    /// Whether the lists' lengths agree on at least
     /// [`PARALLEL_MIN_AGREEMENT`] of the rows compared.
-    fn parallel(&self) -> bool {
-        self.compared > 0
-            && self.cofilled >= PARALLEL_MIN_COFILLED_ROWS.min(self.either)
-            && share(self.cofilled, self.either) >= PARALLEL_MIN_COFILLED_SHARE
-            && share(self.agree, self.compared) >= PARALLEL_MIN_AGREEMENT
+    fn agree(&self) -> bool {
+        self.compared > 0 && share(self.agree, self.compared) >= PARALLEL_MIN_AGREEMENT
     }
+
+    /// How aligned the lists are, given `chance`, the probability that two
+    /// independent lists with the lengths seen on the rows filling both agree
+    /// on one row. Aligned when their lengths agree, at least
+    /// [`PARALLEL_MIN_COFILLED_SHARE`] of the rows filling either fill both,
+    /// and either at least [`PARALLEL_MIN_COFILLED_ROWS`] rows fill both or
+    /// [`chance_ruled_out`]; on two or more rows otherwise, [`Alignment::Few`].
+    fn alignment(&self, chance: f64) -> Alignment {
+        if !self.agree() {
+            return Alignment::None;
+        }
+        let together = share(self.cofilled, self.either) >= PARALLEL_MIN_COFILLED_SHARE;
+        let enough = self.cofilled >= PARALLEL_MIN_COFILLED_ROWS;
+        if together && (enough || chance_ruled_out(chance, self.cofilled)) {
+            Alignment::Full
+        } else if together && self.cofilled >= 2 {
+            Alignment::Few
+        } else {
+            Alignment::Apart
+        }
+    }
+}
+
+/// Whether agreement on `rows` rows, each agreeing by chance with probability
+/// `chance`, is unlikely to be chance: `chance^rows` at most the
+/// `0.5^PARALLEL_MIN_COFILLED_ROWS` the constant's reasoning accepts. One row
+/// never qualifies: its lengths are the only ones seen, so `chance` is 1.
+pub fn chance_ruled_out(chance: f64, rows: i64) -> bool {
+    let bound = 0.5_f64.powi(PARALLEL_MIN_COFILLED_ROWS as i32);
+    rows >= 1 && chance.powi(rows as i32) <= bound + 1e-12
 }
 
 /// A table's rows, what each path counted, and how each pair of sibling
@@ -525,13 +578,47 @@ impl Measurer<'_> {
         }
 
         let mut groups = Groups::new(probes.len());
+        let mut few: BTreeMap<usize, i64> = BTreeMap::new();
+        let mut apart: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         for (&(i, j), counts) in pairs.iter().zip(agreement) {
-            if counts.parallel() {
-                groups.join(i, j);
+            // Chance is measured only where it can decide: an agreeing pair
+            // filled together on fewer rows than the minimum.
+            let chance = if counts.agree()
+                && counts.cofilled > 0
+                && counts.cofilled < PARALLEL_MIN_COFILLED_ROWS
+            {
+                self.chance(table, &probes[i], &probes[j])?
+            } else {
+                1.0
+            };
+            match counts.alignment(chance) {
+                Alignment::Full => groups.join(i, j),
+                Alignment::Few => {
+                    groups.join(i, j);
+                    for k in [i, j] {
+                        let rows = few.entry(k).or_insert(counts.cofilled);
+                        *rows = (*rows).min(counts.cofilled);
+                    }
+                }
+                Alignment::Apart => {
+                    apart.entry(i).or_default().push(out[j].column_path.clone());
+                    apart.entry(j).or_default().push(out[i].column_path.clone());
+                }
+                Alignment::None => {}
             }
         }
         for (i, group) in groups.members() {
             out[i].parallel_group = group.iter().map(|&k| out[k].column_path.clone()).sorted();
+        }
+        for (i, rows) in few {
+            if let Some(lengths) = out[i].lengths.as_mut() {
+                lengths.few_aligned_rows = Some(rows);
+            }
+        }
+        for (i, others) in apart {
+            if let Some(lengths) = out[i].lengths.as_mut() {
+                lengths.apart_from = others.into_iter().sorted();
+            }
         }
 
         let mut siblings: BTreeMap<SiblingKey, Vec<usize>> = BTreeMap::new();
@@ -625,6 +712,9 @@ impl Measurer<'_> {
                             distinct_elements: None,
                             fixed: (min == max).then_some(min),
                             top_key_share: None,
+                            value_kinds: None,
+                            few_aligned_rows: None,
+                            apart_from: Vec::new(),
                         });
                     }
                 }
@@ -705,9 +795,70 @@ impl Measurer<'_> {
             let sampled = total > i64::try_from(ELEMENT_SAMPLE).unwrap_or(i64::MAX);
             self.elements(table, p, sampled, width <= NESTED_MAX_FIELDS, &mut ev)?;
         }
+        if let (NestedType::Map(_, value), Some(lengths)) = (&p.ty, ev.lengths.as_mut()) {
+            let (top, kinds) = self.map_keys_and_kinds(table, p, value)?;
+            lengths.top_key_share = Some(share(top, counted.populated));
+            lengths.value_kinds = kinds;
+        }
         ev.discriminator = self.discriminator(table, columns, p, rows, counted.populated)?;
         ev.bounded = (!bounded.is_empty()).then(|| bounded.join("; "));
         Ok(ev)
+    }
+
+    /// The probability that two independent lists with the lengths `a` and
+    /// `b` have on the rows filling both agree on one row: the sum over each
+    /// length of its share among `a`'s lengths times its share among `b`'s.
+    fn chance(&self, table: &str, a: &Probe, b: &Probe) -> Result<f64, EvidenceError> {
+        let (la, lb) = (a.length_sql().unwrap(), b.length_sql().unwrap());
+        let both = format!("{} AND {}", a.present_sql(), b.present_sql());
+        let sql = format!(
+            "WITH l AS (SELECT {la} AS la, {lb} AS lb FROM {} WHERE {both}),
+                  pa AS (SELECT la AS n, count(*) / (SELECT count(*) FROM l) AS p FROM l GROUP BY la),
+                  pb AS (SELECT lb AS n, count(*) / (SELECT count(*) FROM l) AS p FROM l GROUP BY lb)
+             SELECT CAST(coalesce(sum(pa.p * pb.p), 1.0) AS DOUBLE) FROM pa JOIN pb USING (n)",
+            from_sql(table)
+        );
+        Ok(self.conn.query_row(&sql, [], |r| r.get(0))?)
+    }
+
+    /// For a map: how many rows hold its commonest key, and for `JSON` or
+    /// `VARIANT` values how many kinds of value it holds. Both read every row,
+    /// not the element sample, so a key on every row reads as on every row
+    /// however many entries the map holds. Numbers of any width count as one
+    /// kind.
+    fn map_keys_and_kinds(
+        &self,
+        table: &str,
+        p: &Probe,
+        value: &NestedType,
+    ) -> Result<(i64, Option<i64>), EvidenceError> {
+        let from = from_sql(table);
+        let top: i64 = self.conn.query_row(
+            &format!(
+                "SELECT coalesce(max(n), 0) FROM
+                    (SELECT k, count(*) AS n FROM
+                        (SELECT unnest(list_distinct(map_keys({}))) AS k FROM {from})
+                     GROUP BY k)",
+                p.expr
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        if !matches!(value, NestedType::Json | NestedType::Variant) {
+            return Ok((top, None));
+        }
+        let kinds: i64 = self.conn.query_row(
+            &format!(
+                "SELECT count(DISTINCT CASE WHEN k IN ('BIGINT', 'UBIGINT', 'DOUBLE') THEN 'NUMBER' ELSE k END)
+                 FROM (SELECT json_type(CAST(v AS JSON)) AS k FROM
+                          (SELECT unnest(map_values({})) AS v FROM {from})
+                       WHERE v IS NOT NULL)",
+                p.expr
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        Ok((top, Some(kinds)))
     }
 
     /// Hold the path's non-null elements (a map's keys) in [`ELEMENTS`] with
@@ -781,20 +932,8 @@ impl Measurer<'_> {
         if let Some(v) = values {
             let (distinct, overlaps) =
                 self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), family)?;
-            let top_key_share = match p.ty {
-                NestedType::Map(..) => Some(self.conn.query_row(
-                    &format!(
-                        "SELECT coalesce(max(n), 0), (SELECT count(DISTINCT r) FROM {ELEMENTS})
-                         FROM (SELECT count(DISTINCT r) AS n FROM {ELEMENTS} GROUP BY e)"
-                    ),
-                    [],
-                    |r| Ok(share(r.get(0)?, r.get(1)?)),
-                )?),
-                _ => None,
-            };
             if let Some(lengths) = ev.lengths.as_mut() {
                 lengths.distinct_elements = Some(distinct);
-                lengths.top_key_share = top_key_share;
             }
             ev.key_overlaps = overlaps;
             return Ok(());

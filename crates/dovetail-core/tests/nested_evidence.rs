@@ -159,10 +159,11 @@ fn parallel_and_sibling_lists() {
     }
 }
 
-/// The parallel group of list `a` in a table whose first `both` rows fill
-/// lists `a` and `b` with equal lengths and whose next `only_a` rows fill
-/// `a` alone.
-fn parallel_group_of(both: i64, only_a: i64) -> Vec<String> {
+/// The parallel group of list `a`, and the rows it was aligned on when they
+/// were too few to rule out chance, in a table whose first `both` rows fill
+/// lists `a` and `b` with equal lengths of one or two, and whose next
+/// `only_a` rows fill `a` alone.
+fn parallel_group_of(both: i64, only_a: i64) -> (Vec<String>, Option<i64>) {
     let ev = by_path(&run(&format!(
         "CREATE TABLE t AS SELECT
              i AS id,
@@ -171,7 +172,11 @@ fn parallel_group_of(both: i64, only_a: i64) -> Vec<String> {
          FROM range({}) r(i);",
         both + only_a
     )));
-    ev["t.a"].parallel_group.clone()
+    let a = &ev["t.a"];
+    (
+        a.parallel_group.clone(),
+        a.lengths.as_ref().unwrap().few_aligned_rows,
+    )
 }
 
 #[test]
@@ -179,20 +184,102 @@ fn lists_filled_together_on_enough_rows_are_parallel() {
     let pair = vec!["a".to_string(), "b".to_string()];
     let rows = PARALLEL_MIN_COFILLED_ROWS;
     // Always filled together, on just enough rows.
-    assert_eq!(parallel_group_of(rows, 0), pair);
+    assert_eq!(parallel_group_of(rows, 0), (pair.clone(), None));
     // Filled together on enough rows, with one more filling only one list.
-    assert_eq!(parallel_group_of(rows, 1), pair);
-    // One row fewer filling both is too few to show their lengths agree by
-    // more than chance, when more rows than that fill either.
-    assert!(parallel_group_of(rows - 1, 1).is_empty());
-    // A table with fewer rows filling either list than the least asks every
-    // one of them to fill both.
-    assert_eq!(parallel_group_of(rows - 1, 0), pair);
+    assert_eq!(parallel_group_of(rows, 1), (pair.clone(), None));
+    // One row fewer, with lengths of one or two (chance agreement a row of
+    // a half, a sixteenth over four rows): aligned only on few rows, left to
+    // the proposer.
+    assert_eq!(
+        parallel_group_of(rows - 1, 1),
+        (pair.clone(), Some(rows - 1))
+    );
+    assert_eq!(
+        parallel_group_of(rows - 1, 0),
+        (pair.clone(), Some(rows - 1))
+    );
     // Filled together on exactly the least share of the rows filling either.
     let alone = (rows as f64 * (1.0 / PARALLEL_MIN_COFILLED_SHARE - 1.0)).round() as i64;
-    assert_eq!(parallel_group_of(rows, alone), pair);
+    assert_eq!(parallel_group_of(rows, alone), (pair, None));
     // One more row filling only one list takes them under it.
-    assert!(parallel_group_of(rows, alone + 1).is_empty());
+    assert!(parallel_group_of(rows, alone + 1).0.is_empty());
+}
+
+/// Two lists with the given lengths, filled together on every row; `keys`
+/// makes `a` a list of keys of table `k`.
+fn equal_lists(lengths: &[i64], keys: bool) -> String {
+    let rows: Vec<String> = lengths
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let a = if keys {
+                format!("list_transform(range({n}), lambda k: 'k' || k)")
+            } else {
+                format!("list_transform(range({n}), lambda k: 'a{i}' || k)")
+            };
+            format!("({i}, {a}, list_transform(range({n}), lambda k: 'b{i}' || k))")
+        })
+        .collect();
+    format!(
+        "CREATE TABLE k AS SELECT 'k' || i AS code FROM range(10) r(i);
+         CREATE TABLE t AS SELECT * FROM (VALUES {}) v(id, a, b);",
+        rows.join(", ")
+    )
+}
+
+fn zipped(sql: &str) -> (Vec<String>, Option<ExtractKind>, Vec<String>) {
+    let s = session(sql);
+    let keys = table_keys(&s).unwrap();
+    let rows = nested_evidence(&s, &keys).unwrap();
+    let ev = by_path(&rows);
+    let d = propose(&rows, &keys, &[])
+        .into_iter()
+        .find(|d| d.table == "t" && d.column_path == "b")
+        .unwrap();
+    (
+        ev["t.b"].parallel_group.clone(),
+        d.extraction.map(|x| x.kind),
+        d.evidence,
+    )
+}
+
+#[test]
+fn one_row_filled_by_both_lists_never_aligns_them() {
+    for n in [1, 2, 3, 7] {
+        let (group, kind, evidence) = zipped(&equal_lists(&[n], true));
+        assert!(group.is_empty(), "length {n}");
+        assert_ne!(kind, Some(ExtractKind::ZippedArrays), "length {n}");
+        assert!(
+            evidence
+                .iter()
+                .any(|e| e.contains("too few rows fill both")),
+            "length {n}: {evidence:?}"
+        );
+    }
+}
+
+#[test]
+fn four_rows_align_when_chance_is_ruled_out_or_a_list_is_a_table() {
+    // Lengths 1 to 4: chance agreement a quarter a row, 1/256 over four.
+    let (group, kind, _) = zipped(&equal_lists(&[1, 2, 3, 4], false));
+    assert_eq!(group, ["a", "b"]);
+    assert_eq!(kind, Some(ExtractKind::ZippedArrays));
+    // Lengths 2 and 3: a half a row, a sixteenth over four, so they zip
+    // only beside a list that makes a table alone.
+    let (group, kind, evidence) = zipped(&equal_lists(&[2, 3, 2, 3], false));
+    assert_eq!(group, ["a", "b"]);
+    assert_ne!(kind, Some(ExtractKind::ZippedArrays));
+    assert!(
+        evidence
+            .iter()
+            .any(|e| e.contains("which chance could explain")),
+        "{evidence:?}"
+    );
+    let (_, kind, _) = zipped(&equal_lists(&[2, 3, 2, 3], true));
+    assert_eq!(kind, Some(ExtractKind::ZippedArrays));
+    // Every list one long: agreement is certain, so it shows nothing.
+    let (_, kind, _) = zipped(&equal_lists(&[1, 1, 1, 1], true));
+    assert_ne!(kind, Some(ExtractKind::ZippedArrays));
 }
 
 #[test]
@@ -267,6 +354,40 @@ fn a_map_records_how_widely_its_commonest_key_recurs() {
         "{:?}",
         by("sums").evidence
     );
+}
+
+#[test]
+fn a_sampled_map_counts_its_commonest_key_over_every_row() {
+    // Four entries a row on enough rows that the keys are read on a sample;
+    // key `a` is on every row, so its share is 1 however thin the sample.
+    let rows = ELEMENT_SAMPLE as i64 / 2;
+    let ev = by_path(&run(&format!(
+        "CREATE TABLE t AS SELECT
+             i AS id,
+             MAP {{'a': 'x', ('b' || i): 'y', ('c' || i): 'z', ('d' || i): 'w'}} AS m
+         FROM range({rows}) r(i);"
+    )));
+    let lengths = ev["t.m"].lengths.as_ref().unwrap();
+    assert!(lengths.total_elements > ELEMENT_SAMPLE as i64);
+    assert_eq!(lengths.top_key_share, Some(1.0));
+    assert_eq!(lengths.value_kinds, None);
+}
+
+#[test]
+fn a_json_map_counts_the_kinds_of_its_values() {
+    let ev = by_path(&run(r#"CREATE TABLE t AS SELECT
+             i AS id,
+             MAP {'user_agent': CAST('"ua"' AS JSON),
+                  'cookies': CAST('{"a": 1}' AS JSON),
+                  'retries': CAST(CAST(i AS VARCHAR) AS JSON),
+                  'ratio': CAST('0.5' AS JSON)} AS mixed,
+             MAP {'linux': CAST('{"url": "u"}' AS JSON),
+                  'macos': CAST('{"url": "v", "size": 2}' AS JSON)} AS uniform
+         FROM range(5) r(i);"#));
+    let kinds = |p: &str| ev[p].lengths.as_ref().unwrap().value_kinds;
+    // Text, object and number (integer and decimal are one kind).
+    assert_eq!(kinds("t.mixed"), Some(3));
+    assert_eq!(kinds("t.uniform"), Some(1));
 }
 
 #[test]

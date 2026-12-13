@@ -47,7 +47,7 @@ mod names;
 use names::key_rank;
 pub use names::{
     is_generated, is_real_pointer, item_column_for, pointer_name, position_name, renamed_item,
-    singular,
+    singular, SINGULAR_WORDS,
 };
 
 // --- Thresholds and margins --------------------------------------------------
@@ -71,10 +71,10 @@ pub const INVERTED_INDEX_MIN_KEYS: i64 = 100;
 /// repack into a struct.
 pub const REPACK_STRUCT_MIN_KEY_REUSE: f64 = 0.5;
 /// The share of a map's populated rows its commonest key must be on for the
-/// map to be a bag of options. A majority: when most rows set the same key,
-/// that key is a setting the map offers, not a value of each row's own, as a
-/// file path or a date would be. Each row of a map keyed by data holds its
-/// own keys, so none reaches a majority.
+/// map to be a bag of options. A majority: a bag offers a fixed set of
+/// options, so the common one recurs. Recurrence alone does not make a bag
+/// (translations and per-platform values recur too), so the guard also asks
+/// what the values are; see `option_bag`.
 pub const OPTION_BAG_MIN_KEY_SHARE: f64 = 0.5;
 /// The most entries a typical row (the median) of a bag of options holds. A
 /// bag sets a handful of options a row; a row holding more is a series of
@@ -116,7 +116,8 @@ pub const SIMPLIFY_KEY_VALUE: f64 = 0.5;
 /// most a path can score is 1.2, a list of keys holding several values that
 /// zips ([`EXTRACT_KEYS`], [`EXTRACT_MULTIPLE`], [`EXTRACT_PARALLEL`]); a list
 /// of records reaches 1.1 and a map or struct 0.7. A guarded path gains no
-/// extract weight, save a bag of codes that zips, which sheds its guard
+/// extract weight, save a bag of codes that rides in a zipped group (the
+/// `group` submodule's `rides` admits no other guard), which sheds its guard
 /// first; with [`KEEP_PRIOR`], keeping a guarded path scores 2.35, above the
 /// 1.2 any path can reach.
 pub const KEEP_GUARD: f64 = 2.0;
@@ -567,15 +568,8 @@ fn score_map(s: &mut Scored, cx: &Context) {
         );
         return;
     }
-    if let Some(top) = option_bag(lengths, value) {
-        s.guard(
-            "option_bag",
-            format!(
-                "a bag of options: {keys} distinct keys, the commonest on {} of rows, {} a row at the median, each value a single setting rather than a record",
-                percent(top),
-                lengths.median
-            ),
-        );
+    if let Some(sentence) = option_bag(ev, lengths, value) {
+        s.guard("option_bag", sentence);
         return;
     }
     s.extract(EXTRACT_VALUE_NAMES, "its keys are data values".to_string());
@@ -593,28 +587,49 @@ fn score_map(s: &mut Scored, cx: &Context) {
     ));
 }
 
-/// The commonest key's share of rows, when a map of `value` values is a bag
-/// of options: each value a single setting (a scalar, or `JSON` or a
-/// `VARIANT`, which hold values of several shapes), at most
-/// [`OPTION_BAG_MAX_KEYS`] distinct keys, at most [`OPTION_BAG_MAX_ENTRIES`]
-/// entries a row at the median, and one key on at least
-/// [`OPTION_BAG_MIN_KEY_SHARE`] of rows. A map whose values are structs, maps
-/// or lists holds a record per key, which is a row of a table whatever its
-/// keys.
-fn option_bag(lengths: &Lengths, value: &str) -> Option<f64> {
-    let record = matches!(
-        parse_type(value),
-        Ok(NestedType::Struct(_)
-            | NestedType::Map(..)
-            | NestedType::List(_)
-            | NestedType::Array(..))
-    );
+/// Why a map of `value` values is a bag of options, when it is one. Its keys
+/// must point at no table (keys that are another table's keys are the first
+/// evidence for a table), it must be small (at most [`OPTION_BAG_MAX_KEYS`]
+/// distinct keys and [`OPTION_BAG_MAX_ENTRIES`] entries a row at the median),
+/// its commonest key must be on at least [`OPTION_BAG_MIN_KEY_SHARE`] of its
+/// rows, and its values must say so:
+///
+/// - `JSON` or `VARIANT` values of more than one kind (text, object, array,
+///   number) are the measured evidence of a bag: settings vary in shape,
+///   data keyed by name does not;
+/// - text values are a judgement: settings and translations (`{"en": ...,
+///   "fr": ...}`) look alike, and keeping is the cheaper error, so the map is
+///   kept and the sentence says it is a likely bag the explorer may overrule;
+/// - numbers, booleans, dates and times are data by key (counts per day,
+///   weights, flags), and a struct, map or list holds a record per key, a
+///   row of a table whatever its keys: neither is a bag.
+fn option_bag(ev: &NestedColumnEvidence, lengths: &Lengths, value: &str) -> Option<String> {
+    if pointer(ev, ev.key_type.as_deref().unwrap_or("")).is_some() {
+        return None;
+    }
+    let keys = lengths.distinct_elements?;
     let top = lengths.top_key_share?;
-    let small = lengths
-        .distinct_elements
-        .is_some_and(|k| k <= OPTION_BAG_MAX_KEYS)
-        && lengths.median <= OPTION_BAG_MAX_ENTRIES + EPS;
-    (!record && small && top >= OPTION_BAG_MIN_KEY_SHARE - EPS).then_some(top)
+    let small = keys <= OPTION_BAG_MAX_KEYS && lengths.median <= OPTION_BAG_MAX_ENTRIES + EPS;
+    if !small || top < OPTION_BAG_MIN_KEY_SHARE - EPS {
+        return None;
+    }
+    let measures = format!(
+        "{keys} distinct keys, the commonest on {} of rows, {} a row at the median",
+        percent(top),
+        lengths.median
+    );
+    match parse_type(value).ok()? {
+        NestedType::Json | NestedType::Variant => {
+            let kinds = lengths.value_kinds.filter(|&k| k > 1)?;
+            Some(format!(
+                "a bag of options: values of {kinds} kinds, {measures}"
+            ))
+        }
+        NestedType::Scalar(t) if type_family(&t) == "text" => Some(format!(
+            "kept as a likely bag of options: text values, {measures}; settings and translations look alike, so overrule it if its keys are data"
+        )),
+        _ => None,
+    }
 }
 
 fn score_value_list(s: &mut Scored, cx: &Context) {
@@ -1150,6 +1165,9 @@ mod tests {
                 distinct_elements: None,
                 fixed: None,
                 top_key_share: None,
+                value_kinds: None,
+                few_aligned_rows: None,
+                apart_from: Vec::new(),
             }),
             element_type: None,
             key_type: None,
@@ -1223,6 +1241,9 @@ mod tests {
             distinct_elements: None,
             fixed: (min == max).then_some(min),
             top_key_share: None,
+            value_kinds: None,
+            few_aligned_rows: None,
+            apart_from: Vec::new(),
         })
     }
 
@@ -1348,13 +1369,57 @@ mod tests {
         assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::MapKeys);
     }
 
+    fn with_kinds(mut r: NestedColumnEvidence, kinds: i64) -> NestedColumnEvidence {
+        r.lengths.as_mut().unwrap().value_kinds = Some(kinds);
+        r
+    }
+
     #[test]
     fn a_small_bag_of_options_stays_a_map() {
         // Download options: seven keys, the commonest on most rows, two a
-        // row, values of mixed shapes.
-        option_bag_kept(&one(keyed_map("JSON", 7, 0.85, 2.0)));
+        // row, values of mixed kinds (text and objects).
+        option_bag_kept(&one(with_kinds(keyed_map("JSON", 7, 0.85, 2.0), 2)));
+        option_bag_kept(&one(with_kinds(keyed_map("VARIANT", 7, 0.85, 2.0), 3)));
         // Environment variables: text values, one setting most rows carry.
-        option_bag_kept(&one(keyed_map("VARCHAR", 38, 0.55, 1.0)));
+        // Kept, but as a judgement the explorer may overrule.
+        let d = one(keyed_map("VARCHAR", 38, 0.55, 1.0));
+        option_bag_kept(&d);
+        assert!(
+            d.evidence[0].starts_with("kept as a likely bag of options"),
+            "{:?}",
+            d.evidence
+        );
+    }
+
+    #[test]
+    fn a_map_of_values_of_one_kind_is_no_bag_of_options() {
+        // The same size and recurrence, but every value an object.
+        map_extracted(&one(with_kinds(keyed_map("JSON", 7, 0.85, 2.0), 1)));
+        // A JSON map whose kinds were not measured is not guarded.
+        map_extracted(&one(keyed_map("JSON", 7, 0.85, 2.0)));
+        // Counts per date, weights and flags by key are data.
+        for value in [
+            "BIGINT",
+            "DOUBLE",
+            "DECIMAL(9,2)",
+            "BOOLEAN",
+            "DATE",
+            "TIMESTAMP",
+        ] {
+            let mut r = keyed_map(value, 7, 1.0, 3.0);
+            r.key_type = Some("DATE".into());
+            map_extracted(&one(r));
+        }
+    }
+
+    #[test]
+    fn a_map_whose_keys_point_at_a_table_is_no_bag_of_options() {
+        let mut r = with_kinds(keyed_map("JSON", 7, 0.85, 2.0), 2);
+        r.key_overlaps = vec![overlap("languages", "code", 1.0)];
+        map_extracted(&one(r));
+        let mut r = keyed_map("VARCHAR", 7, 0.85, 2.0);
+        r.key_overlaps = vec![overlap("languages", "code", 1.0)];
+        map_extracted(&one(r));
     }
 
     #[test]
@@ -1386,7 +1451,7 @@ mod tests {
         // Distinct keys across the table.
         option_bag_kept(&bag(OPTION_BAG_MAX_KEYS, 0.9, 2.0));
         map_extracted(&bag(OPTION_BAG_MAX_KEYS + 1, 0.9, 2.0));
-        // A map whose keys were not read has no share, and is not guarded.
+        // A map with no measured share is not guarded.
         let mut unmeasured = keyed_map("VARCHAR", 7, 0.9, 2.0);
         unmeasured.lengths.as_mut().unwrap().top_key_share = None;
         map_extracted(&one(unmeasured));
