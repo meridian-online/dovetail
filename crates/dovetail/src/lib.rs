@@ -95,11 +95,13 @@ are surfaced for confirmation rather than emitted blind.
 
 A JSON, NDJSON, GeoJSON or Parquet file with a nested column or a wrapper is
 landed through DuckDB first: a bounded probe (at most 10,000 rows, nothing
-installed) reads it, unwraps an envelope's list into rows with the rest in a
-header struct, re-reads an exploded struct with map_inference_threshold = 1,
-and reads a discriminated payload as JSON cast to VARIANT. The report prints one
-line per step, and the emitted .sql names dovetail's and DuckDB's versions and
-each step. Flat files load as before. XML is held for confirmation: it needs
+installed) reads it, unwraps a .json envelope's list into rows with the rest in
+a header struct, re-reads an exploded struct with map_inference_threshold = 1
+(which applies to the whole file), and reads a discriminated payload as JSON
+cast to VARIANT. The load itself infers over every row, so the table may hold
+columns the descriptor does not list; the VARIANT load pins its columns from
+the probed rows and says so. The report prints one line per step and note, and
+the emitted .sql names dovetail's and DuckDB's versions, each step and note. Flat files load as before. XML is held for confirmation: it needs
 DuckDB's community webbed extension, which no release pins.
 
 ARGS:

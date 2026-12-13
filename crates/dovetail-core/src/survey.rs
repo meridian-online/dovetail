@@ -73,6 +73,18 @@ pub struct SurveyReport {
     pub outcome: Outcome,
     /// How the file was landed through DuckDB, when it was.
     pub landing: Option<Landing>,
+    /// Why the landing probe could not read a file the detector then surveyed
+    /// on its own, when it could not.
+    pub probe_error: Option<String>,
+}
+
+/// What the landing step made of a file.
+enum Landed {
+    /// Landed, held, or refused: this is the report.
+    Report(Box<SurveyReport>),
+    /// Left to the detector, with the probe's error when it could not read
+    /// the file.
+    Detector(Option<String>),
 }
 
 /// Survey one file: detect, gate on confidence, then emit + assemble (or route
@@ -87,10 +99,12 @@ pub fn survey_file(
     nominations: Option<&Nominations>,
 ) -> Result<SurveyReport, SurveyError> {
     let name = resource_name(path);
+    let mut probe_error = None;
     // A missing file falls through to the detector's read, which reports it.
     if lands_extension(path) && path.is_file() {
-        if let Some(report) = survey_landed(path, &name, policy, created.clone(), nominations)? {
-            return Ok(report);
+        match survey_landed(path, &name, detector, policy, created.clone(), nominations)? {
+            Landed::Report(report) => return Ok(*report),
+            Landed::Detector(error) => probe_error = error,
         }
     }
 
@@ -131,6 +145,7 @@ pub fn survey_file(
         policy,
         outcome,
         landing: None,
+        probe_error,
     })
 }
 
@@ -138,13 +153,20 @@ pub fn survey_file(
 /// the detector: a flat file, or a JSON or Parquet file DuckDB could not read,
 /// which the detector then reports on as it always has. A GeoJSON file DuckDB
 /// could not read, and XML, route to suggest-and-confirm with the reason.
+///
+/// A landed file's scalar columns are typed as the detector types them: a
+/// column the detector saw at the top level of the file keeps the detector's
+/// semantic type, and any other (an envelope's rows, a GeoJSON feature's
+/// properties, a Parquet column) is typed by [`Detector::type_values`] over
+/// the values the probe read.
 fn survey_landed(
     path: &Path,
     name: &str,
+    detector: &dyn Detector,
     policy: DuplicatePolicy,
     created: Option<String>,
     nominations: Option<&Nominations>,
-) -> Result<Option<SurveyReport>, SurveyError> {
+) -> Result<Landed, SurveyError> {
     let format = path
         .extension()
         .and_then(|e| e.to_str())
@@ -162,17 +184,18 @@ fn survey_landed(
         policy,
         outcome: Outcome::SuggestConfirm { reason },
         landing: None,
+        probe_error: None,
     };
     let landing = match land(path, name) {
         Ok(Some(landing)) => landing,
-        Ok(None) => return Ok(None),
-        Err(LandingError::Held(reason)) => return Ok(Some(held(reason))),
+        Ok(None) => return Ok(Landed::Detector(None)),
+        Err(LandingError::Held(reason)) => return Ok(Landed::Report(Box::new(held(reason)))),
         Err(LandingError::Duckdb(e)) if format == Format::GeoJson => {
-            return Ok(Some(held(format!(
+            return Ok(Landed::Report(Box::new(held(format!(
                 "DuckDB could not read it as GeoJSON: {e}"
-            ))))
+            )))))
         }
-        Err(LandingError::Duckdb(_)) => return Ok(None),
+        Err(LandingError::Duckdb(e)) => return Ok(Landed::Detector(Some(e.to_string()))),
     };
 
     let unwrapped = landing
@@ -181,31 +204,54 @@ fn survey_landed(
         .any(|s| matches!(s, crate::landing::LandingStep::Unwrapped { .. }));
     let structure = match format {
         Format::Json if unwrapped => Structure::RecordsArray,
-        Format::Json if first_is_array(path) => Structure::RecordsArray,
+        Format::Json if crate::landing::first_byte(path) == Some(b'[') => Structure::RecordsArray,
         Format::Json => Structure::SingleObject,
         _ => Structure::FlatTable,
     };
+
+    // The detector's own types for the columns it saw at the file's top level.
+    let seen: Vec<Column> = if unwrapped || format == Format::GeoJson {
+        Vec::new()
+    } else {
+        detector.detect(&SampledInput::from_path(path)?).columns
+    };
+    let typed: Vec<(Column, String)> = landing
+        .columns
+        .iter()
+        .map(|(n, ty)| {
+            let sampled = landing.samples.iter().find(|(s, _)| s == n);
+            let semantic_type = match (seen.iter().find(|c| c.name == *n), sampled) {
+                // Only a scalar column is typed; a nested one has no sample.
+                (_, None) => None,
+                (Some(c), Some(_)) => c.semantic_type.clone(),
+                (None, Some((_, values))) => detector.type_values(n, values),
+            };
+            (
+                Column {
+                    name: n.clone(),
+                    semantic_type,
+                },
+                ty.clone(),
+            )
+        })
+        .collect();
     let detection = Detection {
         format,
         structure,
-        columns: landing
-            .columns
-            .iter()
-            .map(|(n, _)| Column::untyped(n.clone()))
-            .collect(),
+        columns: typed.iter().map(|(c, _)| c.clone()).collect(),
         confidence: 1.0,
         duplicate_columns: Vec::new(),
     };
     let descriptor = assemble_landed(
         format,
-        &landing.columns,
+        &typed,
         path,
         name,
         Some(&format!("{name}.sql")),
         created,
         nominations,
     )?;
-    Ok(Some(SurveyReport {
+    Ok(Landed::Report(Box::new(SurveyReport {
         source: path.to_path_buf(),
         detection,
         policy,
@@ -215,18 +261,8 @@ fn survey_landed(
             descriptor,
         },
         landing: Some(landing),
-    }))
-}
-
-fn first_is_array(path: &Path) -> bool {
-    SampledInput::from_path(path)
-        .map(|i| {
-            i.head_str()
-                .trim_start()
-                .trim_start_matches('\u{feff}')
-                .starts_with('[')
-        })
-        .unwrap_or(false)
+        probe_error: None,
+    })))
 }
 
 impl SurveyReport {
@@ -245,6 +281,9 @@ impl SurveyReport {
                 ));
                 for step in &landing.steps {
                     s.push_str(&format!("  step: {step}\n"));
+                }
+                for note in landing.notes() {
+                    s.push_str(&format!("  note: {note}\n"));
                 }
             }
             (Outcome::Emitted { rung, .. }, None) => {
@@ -265,6 +304,12 @@ impl SurveyReport {
             (Outcome::SuggestConfirm { reason }, _) => {
                 s.push_str(&format!("{src}: suggest-and-confirm — {reason}\n"));
             }
+        }
+        if let Some(error) = &self.probe_error {
+            s.push_str(&format!(
+                "  landing: DuckDB's probe could not read it ({}); surveyed by the detector alone\n",
+                error.replace('\n', " ")
+            ));
         }
         s
     }

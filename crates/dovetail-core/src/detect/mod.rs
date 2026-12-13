@@ -30,4 +30,12 @@ pub trait Detector {
 
     /// Detect the format, row-level structure, and columns of a sampled input.
     fn detect(&self, input: &SampledInput) -> Detection;
+
+    /// The semantic type of a column from a sample of its values as text, by
+    /// the same typing `detect` gives a column. A detector that does not type
+    /// columns returns `None`. survey types a landed file's scalar columns
+    /// with it where `detect` did not see the column.
+    fn type_values(&self, _name: &str, _values: &[String]) -> Option<String> {
+        None
+    }
 }

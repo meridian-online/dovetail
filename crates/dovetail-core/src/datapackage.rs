@@ -258,12 +258,15 @@ pub fn assemble(
 }
 
 /// Assemble the descriptor of a file survey landed through DuckDB, from the
-/// landed table's columns and their DuckDB types. A struct, map, JSON or
-/// variant column is a Frictionless `object`, a list or array an `array`, and
-/// a `GEOMETRY` a `geojson`; a nomination wins as it does in [`assemble`].
+/// landed table's columns, each with its DuckDB type. A struct, map, JSON or
+/// variant column is a Frictionless `object` and a list or array an `array`.
+/// A scalar column with a semantic type gets its `type` and `format` from
+/// finetype's map exactly as [`assemble`] gives them; one without falls back
+/// to its DuckDB type (a `GEOMETRY` is `geojson`). A nomination wins as it
+/// does in [`assemble`].
 pub fn assemble_landed(
     format: Format,
-    columns: &[(String, String)],
+    columns: &[(Column, String)],
     source_path: &Path,
     resource_name: &str,
     sql_recipe_ref: Option<&str>,
@@ -273,9 +276,16 @@ pub fn assemble_landed(
     let stem = nomination_stem(source_path);
     let fields = columns
         .iter()
-        .map(|(name, duckdb_type)| {
+        .map(|(column, duckdb_type)| {
+            let name = &column.name;
             if let Some(nomination) = nominations.and_then(|n| n.get(&stem, name)) {
-                return field_of(&Column::untyped(name.clone()), Some(nomination));
+                return field_of(column, Some(nomination));
+            }
+            let nested = crate::nested_type::parse_type(duckdb_type)
+                .map(|t| t.is_nested())
+                .unwrap_or(false);
+            if !nested && column.semantic_type.is_some() {
+                return field_of(column, None);
             }
             Ok(Field {
                 name: name.clone(),

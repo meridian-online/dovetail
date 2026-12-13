@@ -10,9 +10,10 @@
 //!    `format = 'newline_delimited'` for NDJSON, and `read_json` for JSON. A
 //!    GeoJSON `FeatureCollection` is read with `geojson = true` under either
 //!    name, so a `.json` and a `.geojson` copy land the same rows.
-//! 2. **Envelope.** When the file reads as one row holding a list of objects,
-//!    the rows are that list's elements, and the envelope's other fields fold
-//!    onto every row as one `header` struct.
+//! 2. **Envelope.** When a `.json` file is one document whose first byte is
+//!    `{` and it holds a list of objects, the rows are that list's elements,
+//!    and the envelope's other fields fold onto every row as one `header`
+//!    struct. A one-element array, NDJSON and GeoJSON are never envelopes.
 //! 3. **Explosion re-probe.** When a struct has [`EXPLOSION_MIN_FIELDS`] or
 //!    more fields, the file is read again with `map_inference_threshold = 1`;
 //!    that load is kept when it shrinks those columns' type text by
@@ -23,10 +24,15 @@
 //!    Several mostly NULL struct columns that such a column predicts are
 //!    tagged with it and landed as they are.
 //!
-//! The probe reads at most [`PROBE_ROWS`] rows, and every JSON reader it emits
-//! pins `sample_size` to the same number, so the types the probe saw are the
-//! types that land. It never installs or autoloads an extension. XML is held:
-//! [`land`] refuses it without touching the engine.
+//! The probe reads at most [`PROBE_ROWS`] rows, with `sample_size` pinned to
+//! the same number, and every decision is made on those rows. The emitted load
+//! infers over the whole file (`sample_size = -1`) wherever its reader infers,
+//! so a key first seen after the probed rows still lands; the descriptor lists
+//! the probe's columns, and the header and the report say the table may hold
+//! more. The one load that pins its column list, the VARIANT read, says that a
+//! key first seen after the probed rows is not loaded. The probe never
+//! installs or autoloads an extension. XML is held: [`land`] refuses it
+//! without touching the engine.
 
 use std::fmt;
 use std::path::Path;
@@ -52,8 +58,12 @@ pub const UNION_MIN_EXPLAINED: f64 = 0.9;
 /// rows leave it NULL.
 pub const SPARSE_NULL_SHARE: f64 = 0.8;
 /// The most distinct values a discriminator may take on the probe. It must
-/// also take fewer than half as many values as the probe has rows.
+/// also take fewer than half as many values as the probe has rows. A NULL
+/// discriminator is not a kind.
 pub const UNION_MAX_KINDS: usize = 64;
+/// How many non-NULL values of each landed scalar column the probe keeps for
+/// survey to type, as many as the detector types a column from.
+pub const TYPING_SAMPLE_VALUES: usize = 50;
 
 /// Why survey does not land XML.
 pub const XML_HELD: &str = "XML needs DuckDB's community webbed extension, which no release pins; load it yourself with read_xml and run dovetail relate over the result";
@@ -66,7 +76,9 @@ pub enum LandingStep {
     /// The rows are the elements of the list at `path`; the envelope's other
     /// top-level fields are folded onto every row in a `header` struct.
     Unwrapped { path: String, header: Vec<String> },
-    /// `map_inference_threshold = 1` collapsed these columns into maps.
+    /// `map_inference_threshold = 1` won the re-probe. It applies to the whole
+    /// file, so these are every column whose shape it changed, the exploded
+    /// ones and any small struct that became a map beside them.
     MapInference { columns: Vec<String> },
     /// `column` is read as JSON and cast to VARIANT; `discriminator` tells
     /// its shapes apart.
@@ -99,7 +111,7 @@ impl fmt::Display for LandingStep {
             ),
             LandingStep::MapInference { columns } => write!(
                 f,
-                "map inference: map_inference_threshold = 1 collapses {}",
+                "map inference: map_inference_threshold = 1 applies to the whole file and changes the shape of {}",
                 columns.join(", ")
             ),
             LandingStep::Variant {
@@ -132,6 +144,37 @@ pub struct Landing {
     /// The landed table's (name, DuckDB type), in order.
     pub columns: Vec<(String, String)>,
     pub steps: Vec<LandingStep>,
+    /// Up to [`TYPING_SAMPLE_VALUES`] non-NULL values of each scalar column
+    /// (not `GEOMETRY`), as text, from the probed rows, for survey to type.
+    pub samples: Vec<(String, Vec<String>)>,
+}
+
+impl Landing {
+    /// What the load does beyond what the probe saw, one line each; the
+    /// header and the report both carry them.
+    pub fn notes(&self) -> Vec<String> {
+        notes(&self.steps)
+    }
+}
+
+fn notes(steps: &[LandingStep]) -> Vec<String> {
+    let json = steps
+        .iter()
+        .any(|s| matches!(s, LandingStep::Reader { call } if call.starts_with("read_json(")));
+    if !json {
+        return Vec::new();
+    }
+    if steps
+        .iter()
+        .any(|s| matches!(s, LandingStep::Variant { .. }))
+    {
+        return vec![format!(
+            "the reader's column list is pinned from the first {PROBE_ROWS} rows the probe read, so a top-level key first seen after them is not loaded; to load one, add it to the reader's columns list"
+        )];
+    }
+    vec![format!(
+        "the descriptor lists the columns DuckDB found in the first {PROBE_ROWS} rows; the load infers over and reads every row, so the table may hold columns or fields the descriptor does not list"
+    )]
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -187,9 +230,9 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
         steps.push(LandingStep::GeoJsonFeatures);
     }
 
-    // 2. Envelope.
+    // 2. Envelope: only a .json file that is one document opening with `{`.
     let mut columns = probe.describe(&plan)?;
-    if plan.read.kind.is_json() {
+    if plan.read.kind == Kind::Json("auto") && first_byte(path) == Some(b'{') {
         if let Some(unwrap) = probe.envelope(&columns)? {
             plan.unwrap = Some(unwrap);
             columns = probe.describe(&plan)?;
@@ -201,9 +244,12 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
     if plan.read.kind.is_json() {
         if let Some((better, collapsed)) = probe.reprobe(&plan, &columns)? {
             plan = better;
-            columns = probe.describe(&plan)?;
             map_inference = Some(collapsed);
         }
+        // The re-probe read into the shared relation whether or not it won:
+        // describe the plan again so the union step measures the rows its
+        // columns describe.
+        columns = probe.describe(&plan)?;
     }
 
     // 4. Discriminated unions, on a read that was not unwrapped.
@@ -256,8 +302,9 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
         return Ok(None);
     }
 
+    let samples = probe.samples(&landed)?;
     let mut all = vec![LandingStep::Reader {
-        call: plan.read.call(),
+        call: plan.read.call(Mode::Load),
     }];
     all.extend(steps);
     if let Some(unwrap) = &plan.unwrap {
@@ -276,10 +323,12 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
         sql,
         columns: landed,
         steps: all,
+        samples,
     }))
 }
 
-fn first_byte(path: &Path) -> Option<u8> {
+/// The file's first byte after any UTF-8 byte-order mark and whitespace.
+pub(crate) fn first_byte(path: &Path) -> Option<u8> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = [0u8; 4096];
@@ -314,8 +363,17 @@ struct Read {
     columns: Option<Vec<(String, String)>>,
 }
 
+/// Whether a query is for the bounded probe or the emitted load.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Infer from, and read, at most [`PROBE_ROWS`] rows.
+    Probe,
+    /// Infer over the whole file wherever the reader infers.
+    Load,
+}
+
 impl Read {
-    fn call(&self) -> String {
+    fn call(&self, mode: Mode) -> String {
         let path = literal(&self.source);
         let mut args = vec![path];
         match self.kind {
@@ -323,7 +381,18 @@ impl Read {
             Kind::Json(format) => args.push(format!("format = '{format}'")),
             Kind::GeoJson => args.push("geojson = true".to_string()),
         }
-        args.push(format!("sample_size = {PROBE_ROWS}"));
+        match (mode, &self.columns) {
+            // The reader reads ahead of the LIMIT, and a row past the sample
+            // may not fit the types the sample gave; the probe only measures
+            // the rows it infers from, so it skips such a row.
+            (Mode::Probe, _) => {
+                args.push(format!("sample_size = {PROBE_ROWS}"));
+                args.push("ignore_errors = true".to_string());
+            }
+            (Mode::Load, None) => args.push("sample_size = -1".to_string()),
+            // A reader told every column infers nothing.
+            (Mode::Load, Some(_)) => {}
+        }
         if self.map_threshold_one {
             args.push("map_inference_threshold = 1".to_string());
         }
@@ -374,8 +443,8 @@ impl Plan {
     }
 
     /// The `SELECT` that produces the landed rows.
-    fn select(&self) -> String {
-        let call = self.read.call();
+    fn select(&self, mode: Mode) -> String {
+        let call = self.read.call(mode);
         if let Some(unwrap) = &self.unwrap {
             let list = path_sql(&unwrap.path);
             if unwrap.header.is_empty() {
@@ -445,7 +514,7 @@ impl Probe {
     fn describe_text(&self, plan: &Plan) -> Result<Vec<(String, String)>, duckdb::Error> {
         self.conn.execute_batch(&format!(
             "CREATE OR REPLACE TEMP TABLE probe AS SELECT * FROM ({}) LIMIT {PROBE_ROWS};",
-            plan.select()
+            plan.select(Mode::Probe)
         ))?;
         let mut stmt = self.conn.prepare(
             "SELECT column_name, data_type FROM information_schema.columns \
@@ -465,6 +534,31 @@ impl Probe {
                 Ok((name, parsed))
             })
             .collect()
+    }
+
+    /// Up to [`TYPING_SAMPLE_VALUES`] non-NULL values, as text, of each scalar
+    /// column but `GEOMETRY` in the probed rows.
+    #[allow(clippy::type_complexity)]
+    fn samples(
+        &self,
+        columns: &[(String, String)],
+    ) -> Result<Vec<(String, Vec<String>)>, duckdb::Error> {
+        let mut out = Vec::new();
+        for (name, ty) in columns {
+            let scalar = parse_type(ty).map(|t| !t.is_nested()).unwrap_or(false);
+            if !scalar || ty.starts_with("GEOMETRY") {
+                continue;
+            }
+            let q = quote(name);
+            let mut stmt = self.conn.prepare(&format!(
+                "SELECT CAST({q} AS VARCHAR) FROM probe WHERE {q} IS NOT NULL LIMIT {TYPING_SAMPLE_VALUES}"
+            ))?;
+            let values = stmt
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            out.push((name.clone(), values));
+        }
+        Ok(out)
     }
 
     fn count(&self, sql: &str) -> Result<i64, duckdb::Error> {
@@ -692,8 +786,9 @@ impl Probe {
         let mut best: Option<(f64, String)> = None;
         for d in discriminators {
             let sql = format!(
-                "SELECT {} FROM probe GROUP BY {} ORDER BY {} NULLS LAST",
+                "SELECT {} FROM probe WHERE {} IS NOT NULL GROUP BY {} ORDER BY {}",
                 counts.join(", "),
+                quote(d),
                 quote(d),
                 quote(d)
             );
@@ -850,11 +945,14 @@ fn render_sql(
     for step in steps {
         sql.push_str(&format!("-- step: {}\n", one_line(&step.to_string())));
     }
+    for note in notes(steps) {
+        sql.push_str(&format!("-- note: {note}\n"));
+    }
     sql.push('\n');
     sql.push_str(&format!(
         "CREATE OR REPLACE TABLE {} AS\n{};\n",
         quote(table),
-        plan.select()
+        plan.select(Mode::Load)
     ));
     sql
 }
@@ -923,13 +1021,22 @@ mod tests {
     }
 
     #[test]
-    fn a_reader_call_quotes_its_path_and_pins_its_sample() {
+    fn a_reader_call_quotes_its_path_and_infers_over_the_file_on_load() {
         let mut plan = Plan::new(Kind::Json("auto"), "it's.json");
         assert_eq!(
-            plan.read.call(),
-            "read_json('it''s.json', format = 'auto', sample_size = 10000)"
+            plan.read.call(Mode::Probe),
+            "read_json('it''s.json', format = 'auto', sample_size = 10000, ignore_errors = true)"
+        );
+        assert_eq!(
+            plan.read.call(Mode::Load),
+            "read_json('it''s.json', format = 'auto', sample_size = -1)"
+        );
+        plan.read.columns = Some(vec![("a".into(), "JSON".into())]);
+        assert_eq!(
+            plan.read.call(Mode::Load),
+            "read_json('it''s.json', format = 'auto', columns = {'a': 'JSON'})"
         );
         plan.read.kind = Kind::Parquet;
-        assert_eq!(plan.read.call(), "read_parquet('it''s.json')");
+        assert_eq!(plan.read.call(Mode::Load), "read_parquet('it''s.json')");
     }
 }

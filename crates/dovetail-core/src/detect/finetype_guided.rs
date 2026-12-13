@@ -88,6 +88,10 @@ impl Detector for FinetypeGuidedDetector {
         "finetype-guided"
     }
 
+    fn type_values(&self, name: &str, values: &[String]) -> Option<String> {
+        self.type_column(name, values)
+    }
+
     fn detect(&self, input: &SampledInput) -> Detection {
         // Structural read first — format, structure, and the column set.
         let mut det = self.base.detect(input);
