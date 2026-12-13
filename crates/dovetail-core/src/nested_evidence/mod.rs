@@ -11,8 +11,8 @@
 //! only, so a sampled session measures its sample.
 //!
 //! Elements are read whole up to [`ELEMENT_SAMPLE`] per path; past that they
-//! are drawn by a reservoir sample at a fixed seed on one thread, and the row
-//! says so in `bounded`.
+//! are drawn by a reservoir sample at a fixed seed on one thread. Sampling a
+//! long list is ordinary estimation, so it does not set `bounded`.
 
 use std::collections::BTreeMap;
 
@@ -30,7 +30,8 @@ use crate::typing::deterministic_semantic_type;
 pub const NESTED_MAX_DEPTH: usize = 4;
 /// A wider struct is measured as a whole, not per field.
 pub const NESTED_MAX_FIELDS: usize = 1000;
-/// Elements read per path for overlap and distinct counts.
+/// Elements read per path for overlap and distinct counts; a path holding
+/// more is measured on a reservoir sample of this many, and is not `bounded`.
 pub const ELEMENT_SAMPLE: u64 = 100_000;
 /// The share of rows on which sibling lists must have one length to be
 /// parallel.
@@ -126,7 +127,8 @@ pub struct Lengths {
     pub max: i64,
     pub total_elements: i64,
     /// Distinct non-null elements (a map's keys), for scalar and `JSON`
-    /// elements, among those read.
+    /// elements, among those read: a sample of at most [`ELEMENT_SAMPLE`]
+    /// elements when the path holds more.
     pub distinct_elements: Option<i64>,
     /// The one length every populated row has, when they share one.
     pub fixed: Option<i64>,
@@ -195,9 +197,11 @@ pub struct NestedColumnEvidence {
     pub fields: Vec<(String, String)>,
     pub all_fields_same_type: bool,
     pub field_names_look_like_values: bool,
-    /// Best first; for scalar lists, `JSON` lists and map keys.
+    /// Best first; for scalar lists, `JSON` lists and map keys. Measured on a
+    /// sample of at most [`ELEMENT_SAMPLE`] elements when the path holds more.
     pub key_overlaps: Vec<KeyOverlap>,
-    /// For a list of structs.
+    /// For a list of structs. Measured on a sample of at most
+    /// [`ELEMENT_SAMPLE`] elements when the path holds more.
     pub inner_ids: Vec<InnerId>,
     /// Sibling paths whose lengths agree, self included, sorted; empty when
     /// alone.
@@ -208,7 +212,10 @@ pub struct NestedColumnEvidence {
     pub sibling_group: Vec<String>,
     pub key_value: Option<KeyValue>,
     pub discriminator: Option<Discriminator>,
-    /// Why measurement stopped short, when it did.
+    /// Why measurement stopped short, when it did: a struct wider than
+    /// [`NESTED_MAX_FIELDS`], or more sibling lists than
+    /// [`PARALLEL_MAX_SIBLINGS`]. A long list read on a sample of its
+    /// elements is not bounded.
     pub bounded: Option<String>,
 }
 
@@ -604,11 +611,6 @@ impl Measurer<'_> {
         let total = ev.lengths.as_ref().map_or(0, |l| l.total_elements);
         if total > 0 {
             let sampled = total > i64::try_from(ELEMENT_SAMPLE).unwrap_or(i64::MAX);
-            if sampled {
-                bounded.push(format!(
-                    "{total} elements, over the {ELEMENT_SAMPLE} read: elements sampled"
-                ));
-            }
             self.elements(table, p, sampled, width <= NESTED_MAX_FIELDS, &mut ev)?;
         }
         ev.discriminator = self.discriminator(table, columns, p, rows, counted.populated)?;

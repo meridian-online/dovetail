@@ -20,11 +20,14 @@
 //! to neatening, so the guard settles that no table is made and the
 //! neatening's own weight then competes with keeping's prior.
 //!
-//! Rows are scored alone, then extractable lists are grouped: lists whose
-//! lengths agree row for row zip into one table, and then sibling lists of
-//! one element type and target combine into one table with a column naming
-//! the list each row came from. Grouping changes no score, and a list whose
-//! lead is under the margin never joins a group.
+//! Rows are scored alone, then grouped (the `group` submodule). Lists whose
+//! lengths agree row for row zip into one table, when one of them makes a
+//! table alone or when their alignment is itself the evidence of a hidden
+//! list of records ([`EXTRACT_PARALLEL`]); a list that zips is no bag of
+//! codes. Then sibling lists of one element type and target combine into one
+//! table with a column naming the list each row came from. Every score a
+//! group changes pushes its sentence, and a list whose lead is under the
+//! margin joins no group.
 //!
 //! The measured overlaps are not thresholded: a dense integer column can
 //! match another table's integer key by chance. [`is_real_pointer`] decides
@@ -35,6 +38,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::nested_evidence::{KeyOverlap, NestedColumnEvidence, Shape, TableKey};
 use crate::nested_key::KeptAs;
 use crate::relate::type_family;
+
+mod group;
 
 // --- Thresholds and margins --------------------------------------------------
 
@@ -69,6 +74,11 @@ pub const EXTRACT_INNER_ID: f64 = 0.2;
 pub const EXTRACT_MULTIPLE: f64 = 0.3;
 /// For a table: a map's keys, or a struct's field names, are data values.
 pub const EXTRACT_VALUE_NAMES: f64 = 0.4;
+/// For a table: a list's lengths agree row for row with a sibling list's, so
+/// together they store one list of records column by column. Granted only to
+/// a group that zips; with [`EXTRACT_MULTIPLE`] it clears the margin, and
+/// alone it does not.
+pub const EXTRACT_PARALLEL: f64 = 0.3;
 /// For neatening: a struct of one field, or an XML text struct, unwraps.
 pub const SIMPLIFY_WRAPPER: f64 = 0.5;
 /// For neatening: a list that always holds one struct collapses to it.
@@ -329,6 +339,8 @@ struct Scored<'a> {
     simplify: Option<(SimplifyKind, usize)>,
     /// The table extracting would make.
     candidate: Option<Extraction>,
+    /// Whether [`EXTRACT_MULTIPLE`] has been added.
+    multiple: bool,
 }
 
 impl Scored<'_> {
@@ -384,6 +396,7 @@ fn score<'a>(ev: &'a NestedColumnEvidence, cx: &Context) -> Scored<'a> {
         guard: None,
         simplify: None,
         candidate: None,
+        multiple: false,
     };
     if cx.rejected {
         s.guard(
@@ -699,9 +712,10 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
     s.candidate = Some(x);
 }
 
-/// Adds [`EXTRACT_MULTIPLE`] when a row holds more than one element.
+/// Adds [`EXTRACT_MULTIPLE`], once, when a row holds more than one element.
 fn multiple(s: &mut Scored, max: i64, median: f64) {
-    if max > 1 {
+    if max > 1 && !s.multiple {
+        s.multiple = true;
         s.extract(
             EXTRACT_MULTIPLE,
             format!("up to {max} elements in a row, {median} at the median"),
@@ -765,120 +779,6 @@ fn single(
     }
 }
 
-// --- Grouping ----------------------------------------------------------------
-
-/// The table several extractable lists of one parent make together.
-fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Extraction, String) {
-    let first = members[0]
-        .candidate
-        .as_ref()
-        .expect("members are candidates");
-    let mut paths: Vec<String> = members.iter().map(|m| m.ev.column_path.clone()).collect();
-    paths.sort();
-    // Lists sharing neither a struct nor a word take the first list's name.
-    let word = group_word(&paths).unwrap_or_else(|| singular(last_segment(&paths[0])));
-    let targets: BTreeSet<_> = members
-        .iter()
-        .map(|m| m.candidate.as_ref().and_then(|c| c.target.clone()))
-        .collect();
-    let target = match targets.into_iter().collect::<Vec<_>>()[..] {
-        [Some(ref t)] => Some(t.clone()),
-        _ => None,
-    };
-    let keys = first.kind == ExtractKind::ListOfKeys;
-    let (key, item_column, source_column, sentence) = if kind == ExtractKind::ZippedArrays {
-        (
-            key_then(parent_key, POSITION),
-            None,
-            None,
-            format!(
-                "zipped with {}: their lengths agree row for row",
-                paths.join(", ")
-            ),
-        )
-    } else {
-        let item = keys.then(|| word.clone());
-        let mut key = key_then(parent_key, SOURCE_COLUMN);
-        key.push(item.clone().unwrap_or_else(|| POSITION.to_string()));
-        (
-            key,
-            item,
-            Some(SOURCE_COLUMN.to_string()),
-            format!(
-                "combined with {}: one element type and target, {SOURCE_COLUMN} naming the list",
-                paths.join(", ")
-            ),
-        )
-    };
-    let x = Extraction {
-        name: format!("{}_{word}", first.parent),
-        kind,
-        parent: first.parent.clone(),
-        paths,
-        key,
-        target,
-        item_column,
-        source_column,
-        filter: None,
-    };
-    (x, sentence)
-}
-
-/// Group passing candidates: parallel lists zip, then siblings combine. Returns
-/// each grouped row's table and the sentence saying why.
-fn group(
-    scored: &[Scored],
-    passing: &BTreeSet<usize>,
-    parent_keys: &BTreeMap<&str, Vec<String>>,
-) -> BTreeMap<usize, (Extraction, String)> {
-    let groupable = |i: usize| {
-        matches!(
-            scored[i].candidate.as_ref().map(|c| c.kind),
-            Some(ExtractKind::ListOfKeys | ExtractKind::ListOfRecords)
-        )
-    };
-    let mut out = BTreeMap::new();
-    let mut zips: BTreeMap<(&str, &[String]), Vec<usize>> = BTreeMap::new();
-    for i in passing.iter().copied().filter(|&i| groupable(i)) {
-        let ev = scored[i].ev;
-        if ev.parallel_group.len() >= 2 {
-            zips.entry((&ev.table, &ev.parallel_group))
-                .or_default()
-                .push(i);
-        }
-    }
-    for ((table, _), members) in zips.into_iter().filter(|(_, m)| m.len() >= 2) {
-        let rows: Vec<&Scored> = members.iter().map(|&i| &scored[i]).collect();
-        let x = grouped(&rows, ExtractKind::ZippedArrays, &parent_keys[table]);
-        for i in members {
-            out.insert(i, x.clone());
-        }
-    }
-    let mut siblings: BTreeMap<(&str, &[String], ExtractKind), Vec<usize>> = BTreeMap::new();
-    for i in passing
-        .iter()
-        .copied()
-        .filter(|&i| groupable(i) && !out.contains_key(&i))
-    {
-        let ev = scored[i].ev;
-        let kind = scored[i].candidate.as_ref().map(|c| c.kind).unwrap();
-        if ev.sibling_group.len() >= 2 {
-            siblings
-                .entry((&ev.table, &ev.sibling_group, kind))
-                .or_default()
-                .push(i);
-        }
-    }
-    for ((table, _, _), members) in siblings.into_iter().filter(|(_, m)| m.len() >= 2) {
-        let rows: Vec<&Scored> = members.iter().map(|&i| &scored[i]).collect();
-        let x = grouped(&rows, ExtractKind::CombinedSiblings, &parent_keys[table]);
-        for i in members {
-            out.insert(i, x.clone());
-        }
-    }
-    out
-}
-
 // --- Proposing ---------------------------------------------------------------
 
 /// One decision per evidence row, sorted by (table, column_path). `rejected`
@@ -908,7 +808,7 @@ pub fn propose(
         });
     }
 
-    let scored: Vec<Scored> = rows
+    let mut scored: Vec<Scored> = rows
         .iter()
         .map(|ev| {
             let cx = Context {
@@ -919,10 +819,11 @@ pub fn propose(
             score(ev, &cx)
         })
         .collect();
+    group::align(&mut scored);
     let passing: BTreeSet<usize> = (0..scored.len())
         .filter(|&i| scored[i].extract_leads())
         .collect();
-    let mut groups = group(&scored, &passing, &parent_keys);
+    let mut groups = group::group(&scored, &passing, &parent_keys);
 
     let shapes: Vec<Shape> = rows.iter().map(|r| r.shape).collect();
     let mut decisions: Vec<Decision> = scored
@@ -944,6 +845,7 @@ fn decide(s: Scored, passes: bool, group: Option<(Extraction, String)>) -> Decis
         guard,
         simplify,
         candidate,
+        ..
     } = s;
     let sc = |x: f64| format!("{x:.2}");
     let mut d = Decision {
@@ -1333,15 +1235,13 @@ mod tests {
         let mut r = at(row(Shape::ListScalar), "t", "huge");
         r.element_type = Some("VARCHAR".into());
         r.key_overlaps = vec![overlap("p", "sku", 1.0)];
-        r.bounded = Some("2000000 elements, over the 100000 read: elements sampled".into());
+        r.bounded = Some(
+            "40 sibling lists, over the 32 compared for parallel lengths: not compared".into(),
+        );
         let d = one(r);
         assert_eq!(d.action, Action::KeepNested);
         assert_eq!(d.guard, Some("bounded"));
-        assert!(
-            d.evidence[0].contains("elements sampled"),
-            "{:?}",
-            d.evidence
-        );
+        assert!(d.evidence[0].contains("not compared"), "{:?}", d.evidence);
         keep_is_largest(&d);
     }
 
@@ -1505,27 +1405,130 @@ mod tests {
         let mut b = key_list("squad", "answers.question_id", ("question", "question_id"));
         a.parallel_group = group.clone();
         b.parallel_group = group.clone();
-        // A guarded third list in the group stays out of the table.
-        let mut c = at(row(Shape::ListScalar), "squad", "answers.text");
+        // A list in another group, guarded, stays out of the table.
+        let mut c = at(row(Shape::ListScalar), "squad", "context_tags");
         c.element_type = Some("VARCHAR".into());
-        let all = vec![
-            "answers.answer_id".to_string(),
-            "answers.question_id".to_string(),
-            "answers.text".to_string(),
-        ];
-        a.parallel_group = all.clone();
-        b.parallel_group = all.clone();
-        c.parallel_group = all;
         let keys = [key("squad", "id", "VARCHAR")];
         let out = propose(&[c, b, a], &keys, &[]);
         let x = out[0].extraction.clone().unwrap();
         assert_eq!(x.kind, ExtractKind::ZippedArrays);
         assert_eq!(x.paths, group);
         assert_eq!(x.name, "squad_answer");
-        assert_eq!(x.key, vec!["id", "position"]);
+        // The first list of keys gives the target and its items the key.
+        assert_eq!(x.key, vec!["id", "answer_id"]);
+        assert_eq!(x.target, Some(("answer".into(), "answer_id".into())));
         assert_eq!(out[1].extraction.as_ref(), Some(&x));
+        assert_eq!(out[2].column_path, "context_tags");
         assert_eq!(out[2].action, Action::KeepNested);
         assert_eq!(out[2].guard, Some("code_bag"));
+    }
+
+    fn parallel(mut r: NestedColumnEvidence, group: &[&str]) -> NestedColumnEvidence {
+        r.parallel_group = group.iter().map(|p| p.to_string()).collect();
+        r
+    }
+
+    fn value_list(path: &str, ty: &str, lengths: Option<Lengths>) -> NestedColumnEvidence {
+        let mut r = at(row(Shape::ListScalar), "t", path);
+        r.element_type = Some(ty.into());
+        r.lengths = lengths;
+        r
+    }
+
+    #[test]
+    fn a_reasons_list_rides_with_its_parallel_keys() {
+        let group = ["conflicts_with", "conflicts_with_reasons"];
+        let names = parallel(key_list("formula", group[0], ("formula", "name")), &group);
+        let mut reasons = at(row(Shape::ListScalar), "formula", group[1]);
+        reasons.element_type = Some("VARCHAR".into());
+        let reasons = parallel(reasons, &group);
+        let keys = [key("formula", "name", "VARCHAR")];
+        let out = propose(&[reasons, names], &keys, &[]);
+        let x = out[0].extraction.clone().unwrap();
+        assert_eq!(x.kind, ExtractKind::ZippedArrays);
+        assert_eq!(x.paths, group);
+        assert_eq!(x.target, Some(("formula".into(), "name".into())));
+        assert_eq!(x.key, vec!["name", "conflicts_with"]);
+        assert_eq!(x.item_column.as_deref(), Some("conflicts_with"));
+        let rider = &out[1];
+        assert_eq!(rider.column_path, "conflicts_with_reasons");
+        assert_eq!(rider.action, Action::ExtractTable);
+        assert_eq!(rider.guard, None);
+        assert_eq!(rider.extraction.as_ref(), Some(&x));
+        assert!(rider.scores.extract >= rider.scores.keep + EXTRACT_MARGIN);
+        assert!(
+            rider
+                .evidence
+                .iter()
+                .any(|e| e.contains("code-bag guard does not apply")),
+            "{:?}",
+            rider.evidence
+        );
+    }
+
+    #[test]
+    fn aligned_value_lists_zip_without_a_target() {
+        let group = ["answers.answer_start", "answers.text"];
+        let three = Some(Lengths {
+            p95: 3.0,
+            ..lengths(1, 4).unwrap()
+        });
+        let rows = vec![
+            parallel(value_list(group[0], "INTEGER", three.clone()), &group),
+            parallel(value_list(group[1], "VARCHAR", three), &group),
+        ];
+        let out = propose(&rows, &[key("t", "id", "VARCHAR")], &[]);
+        for d in &out {
+            assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+            assert_eq!(d.guard, None);
+        }
+        let x = out[0].extraction.clone().unwrap();
+        assert_eq!(x.kind, ExtractKind::ZippedArrays);
+        assert_eq!(x.name, "t_answer");
+        assert_eq!(x.target, None);
+        assert_eq!(x.item_column, None);
+        assert_eq!(x.key, vec!["id", "position"]);
+        assert_eq!(out[1].extraction.as_ref(), Some(&x));
+    }
+
+    #[test]
+    fn aligned_singleton_or_tuple_lists_do_not_zip() {
+        let group = ["a", "b"];
+        let kept = |rows: Vec<NestedColumnEvidence>, guard: &str| {
+            for d in propose(&rows, &[], &[]) {
+                assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+                assert_eq!(d.guard, Some(guard));
+                keep_is_largest(&d);
+            }
+        };
+        // Mostly one element a row: no hidden list of records.
+        let one_ish = Some(Lengths {
+            p95: 1.0,
+            ..lengths(1, 2).unwrap()
+        });
+        kept(
+            vec![
+                parallel(value_list("a", "VARCHAR", one_ish.clone()), &group),
+                parallel(value_list("b", "VARCHAR", one_ish), &group),
+            ],
+            "code_bag",
+        );
+        // Pairs of numbers: tuples, guarded before any zipping.
+        kept(
+            vec![
+                parallel(value_list("a", "DOUBLE", lengths(2, 2)), &group),
+                parallel(value_list("b", "DOUBLE", lengths(2, 2)), &group),
+            ],
+            "numeric_tuple",
+        );
+        // Fixed pairs of text are tuples too.
+        kept(
+            vec![
+                parallel(value_list("a", "VARCHAR", lengths(2, 2)), &group),
+                parallel(value_list("b", "VARCHAR", lengths(2, 2)), &group),
+            ],
+            "code_bag",
+        );
     }
 
     #[test]
@@ -1736,8 +1739,14 @@ mod tests {
             + EXTRACT_RECORDS
             + EXTRACT_INNER_ID
             + EXTRACT_MULTIPLE
-            + EXTRACT_VALUE_NAMES;
+            + EXTRACT_VALUE_NAMES
+            + EXTRACT_PARALLEL;
         assert!(every < KEEP_PRIOR + KEEP_GUARD + EXTRACT_MARGIN);
+        // Alignment alone is no table; with more than one element a row it is.
+        const {
+            assert!(EXTRACT_PARALLEL < KEEP_PRIOR + EXTRACT_MARGIN);
+            assert!(EXTRACT_PARALLEL + EXTRACT_MULTIPLE >= KEEP_PRIOR + EXTRACT_MARGIN);
+        }
         // A neatening guard's own weight decides it against keeping.
         for w in [SIMPLIFY_WRAPPER, SIMPLIFY_SINGLETON, SIMPLIFY_KEY_VALUE] {
             assert!(w >= KEEP_PRIOR + SIMPLIFY_MARGIN);

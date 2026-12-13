@@ -294,7 +294,8 @@ fn a_long_list_is_sampled() {
         "CREATE TABLE big AS SELECT range({n}) AS l, 1 AS id;"
     ));
     let row = &rows[0];
-    assert!(row.bounded.is_some());
+    // Sampling a long list is estimation, not a measurement cut short.
+    assert_eq!(row.bounded, None);
     let lengths = row.lengths.as_ref().unwrap();
     assert_eq!(lengths.total_elements, n as i64);
     assert_eq!(lengths.distinct_elements, Some(ELEMENT_SAMPLE as i64));

@@ -31,7 +31,7 @@
 2. **A nested column that is NULL or empty on every sampled row:** it is kept nested with the reason "no populated rows", never extracted, and nothing divides by zero. Tests in Tasks 3 and 4.
 3. **A parent table with no unique key:** children are keyed by a synthetic `parent_row` (the parent's row number, added to the parent view) rather than dropped or joined on a repeating column. Test in Task 6.
 4. **A proposed table's name that a table already has:** the proposal takes a `_2` suffix; it never hides or replaces the explorer's table. Test in Task 6.
-5. **A list with over a million elements in one row, or a struct with over a thousand fields:** measurement stays bounded (`NESTED_MAX_FIELDS`, element sampling) and returns a `KeepNested` decision with the bound as its reason. Test in Task 3.
+5. **A struct with over a thousand fields, or a parent with dozens of sibling lists:** measurement stays bounded (`NESTED_MAX_FIELDS`, `PARALLEL_MAX_SIBLINGS`) and returns a `KeepNested` decision with the bound as its reason; a very long list is measured on a sample of its elements and decided as any other. Test in Task 3.
 
 ## File Structure
 
@@ -239,7 +239,7 @@ Rules the signature does not settle:
 - `parallel_group` compares `len()` row by row among list siblings under one parent path, both non-null.
 - `key_value` is set when a list's element struct has exactly two fields, or two plus fields named `type`/`lang`, and one is named `key`, `name`, `IdType`, `url` or `lang` and the other `value`, `#text` or `text`, case ignored. `key_reuse` is the share of distinct keys seen on more than one row.
 - `discriminator` looks for a sibling scalar column with at most `DISCRIMINATOR_MAX_DISTINCT` values; `explained` is the share of rows where the path's null-or-not equals the majority null-or-not of the row's discriminator value. Set only at or above `DISCRIMINATOR_MIN_EXPLAINED`, and only when the path is null on at least 20% of rows.
-- A struct of more than `NESTED_MAX_FIELDS` fields, or a path whose `total_elements` exceeds `ELEMENT_SAMPLE`, sets `bounded` and samples elements with `USING SAMPLE reservoir(... ROWS) REPEATABLE (42)` under `with_one_thread`.
+- Only a struct of more than `NESTED_MAX_FIELDS` fields, or a parent with more than `PARALLEL_MAX_SIBLINGS` sibling lists, sets `bounded`. A path whose `total_elements` exceeds `ELEMENT_SAMPLE` is not bounded: its elements are sampled with `USING SAMPLE reservoir(... ROWS) REPEATABLE (42)` under `with_one_thread`, and it is decided as any other.
 
 - [ ] **Step 1:** Write `tests/nested_evidence.rs`. Each test builds a session with `Session::from_sql(sql, TypingRequest::Floor)`.
 
