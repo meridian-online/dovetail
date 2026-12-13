@@ -895,8 +895,24 @@ fn the_sample_pass_measures_an_explorers_dataset_on_the_sampled_rows() {
         .find(|r| r.from == "orders_tags" && r.to == "orders")
         .unwrap_or_else(|| panic!("no join from orders_tags: {:?}", m.relationships));
     assert_eq!(join.meta.evidence.orphans, 0, "{:?}", join.meta.evidence);
-    assert!(
-        join.meta.evidence.child_rows < 3 * 50_000,
+    // Exactly the tags of the sampled orders: every row's would be 120,000.
+    let conn = duckdb::Connection::open(&db).unwrap();
+    conn.execute_batch("SET threads = 1").unwrap();
+    let sampled: i64 = conn
+        .query_row(
+            &format!(
+                "SELECT sum(len(tags)) FROM (SELECT rowid, * FROM orders
+                     USING SAMPLE reservoir({} ROWS) REPEATABLE (42))",
+                dovetail_core::evidence::SAMPLE_ROWS
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    assert!(sampled < 120_000, "{sampled}");
+    assert_eq!(
+        join.meta.evidence.child_rows, sampled as u64,
         "{:?}",
         join.meta
     );
@@ -1025,7 +1041,7 @@ fn a_failed_unpicking_models_the_tables_as_they_landed() {
     let (m, warnings) = run_model_with(&req, &fail).unwrap_or_else(|e| panic!("{e}"));
     let failed: Vec<&String> = warnings
         .iter()
-        .filter(|w| w.starts_with("unpicking failed, so the tables are related as they landed: "))
+        .filter(|w| w.starts_with("unpicking failed, so the tables are modelled as they landed: "))
         .collect();
     assert_eq!(failed.len(), 1, "{warnings:?}");
     // The tables as they landed, and the explorer's decisions carried untouched.
@@ -1039,4 +1055,70 @@ fn a_failed_unpicking_models_the_tables_as_they_landed() {
         m.meta.rejected_extractions,
         vec![rejection("orders", "line_items")]
     );
+}
+
+/// An explorer's dataset named `name`, extracted from `from`, reading `source`.
+fn explorer(name: &str, from: &str, source: &str) -> Dataset {
+    let mut d = orders_tags_from(source);
+    d.name = name.to_string();
+    d.meta.extracted_from.as_mut().unwrap().dataset = from.to_string();
+    d
+}
+
+#[test]
+fn an_explorers_dataset_can_read_what_unpicking_made_and_another_explorers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let skus = explorer(
+        "orders_skus",
+        "orders_line_items",
+        "SELECT order_id, sku FROM orders_line_items",
+    );
+    let kept = explorer(
+        "orders_tags_kept",
+        "orders_tags",
+        "SELECT order_id, tag FROM orders_tags WHERE tag IS NOT NULL",
+    );
+    let base = base_with(Vec::new(), vec![orders_tags(), skus, kept]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    let sample_req = ModelRequest {
+        base: Some(base_path.clone()),
+        ..request(&db, Verified::Sample)
+    };
+    let (sample, warnings) = run(&sample_req);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for name in ["orders_skus", "orders_tags_kept"] {
+        assert!(
+            sample.relationships.iter().any(|r| r.from == name),
+            "{name}: {:?}",
+            sample.relationships
+        );
+    }
+
+    // Both full passes: discovering afresh, and verifying the sample proposal.
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    for verify in [None, Some(proposal)] {
+        let (full, warnings) = run(&ModelRequest {
+            verify: verify.clone(),
+            pass: Verified::Full,
+            ..sample_req.clone()
+        });
+        assert!(warnings.is_empty(), "{verify:?}: {warnings:?}");
+        for name in ["orders_skus", "orders_tags_kept"] {
+            let joins: Vec<_> = full
+                .relationships
+                .iter()
+                .filter(|r| r.from == name)
+                .collect();
+            assert!(
+                !joins.is_empty(),
+                "{verify:?} {name}: {:?}",
+                full.relationships
+            );
+            assert!(
+                joins.iter().all(|r| r.meta.warning.is_none()),
+                "{verify:?} {name}: {joins:?}"
+            );
+        }
+    }
 }

@@ -217,7 +217,17 @@ fn discover(
                     }
                 }
             };
-            warnings.extend(run.warnings());
+            // relate's sentence says "related"; this command models.
+            if let Some(why) = &run.abandoned {
+                warnings.push(format!(
+                    "unpicking failed, so the tables are modelled as they landed: {why}"
+                ));
+            }
+            let rest = UnpickRun {
+                abandoned: None,
+                ..run.clone()
+            };
+            warnings.extend(rest.warnings());
             run
         }
         false => Default::default(),
@@ -292,15 +302,52 @@ fn sealed(s: Session) -> Result<Session, EvidenceError> {
 /// can neither add a statement of its own nor be one that is not a query. A
 /// prepared statement is no guard here: the `duckdb` crate runs every statement
 /// before the last when it prepares several.
+///
+/// `view` is qualified as `<catalogue>.<schema>.<name>`. The check runs with that
+/// catalogue and schema in use, so `select`'s unqualified names resolve exactly as
+/// the view's will, and the previous catalogue and schema are put back whether or
+/// not it passes.
 pub(super) fn create_view(s: &Session, view: &str, select: &str) -> Result<(), String> {
-    let literal = select.replace('\'', "''");
-    s.conn()
-        .execute(&format!("SELECT * FROM query('{literal}') LIMIT 0"), [])
+    let conn = s.conn();
+    let mut parts = view.splitn(3, '.');
+    let (catalogue, schema) = match (parts.next(), parts.next(), parts.next()) {
+        (Some(c), Some(sc), Some(_)) => (c, sc),
+        _ => return Err(format!("{view} is not qualified by catalogue and schema")),
+    };
+    let (was_catalogue, was_schema): (String, String) = conn
+        .query_row("SELECT current_database(), current_schema()", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
         .map_err(|e| e.to_string())?;
-    s.conn()
-        .execute(&format!("CREATE OR REPLACE VIEW {view} AS {select}"), [])
+    conn.execute_batch(&format!("USE {catalogue}.{schema}"))
+        .map_err(|e| e.to_string())?;
+    let literal = select.replace('\'', "''");
+    let checked = conn
+        .execute(&format!("SELECT * FROM query('{literal}') LIMIT 0"), [])
+        .map_err(|e| e.to_string());
+    let restored = conn
+        .execute_batch(&format!(
+            "USE {}.{}",
+            quote(&was_catalogue),
+            quote(&was_schema)
+        ))
+        .map_err(|e| e.to_string());
+    checked?;
+    restored?;
+    conn.execute(&format!("CREATE OR REPLACE VIEW {view} AS {select}"), [])
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+/// Whether `text` holds `word` as a whole word: not inside a longer name such as
+/// `parent_rowid`.
+fn has_word(text: &str, word: &str) -> bool {
+    let part = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(at, _)| {
+        let before = text[..at].chars().next_back();
+        let after = text[at + word.len()..].chars().next();
+        !before.is_some_and(part) && !after.is_some_and(part)
+    })
 }
 
 /// Make the analyst's dataset `d` in the session's `src`, as a view of its `source`
@@ -362,7 +409,7 @@ pub(super) fn bind(
     binding: Binding<'_>,
 ) -> Result<Bound, EvidenceError> {
     let text = source.to_lowercase();
-    let wants_rowid = text.contains("rowid");
+    let wants_rowid = has_word(&text, "rowid");
     let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for c in list_columns(s.conn(), "full")? {
         tables.entry(c.table).or_default().push(c.column);
@@ -384,6 +431,9 @@ pub(super) fn bind(
         };
         let body = match in_session {
             Some(t) if !wants_rowid => {
+                if own.is_empty() {
+                    continue;
+                }
                 format!(
                     "SELECT {} FROM {}",
                     own.join(", "),
@@ -391,14 +441,18 @@ pub(super) fn bind(
                 )
             }
             _ => {
+                let mut select = own;
+                if wants_rowid && has_file_rowid(s.conn(), &table)? {
+                    select.insert(0, "rowid".to_string());
+                }
+                // A table of nothing but lineage columns has nothing to read.
+                if select.is_empty() {
+                    continue;
+                }
                 unsampled |= in_session.is_some();
-                let rowid = match wants_rowid && has_file_rowid(s.conn(), &table)? {
-                    true => "rowid, ",
-                    false => "",
-                };
                 format!(
-                    "SELECT {rowid}{} FROM {FULL_PREFIX}{}",
-                    own.join(", "),
+                    "SELECT {} FROM {FULL_PREFIX}{}",
+                    select.join(", "),
                     quote(&table)
                 )
             }
@@ -601,4 +655,18 @@ fn analyst_elements(model: &Model) -> BTreeMap<Identity, String> {
         }
     }
     held
+}
+
+#[cfg(test)]
+mod tests {
+    use super::has_word;
+
+    #[test]
+    fn rowid_is_read_only_as_a_word_of_its_own() {
+        assert!(has_word("select rowid, x from t", "rowid"));
+        assert!(has_word("select t.rowid from t", "rowid"));
+        assert!(!has_word("select parent_rowid from t", "rowid"));
+        assert!(!has_word("select rowids from t", "rowid"));
+        assert!(!has_word("select x from t", "rowid"));
+    }
 }

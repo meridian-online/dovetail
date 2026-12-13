@@ -82,7 +82,7 @@ and date, then open a fresh `[Unreleased]` above it.
 
 ### Changed
 
-- **`ModelRequest` has a new required field, `unpick`** - a program that builds a `dovetail_core::ossie::ModelRequest` must set it: `true` to unpick nested columns as `dovetail model` does, `false` for the tables as they landed.
+- **`ModelRequest` has a new required field, `unpick`** - a program that builds a `dovetail_core::ossie::ModelRequest` must set it: `true` to unpick nested columns as `dovetail model` does, `false` for the tables as they landed. A new `dovetail_core::ossie::run_model_with` runs a model with `UnpickOptions` of the caller's; `run_model` is it with the defaults.
 
 - **DuckDB 2.0.1.** dovetail now builds against DuckDB 2.0.1 (the `duckdb`
   crate at `=1.20001.0`), and the DuckDB extension is built against it too. The
