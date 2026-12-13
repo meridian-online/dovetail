@@ -30,62 +30,9 @@ pub enum NestedType {
     Variant,
 }
 
-/// Words DuckDB writes in double quotes when they name a struct field.
-const QUOTED_NAMES: &[&str] = &[
-    "all",
-    "and",
-    "as",
-    "asc",
-    "between",
-    "by",
-    "case",
-    "cast",
-    "check",
-    "collate",
-    "column",
-    "create",
-    "default",
-    "desc",
-    "distinct",
-    "else",
-    "end",
-    "except",
-    "false",
-    "for",
-    "foreign",
-    "from",
-    "group",
-    "having",
-    "in",
-    "intersect",
-    "into",
-    "is",
-    "join",
-    "key",
-    "left",
-    "like",
-    "limit",
-    "not",
-    "null",
-    "offset",
-    "on",
-    "or",
-    "order",
-    "primary",
-    "references",
-    "right",
-    "select",
-    "table",
-    "then",
-    "to",
-    "true",
-    "union",
-    "unique",
-    "using",
-    "when",
-    "where",
-    "with",
-];
+/// How many type levels deep [`parse_type`] reads before it gives up, so a
+/// hostile string cannot exhaust the stack.
+pub const MAX_TYPE_DEPTH: usize = 64;
 
 /// Parse a DuckDB type string, as `typeof` or `DESCRIBE` prints it.
 pub fn parse_type(duckdb_type: &str) -> Result<NestedType, String> {
@@ -93,6 +40,7 @@ pub fn parse_type(duckdb_type: &str) -> Result<NestedType, String> {
         text: duckdb_type.as_bytes(),
         source: duckdb_type,
         at: 0,
+        depth: 0,
     };
     parser.skip_spaces();
     let ty = parser.parse_type()?;
@@ -112,7 +60,9 @@ impl NestedType {
         !matches!(self, NestedType::Scalar(_))
     }
 
-    /// The type as DuckDB writes it; what [`parse_type`] accepts.
+    /// Valid DuckDB SQL for the type, which [`parse_type`] reads back to the
+    /// same tree. Every struct and union field name is double-quoted, so the
+    /// text is not promised to equal DuckDB's own print byte for byte.
     pub fn to_sql(&self) -> String {
         match self {
             NestedType::Scalar(text) => text.clone(),
@@ -130,31 +80,16 @@ impl NestedType {
 fn fields_sql(fields: &[(String, NestedType)]) -> String {
     fields
         .iter()
-        .map(|(name, ty)| format!("{} {}", field_name_sql(name), ty.to_sql()))
+        .map(|(name, ty)| format!("{} {}", quote(name), ty.to_sql()))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// A field name as DuckDB prints it: bare when it is a lower-case word and not
-/// a keyword, otherwise quoted.
-fn field_name_sql(name: &str) -> String {
-    let mut chars = name.chars();
-    let bare = chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-        && !QUOTED_NAMES.contains(&name);
-    if bare {
-        name.to_string()
-    } else {
-        quote(name)
-    }
 }
 
 struct Parser<'a> {
     text: &'a [u8],
     source: &'a str,
     at: usize,
+    depth: usize,
 }
 
 impl Parser<'_> {
@@ -182,6 +117,19 @@ impl Parser<'_> {
 
     /// A base type followed by any number of `[]` and `[n]` suffixes.
     fn parse_type(&mut self) -> Result<NestedType, String> {
+        if self.depth >= MAX_TYPE_DEPTH {
+            return Err(format!(
+                "type nests deeper than {MAX_TYPE_DEPTH} levels in {:?}",
+                self.source
+            ));
+        }
+        self.depth += 1;
+        let parsed = self.parse_suffixed();
+        self.depth -= 1;
+        parsed
+    }
+
+    fn parse_suffixed(&mut self) -> Result<NestedType, String> {
         let mut ty = self.parse_base()?;
         while self.peek() == Some(b'[') {
             self.at += 1;
@@ -476,8 +424,39 @@ mod tests {
     #[test]
     fn round_trips() {
         for printed in PRINTED {
-            assert_eq!(&parse_type(printed).unwrap().to_sql(), printed);
+            let tree = parse_type(printed).unwrap();
+            assert_eq!(parse_type(&tree.to_sql()).unwrap(), tree, "{printed}");
         }
+    }
+
+    #[test]
+    fn malformed_types_are_errors() {
+        for bad in [
+            "",
+            "STRUCT()",
+            "VARCHAR)",
+            "INT[]]",
+            "STRUCT(\"a VARCHAR)",
+            "MAP(VARCHAR)",
+            "X[99999999999999999999]",
+            "DECIMAL(1,2",
+        ] {
+            assert!(parse_type(bad).is_err(), "{bad:?} should not parse");
+        }
+    }
+
+    #[test]
+    fn nesting_beyond_the_depth_cap_is_an_error() {
+        let nest = |levels: usize| {
+            format!(
+                "{}INTEGER{}",
+                "STRUCT(a ".repeat(levels),
+                ")".repeat(levels)
+            )
+        };
+        assert!(parse_type(&nest(MAX_TYPE_DEPTH - 1)).is_ok());
+        assert!(parse_type(&nest(MAX_TYPE_DEPTH + 1)).is_err());
+        assert!(parse_type(&nest(100_000)).is_err());
     }
 
     #[test]
@@ -518,13 +497,21 @@ mod tests {
             "{'a': {'b': [1, 2]}, 'c': MAP {'x': 1}}",
             "[[1, 2], [3]]",
             "'{}'::JSON",
+            "{'name': 1, 'value': 2, 'type': 3, 'time': 4, 'position': 5, 'window': 6, 'only': 7}",
+            "{'ABC': 1, 'café': 2, 'ünï': [{'x': 1}]}",
         ];
         for expr in exprs {
             let printed: String = con
                 .query_row(&format!("SELECT typeof({expr})"), [], |row| row.get(0))
                 .unwrap();
             let ty = parse_type(&printed).unwrap_or_else(|e| panic!("{printed}: {e}"));
-            assert_eq!(ty.to_sql(), printed, "round trip of {expr}");
+            let sql = ty.to_sql();
+            let again: String = con
+                .query_row(&format!("SELECT typeof(CAST(NULL AS {sql}))"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(parse_type(&again).unwrap(), ty, "round trip of {expr}");
         }
     }
 }
