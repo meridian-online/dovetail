@@ -348,6 +348,50 @@ fn a_one_row_envelope_becomes_its_rows() {
 }
 
 #[test]
+fn an_element_field_named_header_gives_way_to_the_header() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE t AS SELECT 'v1' AS version,
+             list_transform(range(40), lambda i: {'header': 'h' || i, 'n': i}) AS items;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "t", "items");
+    assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("t")), ["header_2", "n", HEADER_COLUMN]);
+    assert_same(
+        conn,
+        &format!("SELECT header_2, n, header.version FROM {}", src("t")),
+        "SELECT 'h' || i, i, 'v1' FROM range(40) r(i)",
+    );
+}
+
+#[test]
+fn a_small_parent_of_two_rows_is_not_an_envelope() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE teams AS SELECT CAST(i AS INTEGER) AS team_id,
+             list_transform(range(30), lambda j: {
+                 'name': 'p' || i || '_' || j, 'shirt': j, 'role': 'r' || (j % 4)})
+                 AS players
+         FROM range(2) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "teams", "players");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    assert_ne!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("teams")), ["team_id"]);
+    assert_eq!(count(conn, &format!("SELECT * FROM {}", src("teams"))), 2);
+    assert_eq!(
+        count(conn, &format!("SELECT * FROM {}", src("teams_players"))),
+        60
+    );
+}
+
+#[test]
 fn a_map_of_lists_envelope_unpacks_both_levels() {
     let mut s = Session::from_sql(
         "CREATE TABLE f AS SELECT DATE '2024-05-01' AS generated_at,

@@ -12,8 +12,8 @@ use crate::unpick::{
 };
 use crate::unpick_sql::{Template, VALUE_COLUMN};
 
-/// The envelope path of each table that has one: a table of 1 to
-/// [`ENVELOPE_MAX_ROWS`] rows with exactly one outermost path holding at
+/// The envelope path of each table that has one: a table of exactly
+/// [`ENVELOPE_MAX_ROWS`] row with exactly one outermost path holding at
 /// least [`ENVELOPE_MIN_RATIO`] times its rows in elements: a list, a map, or
 /// a struct whose field names are values, reached through struct fields. A
 /// path the explorer rejected is none.

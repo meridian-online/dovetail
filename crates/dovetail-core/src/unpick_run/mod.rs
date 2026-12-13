@@ -48,8 +48,9 @@ use crate::unpick_sql::{
 /// How many times [`apply`] measures and rewrites: the first round over every
 /// table, each later one over the tables the one before made.
 pub const UNPICK_ROUNDS: usize = 2;
-/// The most rows a table may have and still be an envelope.
-pub const ENVELOPE_MAX_ROWS: i64 = 3;
+/// The rows an envelope has: one. A table of a few rows holding long lists
+/// is a small parent (three teams of twenty players), not an envelope.
+pub const ENVELOPE_MAX_ROWS: i64 = 1;
 /// How many times as many elements as its table has rows an envelope's path
 /// must hold.
 pub const ENVELOPE_MIN_RATIO: i64 = 20;
@@ -183,7 +184,8 @@ fn rounds(
             break;
         }
         all.extend(evidence.iter().cloned());
-        scope = Some(one_round(s, opts, &keys, &evidence, &mut made)?);
+        let first = scope.is_none();
+        scope = Some(one_round(s, opts, &keys, &evidence, first, &mut made)?);
     }
     let mut run = made.run;
     run.derived = made.derived.into_values().collect();
@@ -234,6 +236,7 @@ fn one_round(
     opts: &UnpickOptions,
     keys: &[TableKey],
     evidence: &[NestedColumnEvidence],
+    first_round: bool,
     made: &mut Made,
 ) -> Result<BTreeSet<String>, EvidenceError> {
     let columns = table_columns(s)?;
@@ -245,9 +248,18 @@ fn one_round(
         .collect();
 
     // Envelopes replace their whole table, so nothing else of it is proposed.
+    // Only the explorer's own tables are envelopes, so only in the first
+    // round: a table unpicking made with one row is a child like any other.
     let mut decisions = Vec::new();
     let mut envelopes: BTreeMap<String, Template> = BTreeMap::new();
-    for (table, row) in envelope_paths(evidence, &rejected) {
+    let found = match first_round {
+        true => envelope_paths(evidence, &rejected),
+        false => Vec::new(),
+    };
+    for (table, row) in found {
+        if s.is_derived(&table) {
+            continue;
+        }
         let Some(cols) = columns.get(&table) else {
             continue;
         };
@@ -760,6 +772,48 @@ mod tests {
         .unwrap();
         assert!(s.is_derived("t"));
         assert_eq!(rows_of(&s, "SELECT x FROM src.main.t"), ["a"]);
+    }
+
+    #[test]
+    fn a_made_table_of_one_row_is_not_an_envelope() {
+        use crate::finetype_ext::TypingRequest;
+        // A table unpicking made, of one row holding a long list: as an
+        // explorer's table it would be an envelope.
+        let mut s = Session::from_sql(
+            "CREATE TABLE base AS SELECT i AS id,
+                 list_transform(range(40), lambda j: {'n': j, 'm': 'x' || j, 'k': j % 3}) AS items
+             FROM range(2) r(i);",
+            TypingRequest::Floor,
+        )
+        .unwrap();
+        s.rewrite(|s| {
+            s.define_derived(
+                "made",
+                &Template {
+                    text: "SELECT * FROM {{base}} WHERE id = 0".into(),
+                },
+            )
+        })
+        .unwrap();
+        // The explorer's own table stays as it is, so the made one reads it.
+        let opts = UnpickOptions {
+            rejected: vec![("base".into(), "items".into())],
+        };
+        let run = apply(&mut s, &opts).unwrap();
+        assert!(
+            run.decisions
+                .iter()
+                .filter_map(|d| d.extraction.as_ref())
+                .all(|x| x.kind != ExtractKind::Envelope),
+            "{:#?}",
+            run.decisions
+        );
+        assert!(!rows_of(
+            &s,
+            "SELECT column_name FROM information_schema.columns \
+             WHERE table_catalog = 'src' AND table_name = 'made'"
+        )
+        .contains(&HEADER_COLUMN.to_string()));
     }
 
     #[test]
