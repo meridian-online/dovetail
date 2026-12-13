@@ -27,6 +27,7 @@ use crate::evidence::{
 use crate::finetype_ext::{TypingRequest, TypingSource};
 use crate::relate::{self, singularise, ColumnRef, Edge, EdgeStatus, RelateRun};
 pub use crate::role_key::{CombinationKind, Role};
+use crate::unpick_run::{apply, has_nested, UnpickOptions, UnpickRun};
 
 // --- Thresholds --------------------------------------------------------------
 
@@ -768,6 +769,9 @@ pub struct RoleModel {
     pub carried_keys: Vec<CarriedKey>,
     /// The edges measured with the combinations in their parts' place.
     pub edges: Vec<Edge>,
+    /// What unpicking decided and made before the run, when it ran; empty
+    /// otherwise.
+    pub unpick: UnpickRun,
 }
 
 /// The first stage of a run: the session's columns measured and typed, the
@@ -817,18 +821,39 @@ pub fn run_roles(s: &Session, parts: PartsRun) -> Result<RoleModel, EvidenceErro
         combinations: combined.combinations,
         carried_keys: combined.carried,
         edges: combined.edges,
+        unpick: UnpickRun::default(),
     })
 }
 
-/// [`run_parts`], then [`run_roles`].
+/// [`run_parts`], then [`run_roles`]. `unpick` is left empty: a caller that
+/// unpicks runs [`crate::unpick_run::apply`] first and sets it.
 pub fn run_session(s: &Session) -> Result<RoleModel, EvidenceError> {
     run_roles(s, run_parts(s)?)
 }
 
-/// Attach the DuckDB at `path` read-only under `typing` and [`run_session`]
-/// over it.
+/// [`run_path_with`], unpicking.
 pub fn run_path(path: &Path, typing: TypingRequest) -> Result<RoleModel, EvidenceError> {
-    run_session(&Session::attach(path, typing)?)
+    run_path_with(path, typing, true)
+}
+
+/// Attach the DuckDB at `path` read-only under `typing` and [`run_session`]
+/// over it, unpicking first unless `unpick` is false. A database with no
+/// nested column runs exactly as it would without unpicking: its file stays
+/// attached as `src` itself.
+pub fn run_path_with(
+    path: &Path,
+    typing: TypingRequest,
+    unpick: bool,
+) -> Result<RoleModel, EvidenceError> {
+    let s = Session::attach(path, typing)?;
+    if !unpick || !has_nested(&s)? {
+        return run_session(&s);
+    }
+    let mut s = s.into_unpicked()?;
+    let run = apply(&mut s, &UnpickOptions::default())?;
+    let mut model = run_session(&s)?;
+    model.unpick = run;
+    Ok(model)
 }
 
 impl RoleModel {

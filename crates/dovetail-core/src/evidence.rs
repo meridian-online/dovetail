@@ -142,9 +142,41 @@ pub enum EvidenceError {
     Session(String),
 }
 
+/// How a session's queries name the relations unpicking moved aside: the
+/// relation a rewritten table was read from before, which its new view and
+/// its children read. A schema of `src` other than `main`, so nothing lists
+/// it as a table, and in `src` so one transaction holds the whole rewrite.
+pub(crate) const BASE_SCHEMA: &str = "src.unpick_base";
+
+/// How a session with full relations names a derived relation's view over
+/// the full data.
+pub(crate) const DERIVED_FULL_SCHEMA: &str = "src.unpick_full";
+
+/// What a session has derived in `src`: kept apart so a failed rewrite can
+/// put it back as it was.
+#[derive(Debug, Clone, Default)]
+struct Derivations {
+    /// The query behind each view of `src.main` the session made, by name.
+    view_sources: BTreeMap<String, String>,
+    /// Where each relation moved aside is read from now, by its name.
+    bases: BTreeMap<String, String>,
+    /// Its full data, for a session with full relations.
+    base_full: BTreeMap<String, String>,
+    /// The names taken in [`BASE_SCHEMA`].
+    base_names: BTreeSet<String>,
+    /// The relations of `src.main` [`Session::define_derived`] made.
+    derived: BTreeSet<String>,
+    /// The query behind each derived relation's view over the full data.
+    full_sources: BTreeMap<String, String>,
+}
+
 /// An in-memory DuckDB with the analyst's database attached as `src`.
 pub struct Session {
     conn: Connection,
+    /// Whether `src` is the attached file itself, which nothing may be
+    /// derived beside.
+    src_is_file: bool,
+    derivations: Derivations,
     /// Which typing labels this session's columns.
     pub typing: TypingSource,
     /// The attached database's path, or `:memory:` for one built in memory.
@@ -188,7 +220,48 @@ impl Session {
             "ATTACH '{}' AS src (READ_ONLY)",
             path.replace('\'', "''")
         ))?;
-        Ok(Self::with_typing(conn, typing, path))
+        let mut session = Self::with_typing(conn, typing, path);
+        session.src_is_file = true;
+        Ok(session)
+    }
+
+    /// As [`Session::attach`], but `src` is an in-memory catalogue of one view
+    /// per table of the file, which is attached read-only as `"full"`, so
+    /// views can be added beside them.
+    pub fn attach_unpicked(
+        db_path: &Path,
+        typing: TypingRequest,
+    ) -> Result<Session, EvidenceError> {
+        Session::attach(db_path, typing)?.into_unpicked()
+    }
+
+    /// This session, its file attached as `"full"` and `src` made an
+    /// in-memory catalogue of one view per table and view of the file's
+    /// `main` schema, each selecting all of it. Typing already loaded stays.
+    /// A session whose `src` is not the file is returned as it is.
+    pub(crate) fn into_unpicked(mut self) -> Result<Session, EvidenceError> {
+        if !self.src_is_file {
+            return Ok(self);
+        }
+        let mut names: Vec<String> = list_columns(&self.conn, "src")?
+            .into_iter()
+            .map(|c| c.table)
+            .collect();
+        names.dedup();
+        self.conn.execute_batch(&format!(
+            "DETACH src; ATTACH '{}' AS \"full\" (READ_ONLY); ATTACH ':memory:' AS src;",
+            self.source.replace('\'', "''")
+        ))?;
+        for name in names {
+            let select = format!("SELECT * FROM {FULL_PREFIX}{}", quote(&name));
+            self.conn.execute_batch(&format!(
+                "CREATE VIEW {SESSION_PREFIX}{} AS {select}",
+                quote(&name)
+            ))?;
+            self.derivations.view_sources.insert(name, select);
+        }
+        self.src_is_file = false;
+        Ok(self)
     }
 
     /// Build `src` in memory by running `build_sql` inside it.
@@ -232,6 +305,7 @@ impl Session {
         let full = list_columns(&conn, "full")?;
         let mut full_relations = BTreeMap::new();
         let mut full_rows = BTreeMap::new();
+        let mut view_sources = BTreeMap::new();
         for t in tables {
             let present: Vec<String> = full
                 .iter()
@@ -258,7 +332,10 @@ impl Session {
                     })?
                 }
                 Some(_) => conn.execute_batch(&format!("CREATE TABLE {target} AS {select}"))?,
-                None => conn.execute_batch(&format!("CREATE VIEW {target} AS {select}"))?,
+                None => {
+                    conn.execute_batch(&format!("CREATE VIEW {target} AS {select}"))?;
+                    view_sources.insert(t.name.clone(), select);
+                }
             }
             full_relations.insert(t.name.clone(), from);
             full_rows.insert(t.name.clone(), rows);
@@ -267,6 +344,8 @@ impl Session {
             SessionTyping::Request(request) => Self::with_typing(conn, request, path),
             SessionTyping::Packages => Session {
                 conn,
+                src_is_file: false,
+                derivations: Derivations::default(),
                 typing: TypingSource::Packages,
                 source: path.to_string(),
                 known_labels: BTreeMap::new(),
@@ -290,6 +369,7 @@ impl Session {
         session.full_relations = full_relations;
         session.full_rows = full_rows;
         session.sample = sample;
+        session.derivations.view_sources = view_sources;
         Ok(session)
     }
 
@@ -333,6 +413,8 @@ impl Session {
         let typing = finetype_ext::load(&conn, typing);
         Session {
             conn,
+            src_is_file: false,
+            derivations: Derivations::default(),
             typing,
             source: source.to_string(),
             known_labels: BTreeMap::new(),
@@ -340,6 +422,193 @@ impl Session {
             full_rows: BTreeMap::new(),
             sample: None,
         }
+    }
+}
+
+impl Session {
+    /// Whether the `src` relation `name` is one unpicking derived: a table
+    /// it proposed or a parent it rewrote (see [`crate::unpick_run::apply`]).
+    pub fn is_derived(&self, name: &str) -> bool {
+        self.derivations.derived.contains(name)
+    }
+
+    fn refuse_file(&self) -> Result<(), EvidenceError> {
+        if self.src_is_file {
+            return Err(EvidenceError::Session(format!(
+                "{} is attached as src itself, so nothing can be derived beside its tables; \
+                 attach it with Session::attach_unpicked",
+                self.source
+            )));
+        }
+        Ok(())
+    }
+
+    /// Run `body` as one transaction over `src`: when it fails, every
+    /// relation it made or moved is put back and the session's record of
+    /// them restored, so `src` is never left half rewritten. `body` must not
+    /// write outside `src`, since one transaction writes one database, and
+    /// must not run a statement expected to fail, since DuckDB then aborts
+    /// the transaction.
+    pub(crate) fn rewrite<T>(
+        &mut self,
+        body: impl FnOnce(&mut Session) -> Result<T, EvidenceError>,
+    ) -> Result<T, EvidenceError> {
+        self.refuse_file()?;
+        let saved = (
+            self.derivations.clone(),
+            self.full_relations.clone(),
+            self.full_rows.clone(),
+        );
+        self.conn.execute_batch("BEGIN TRANSACTION")?;
+        let result = body(self).and_then(|v| {
+            self.conn.execute_batch("COMMIT")?;
+            Ok(v)
+        });
+        if result.is_err() {
+            // A failed COMMIT has already ended the transaction; ROLLBACK
+            // then has nothing to undo and its error says only that.
+            let _ = self.conn.execute_batch("ROLLBACK");
+            (self.derivations, self.full_relations, self.full_rows) = saved;
+        }
+        result
+    }
+
+    /// Move the `src` relation `name` aside into [`BASE_SCHEMA`], so a view
+    /// of that name can read it: a view the session made is recreated there
+    /// from its query, any other relation copied as a table, and the original
+    /// dropped. With `numbered` (a template over `name`, as
+    /// [`crate::unpick_sql::numbered_sql`] gives) the copy is that query's
+    /// rows instead, held once so every reader sees one numbering; its full
+    /// data, for a session with full relations, is the same query over the
+    /// full relation, numbered afresh by each reader.
+    pub(crate) fn move_to_base(
+        &mut self,
+        name: &str,
+        numbered: Option<&crate::unpick_sql::Template>,
+    ) -> Result<(), EvidenceError> {
+        self.refuse_file()?;
+        let current = format!("{SESSION_PREFIX}{}", quote(name));
+        let is_view: bool = self.conn.query_row(
+            "SELECT count(*) > 0 FROM duckdb_views() \
+             WHERE database_name = 'src' AND schema_name = 'main' AND view_name = ?",
+            [name],
+            |r| r.get(0),
+        )?;
+        let mut base_name = name.to_string();
+        let mut n = 2;
+        while self
+            .derivations
+            .base_names
+            .contains(&base_name.to_lowercase())
+        {
+            base_name = format!("{name}_{n}");
+            n += 1;
+        }
+        let base = format!("{BASE_SCHEMA}.{}", quote(&base_name));
+        let source = self.derivations.view_sources.get(name).cloned();
+        let create = match (numbered, &source) {
+            (Some(t), _) => format!("CREATE TABLE {base} AS {}", t.render(&|_| current.clone())),
+            (None, Some(select)) if is_view => format!("CREATE VIEW {base} AS {select}"),
+            (None, _) => format!("CREATE TABLE {base} AS SELECT * FROM {current}"),
+        };
+        let drop = if is_view { "DROP VIEW" } else { "DROP TABLE" };
+        self.conn.execute_batch(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {BASE_SCHEMA}; {create}; {drop} {current};"
+        ))?;
+        self.derivations.base_names.insert(base_name.to_lowercase());
+        self.derivations.view_sources.remove(name);
+        self.derivations.bases.insert(name.to_string(), base);
+        // A derived relation's full view is replaced with the new one, so what
+        // moves aside is its query.
+        let full = match self.derivations.full_sources.get(name) {
+            Some(select) => Some(format!("({select})")),
+            None => self.full_relations.get(name).cloned(),
+        };
+        if let Some(full) = full {
+            let full = match numbered {
+                Some(t) => format!("({})", t.render(&|_| full.clone())),
+                None => full,
+            };
+            self.derivations.base_full.insert(name.to_string(), full);
+        }
+        Ok(())
+    }
+
+    /// Replace or add the `src` relation `name` with the query `sql` renders
+    /// to: once over the session's own relations, and for a session with full
+    /// relations once over those, which becomes `name`'s full relation and full
+    /// row count. Refuses a session whose `src` is the attached file.
+    ///
+    /// A name in `sql` reads the relation [`Session::move_to_base`] moved
+    /// aside under that name when there is one, else the `src` relation of
+    /// that name. A table of `src` named `name` is refused rather than
+    /// replaced: it must be moved aside first.
+    pub(crate) fn define_derived(
+        &mut self,
+        name: &str,
+        sql: &crate::unpick_sql::Template,
+    ) -> Result<(), EvidenceError> {
+        self.refuse_file()?;
+        let is_table: bool = self.conn.query_row(
+            "SELECT count(*) > 0 FROM duckdb_tables() \
+             WHERE database_name = 'src' AND schema_name = 'main' AND table_name = ?",
+            [name],
+            |r| r.get(0),
+        )?;
+        if is_table {
+            return Err(EvidenceError::Session(format!(
+                "{name} is a table of src; move it aside before deriving a view of that name"
+            )));
+        }
+        let bases = &self.derivations.bases;
+        let select = sql.render(&|t| {
+            bases
+                .get(t)
+                .cloned()
+                .unwrap_or_else(|| format!("{SESSION_PREFIX}{}", quote(t)))
+        });
+        self.conn.execute_batch(&format!(
+            "CREATE OR REPLACE VIEW {SESSION_PREFIX}{} AS {select}",
+            quote(name)
+        ))?;
+        self.derivations
+            .view_sources
+            .insert(name.to_string(), select);
+        self.derivations.derived.insert(name.to_string());
+        if self.full_relations.is_empty() {
+            return Ok(());
+        }
+        let mut full = BTreeMap::new();
+        for t in sql.tables() {
+            let relation = self
+                .derivations
+                .base_full
+                .get(&t)
+                .or_else(|| self.full_relations.get(&t))
+                .ok_or_else(|| {
+                    EvidenceError::Session(format!(
+                        "{name} reads {t}, which has no full relation in this session"
+                    ))
+                })?;
+            full.insert(t, relation.clone());
+        }
+        let full_select = sql.render(&|t| full[t].clone());
+        let relation = format!("{DERIVED_FULL_SCHEMA}.{}", quote(name));
+        self.conn.execute_batch(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {DERIVED_FULL_SCHEMA}; \
+             CREATE OR REPLACE VIEW {relation} AS {full_select}"
+        ))?;
+        let rows: i64 =
+            self.conn
+                .query_row(&format!("SELECT count(*) FROM {relation}"), [], |r| {
+                    r.get(0)
+                })?;
+        self.full_relations.insert(name.to_string(), relation);
+        self.full_rows.insert(name.to_string(), rows);
+        self.derivations
+            .full_sources
+            .insert(name.to_string(), full_select);
+        Ok(())
     }
 }
 

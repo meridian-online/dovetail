@@ -1,0 +1,697 @@
+//! Unpicking applied to a session: the nested orders fixture rewritten into
+//! its answer with no hand-written decisions, envelopes, keyless parents,
+//! taken names, rejections, a second round, a sampled session, and the
+//! derived SQL run against the file alone.
+
+mod common;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use duckdb::Connection;
+
+use dovetail_core::evidence::{Session, SessionTyping};
+use dovetail_core::finetype_ext::{nested_support, TypingRequest, TypingSource};
+use dovetail_core::nested_type::{parse_type, NestedType};
+use dovetail_core::packages::SourceTable;
+use dovetail_core::relate::EdgeStatus;
+use dovetail_core::role_key::Role;
+use dovetail_core::roles::{run_path_with, run_session};
+use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
+use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, HEADER_COLUMN};
+
+fn quote(ident: &str) -> String {
+    format!("\"{}\"", ident.replace('"', "\"\""))
+}
+
+fn fixture(file: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/role-fixtures/nested-orders")
+        .join(file);
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// A DuckDB file in `dir` named `name`, built by `sql`.
+fn file_db(dir: &Path, name: &str, sql: &str) -> PathBuf {
+    let path = dir.join(name);
+    let conn = Connection::open(&path).unwrap();
+    conn.execute_batch(sql)
+        .unwrap_or_else(|e| panic!("{sql}\n{e}"));
+    path
+}
+
+fn count(conn: &Connection, sql: &str) -> i64 {
+    conn.query_row(&format!("SELECT count(*) FROM ({sql})"), [], |r| r.get(0))
+        .unwrap_or_else(|e| panic!("{sql}\n{e}"))
+}
+
+/// The column names and types of `relation`, in order.
+fn described(conn: &Connection, relation: &str) -> Vec<(String, String)> {
+    let mut stmt = conn
+        .prepare(&format!("DESCRIBE SELECT * FROM {relation}"))
+        .unwrap_or_else(|e| panic!("{relation}\n{e}"));
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+fn names(conn: &Connection, relation: &str) -> Vec<String> {
+    described(conn, relation)
+        .into_iter()
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// `got` and `want` hold the same rows, as many of each.
+fn assert_same(conn: &Connection, got: &str, want: &str) {
+    for (a, b) in [(got, want), (want, got)] {
+        let extra = count(conn, &format!("({a}) EXCEPT ALL ({b})"));
+        assert_eq!(extra, 0, "rows of\n{a}\nnot in\n{b}");
+    }
+    assert_eq!(count(conn, got), count(conn, want), "row counts\n{got}");
+}
+
+/// The relations of the session's `src.main`, sorted.
+fn src_tables(s: &Session) -> Vec<String> {
+    let mut stmt = s
+        .conn()
+        .prepare(
+            "SELECT DISTINCT table_name FROM information_schema.columns
+             WHERE table_catalog = 'src' AND table_schema = 'main' ORDER BY 1",
+        )
+        .unwrap();
+    let rows = stmt.query_map([], |r| r.get(0)).unwrap();
+    rows.collect::<Result<_, _>>().unwrap()
+}
+
+fn src(table: &str) -> String {
+    format!("src.main.{}", quote(table))
+}
+
+fn decision<'a>(
+    run: &'a UnpickRun,
+    table: &str,
+    path: &str,
+) -> &'a dovetail_core::unpick::Decision {
+    run.decisions
+        .iter()
+        .find(|d| d.table == table && d.column_path == path)
+        .unwrap_or_else(|| panic!("no decision for {table}.{path}: {:?}", run.decisions))
+}
+
+/// The orders fixture written to a file, attached for unpicking.
+fn orders_session(dir: &Path, extra: &str) -> (Session, PathBuf) {
+    let path = file_db(
+        dir,
+        "orders.duckdb",
+        &format!("{}\n{extra}", fixture("build.sql")),
+    );
+    (
+        Session::attach_unpicked(&path, TypingRequest::Floor).unwrap(),
+        path,
+    )
+}
+
+#[test]
+fn the_orders_fixture_unpicks_into_its_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = orders_session(dir.path(), "");
+    let answer = file_db(
+        dir.path(),
+        "answer.duckdb",
+        &format!("{}\n{}", fixture("build.sql"), fixture("answer.sql")),
+    );
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let model = run_session(&s).unwrap();
+
+    assert_eq!(
+        src_tables(&s),
+        [
+            "customers",
+            "orders",
+            "orders_line_items",
+            "orders_related_skus",
+            "products"
+        ]
+    );
+    let derived: Vec<&str> = run.derived.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(
+        derived,
+        ["orders", "orders_line_items", "orders_related_skus"]
+    );
+    assert!(s.is_derived("orders_line_items") && !s.is_derived("customers"));
+
+    // The parent: two lists gone, three columns neatened, two kept as loaded.
+    let conn = s.conn();
+    let orders = described(conn, &src("orders"));
+    let loaded = described(conn, "\"full\".main.orders");
+    let type_of = |cols: &[(String, String)], name: &str| {
+        cols.iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, t)| t.clone())
+            .unwrap_or_else(|| panic!("no column {name} in {cols:?}"))
+    };
+    let column_names: Vec<&str> = orders.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        column_names,
+        [
+            "order_id",
+            "customer_id",
+            "placed_at",
+            "shipping_address",
+            "tags",
+            "attributes",
+            "billing_contacts",
+            "note"
+        ]
+    );
+    match parse_type(&type_of(&orders, "attributes")).unwrap() {
+        NestedType::Struct(fields) => {
+            let keys: BTreeSet<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+            assert_eq!(
+                keys,
+                BTreeSet::from(["channel", "colour", "gift", "promo", "size", "source"])
+            );
+        }
+        other => panic!("attributes is {other:?}"),
+    }
+    assert!(matches!(
+        parse_type(&type_of(&orders, "billing_contacts")).unwrap(),
+        NestedType::Struct(_)
+    ));
+    assert_eq!(type_of(&orders, "note"), "VARCHAR");
+    for kept in ["shipping_address", "tags"] {
+        assert_eq!(type_of(&orders, kept), type_of(&loaded, kept), "{kept}");
+    }
+
+    // Every derived table holds the answer's rows.
+    conn.execute_batch(&format!(
+        "ATTACH '{}' AS answer (READ_ONLY)",
+        answer.display()
+    ))
+    .unwrap();
+    for table in ["orders_line_items", "orders_related_skus"] {
+        assert_eq!(
+            names(conn, &src(table)),
+            names(conn, &format!("answer.main.{table}")),
+            "{table}"
+        );
+        assert_same(
+            conn,
+            &format!("SELECT * FROM {}", src(table)),
+            &format!("SELECT * FROM answer.main.{table}"),
+        );
+    }
+    assert_eq!(
+        count(conn, &format!("SELECT * FROM {}", src("orders_line_items"))),
+        626
+    );
+    // The repacked struct's fields are sorted and the answer's are not, so
+    // orders is compared field by field.
+    let flat = "SELECT order_id, customer_id, placed_at, shipping_address, tags,
+                       attributes.colour, attributes.size, attributes.gift, attributes.channel,
+                       attributes.promo, attributes.source, billing_contacts, note FROM ";
+    assert_same(
+        conn,
+        &format!("{flat} {}", src("orders")),
+        &format!("{flat} answer.main.orders"),
+    );
+
+    // Roles and joins run over the result unchanged.
+    // Roles run over the result unchanged. The answer key calls both tables
+    // bridges; the existing scorer calls them entities: a table keyed by its
+    // pointer and a position, with attributes, scores as an entity, and relate
+    // does not join related_sku to products.sku (their names are too far
+    // apart and the floor types neither). Pinned, with each table's key, so a
+    // change to either stage shows here.
+    for (table, key, role) in [
+        ("orders_line_items", ["order_id", "position"], Role::Entity),
+        (
+            "orders_related_skus",
+            ["order_id", "related_sku"],
+            Role::Entity,
+        ),
+    ] {
+        let call = model
+            .tables
+            .iter()
+            .find(|t| t.table == table)
+            .unwrap_or_else(|| panic!("no role for {table}"));
+        assert_eq!(call.primary_key, key, "{table}");
+        assert_eq!(call.role, role, "{table}: {:?}", call.evidence);
+    }
+    let accepted: BTreeSet<(String, String, String, String)> = model
+        .edges
+        .iter()
+        .filter(|e| e.status == EdgeStatus::Accepted)
+        .map(|e| {
+            (
+                e.child.table.clone(),
+                e.child.column.clone(),
+                e.parent.table.clone(),
+                e.parent.column.clone(),
+            )
+        })
+        .collect();
+    for (ct, cc, pt, pc) in [
+        ("orders_line_items", "sku", "products", "sku"),
+        ("orders_line_items", "order_id", "orders", "order_id"),
+    ] {
+        assert!(
+            accepted.contains(&(ct.into(), cc.into(), pt.into(), pc.into())),
+            "{ct}.{cc} -> {pt}.{pc} not accepted among {accepted:?}"
+        );
+    }
+    // Kept and neatened columns have their text leaves typed by the floor.
+    assert_eq!(run.typing, "floor");
+    let emails = run
+        .nested_types
+        .get(&("orders".to_string(), "billing_contacts".to_string()))
+        .unwrap_or_else(|| panic!("{:?}", run.nested_types));
+    assert_eq!(
+        emails.get("email").map(String::as_str),
+        Some("identity.person.email")
+    );
+    assert!(run.nested_types.keys().all(|(t, c)| t == "orders"
+        && ["shipping_address", "tags", "attributes", "billing_contacts"].contains(&c.as_str())));
+    // The evidence of the run is in the session.
+    let rows: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM memory.main.nested_evidence",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 7);
+}
+
+/// The retail fixture, flat, as a file.
+fn retail_db(dir: &Path) -> PathBuf {
+    file_db(dir, "retail.duckdb", &common::retail_build_sql())
+}
+
+#[test]
+fn a_flat_database_is_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = retail_db(dir.path());
+    let mut s = Session::attach_unpicked(&path, TypingRequest::Floor).unwrap();
+    let before = src_tables(&s);
+    assert_eq!(
+        apply(&mut s, &UnpickOptions::default()).unwrap(),
+        UnpickRun::default()
+    );
+    assert_eq!(src_tables(&s), before);
+    assert!(before.iter().all(|t| !s.is_derived(t)));
+
+    let with = run_path_with(&path, TypingRequest::Floor, true).unwrap();
+    let without = run_path_with(&path, TypingRequest::Floor, false).unwrap();
+    assert_eq!(with.unpick, UnpickRun::default());
+    assert_eq!(with.render_summary(), without.render_summary());
+    assert_eq!(
+        serde_json::to_string(&with.relate.descriptor).unwrap(),
+        serde_json::to_string(&without.relate.descriptor).unwrap()
+    );
+    assert!(with.render_summary().lines().count() > 10);
+}
+
+#[test]
+fn a_one_row_envelope_becomes_its_rows() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE t AS SELECT
+             CAST({'total': 60} AS STRUCT(total INTEGER)) AS meta,
+             CAST(list_transform(range(60), lambda i: {'id': i, 'name': 'n' || i})
+                  AS STRUCT(id INTEGER, name VARCHAR)[]) AS results;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "t", "results");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
+    assert_eq!(decision(&run, "t", "meta").action, Action::KeepNested);
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("t")), ["id", "name", HEADER_COLUMN]);
+    assert_eq!(count(conn, &format!("SELECT * FROM {}", src("t"))), 60);
+    assert_same(
+        conn,
+        &format!("SELECT id, name, header.meta.total FROM {}", src("t")),
+        "SELECT CAST(i AS INTEGER), 'n' || i, 60 FROM range(60) r(i)",
+    );
+    assert_eq!(src_tables(&s), ["t"]);
+}
+
+#[test]
+fn a_map_of_lists_envelope_unpacks_both_levels() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE f AS SELECT DATE '2024-05-01' AS generated_at,
+             CAST(map_from_entries(list_transform(range(30), lambda i: {
+                 'key': 'f' || i,
+                 'value': list_transform(range(1 + i % 2), lambda j: {
+                     'formula': 'f' || i, 'count': CAST(j AS VARCHAR)})}))
+              AS MAP(VARCHAR, STRUCT(formula VARCHAR, count VARCHAR)[])) AS formulae;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "f", "formulae");
+    assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
+    let conn = s.conn();
+    assert_eq!(
+        names(conn, &src("f")),
+        ["key", "formula", "count", HEADER_COLUMN]
+    );
+    assert_same(
+        conn,
+        &format!(
+            "SELECT \"key\", formula, count, header.generated_at FROM {}",
+            src("f")
+        ),
+        "SELECT 'f' || i, 'f' || i, CAST(j AS VARCHAR), DATE '2024-05-01'
+         FROM range(30) a(i), range(2) b(j) WHERE j < 1 + i % 2",
+    );
+    assert_eq!(count(conn, &format!("SELECT * FROM {}", src("f"))), 45);
+}
+
+/// A table whose every column repeats, so it has no key, holding a list of
+/// records none of whose fields is unique within its list.
+const KEYLESS: &str = "CREATE TABLE events AS SELECT
+        i % 5 AS id, 'kind ' || (i % 3) AS label,
+        list_transform(range(1 + i % 3), lambda j: {'sku': 's' || (j % 2), 'qty': j % 2, 'note': 'n' || i})
+            AS items
+    FROM range(40) r(i);";
+
+#[test]
+fn a_keyless_parent_gives_its_children_parent_row() {
+    let mut s = Session::from_sql(KEYLESS, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "events", "items");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.key, [PARENT_ROW, "position"]);
+    assert!(x.parent_key.is_empty());
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("events")), [PARENT_ROW, "id", "label"]);
+    assert_eq!(
+        names(conn, &src("events_items")),
+        [PARENT_ROW, "position", "sku", "qty", "note"]
+    );
+    // One numbering: each child row finds the parent row it came from.
+    assert_same(
+        conn,
+        &format!(
+            "SELECT c.parent_row, c.position, c.sku, c.qty, c.note
+             FROM {} c JOIN {} p USING (parent_row)",
+            src("events_items"),
+            src("events")
+        ),
+        &format!(
+            "SELECT parent_row, position, sku, qty, note FROM {}",
+            src("events_items")
+        ),
+    );
+    let items: i64 = conn
+        .query_row("SELECT sum(1 + i % 3) FROM range(40) r(i)", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(
+        count(conn, &format!("SELECT * FROM {}", src("events_items"))),
+        items
+    );
+    assert_eq!(
+        count(
+            conn,
+            &format!("SELECT DISTINCT parent_row FROM {}", src("events"))
+        ),
+        40
+    );
+    // Each child row is joined to the very row it came from: its note names
+    // the source row, whose id and label the parent carries.
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT * FROM {} c JOIN {} p USING (parent_row)
+                 WHERE CAST(substr(c.note, 2) AS INTEGER) % 5 = p.id
+                   AND 'kind ' || (CAST(substr(c.note, 2) AS INTEGER) % 3) = p.label",
+                src("events_items"),
+                src("events")
+            )
+        ),
+        items
+    );
+}
+
+#[test]
+fn a_taken_name_gets_a_suffix() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = orders_session(
+        dir.path(),
+        "CREATE TABLE orders_line_items AS SELECT 'kept' AS stand_in;",
+    );
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let x = decision(&run, "orders", "line_items")
+        .extraction
+        .clone()
+        .unwrap();
+    assert_eq!(x.name, "orders_line_items_2");
+    assert!(decision(&run, "orders", "line_items")
+        .evidence
+        .iter()
+        .any(|e| e.contains("orders_line_items already exists")));
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("orders_line_items")), ["stand_in"]);
+    assert_same(
+        conn,
+        &format!("SELECT * FROM {}", src("orders_line_items")),
+        "SELECT 'kept'",
+    );
+    assert!(!s.is_derived("orders_line_items"));
+    assert_eq!(
+        count(
+            conn,
+            &format!("SELECT * FROM {}", src("orders_line_items_2"))
+        ),
+        626
+    );
+}
+
+#[test]
+fn a_rejected_extraction_stays_in_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, _) = orders_session(dir.path(), "");
+    let opts = UnpickOptions {
+        rejected: vec![("orders".into(), "line_items".into())],
+    };
+    let run = apply(&mut s, &opts).unwrap();
+    let d = decision(&run, "orders", "line_items");
+    assert_eq!(d.action, Action::KeepNested);
+    assert_eq!(d.guard, Some("rejected"));
+    assert!(!src_tables(&s).contains(&"orders_line_items".to_string()));
+    assert!(names(s.conn(), &src("orders")).contains(&"line_items".to_string()));
+    // The rest is unpicked as before.
+    assert!(src_tables(&s).contains(&"orders_related_skus".to_string()));
+}
+
+#[test]
+fn a_second_round_looks_inside_a_new_table() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+             list_transform(range(1 + i % 3), lambda j: {
+                 'sku': 's' || (j % 2),
+                 'qty': CAST(1 + j % 2 AS INTEGER),
+                 'discounts': list_transform(range((i + j) % 4), lambda k: {
+                     'code': 'D' || (k % 2), 'amount': CAST(k % 2 + 0.5 AS DECIMAL(9,2)),
+                     'reason': 'r' || (k % 2)})}) AS line_items
+         FROM range(1, 121) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "orders_line_items", "discounts");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.name, "orders_line_items_discounts");
+    assert_eq!(x.key, ["order_id", "position", "position_2"]);
+    let conn = s.conn();
+    assert_eq!(
+        names(conn, &src("orders_line_items_discounts")),
+        [
+            "order_id",
+            "position",
+            "position_2",
+            "code",
+            "amount",
+            "reason"
+        ]
+    );
+    assert!(!names(conn, &src("orders_line_items")).contains(&"discounts".to_string()));
+    let total: i64 = conn
+        .query_row(
+            "SELECT sum((i + j) % 4) FROM range(1, 121) a(i), range(3) b(j) WHERE j < 1 + i % 3",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let table = src("orders_line_items_discounts");
+    assert_eq!(count(conn, &format!("SELECT * FROM {table}")), total);
+    assert_eq!(
+        count(
+            conn,
+            &format!("SELECT DISTINCT order_id, position, position_2 FROM {table}")
+        ),
+        total
+    );
+    // Each discount points at the line item it came from.
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT * FROM {table} d JOIN {} l USING (order_id, position)",
+                src("orders_line_items")
+            )
+        ),
+        total
+    );
+    let names: Vec<&str> = run.derived.iter().map(|d| d.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["orders", "orders_line_items", "orders_line_items_discounts"]
+    );
+}
+
+#[test]
+fn a_sampled_session_reads_full_parents_for_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_db(
+        dir.path(),
+        "baskets.duckdb",
+        "CREATE TABLE skus AS SELECT 'S' || lpad(CAST(i AS VARCHAR), 5, '0') AS sku
+             FROM range(1, 5001) r(i);
+         CREATE TABLE baskets AS SELECT CAST(i AS INTEGER) AS basket_id,
+             list_transform(range(2 + i % 3), lambda j:
+                 'S' || lpad(CAST(1 + (i * 7 + j * 977) % 5000 AS VARCHAR), 5, '0')) AS items
+             FROM range(1, 5001) r(i);",
+    );
+    let tables: Vec<SourceTable> = ["baskets", "skus"]
+        .iter()
+        .map(|t| SourceTable {
+            name: t.to_string(),
+            relation: t.to_string(),
+            source_file: None,
+            source_part: None,
+            fields: Vec::new(),
+        })
+        .collect();
+    let mut s = Session::over(
+        &path,
+        &tables,
+        Some(50),
+        SessionTyping::Request(TypingRequest::Floor),
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "baskets", "items");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.kind, ExtractKind::ListOfKeys);
+    assert_eq!(x.targets[0].table, "skus");
+    let full: i64 = s
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM (SELECT DISTINCT basket_id, unnest(items) FROM \"full\".main.baskets)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(s.full_rows("baskets_items"), Some(full));
+    assert_eq!(s.full_rows("baskets"), Some(5000));
+    // The session's own relation holds the sample's rows only.
+    assert!(count(s.conn(), &format!("SELECT * FROM {}", src("baskets_items"))) < full);
+}
+
+/// `sql` run on `conn`: its row count and a sum of its rows' hashes, which
+/// two relations share only when they hold the same rows.
+fn fingerprint(conn: &Connection, sql: &str) -> (i64, String) {
+    conn.query_row(
+        &format!(
+            "SELECT count(*), CAST(coalesce(sum(CAST(hash(r) AS HUGEINT)), 0) AS VARCHAR) FROM ({sql}) r"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .unwrap_or_else(|e| panic!("{sql}\n{e}"))
+}
+
+fn read_only(path: &Path) -> Connection {
+    let config = duckdb::Config::default()
+        .access_mode(duckdb::AccessMode::ReadOnly)
+        .unwrap();
+    Connection::open_with_flags(path, config).unwrap()
+}
+
+#[test]
+fn derived_sql_runs_against_the_file_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut s, path) = orders_session(dir.path(), "");
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let file = read_only(&path);
+    for d in &run.derived {
+        let sql = run.sql_for(&d.name, &|t| quote(t)).unwrap();
+        assert_eq!(d.sql.tables(), ["orders"], "{}", d.name);
+        assert_eq!(
+            fingerprint(&file, &sql),
+            fingerprint(s.conn(), &format!("SELECT * FROM {}", src(&d.name))),
+            "{}",
+            d.name
+        );
+    }
+    assert!(run.sql_for("customers", &|t| quote(t)).is_none());
+
+    // A keyless parent's children are numbered by each read of the file, so
+    // only their counts are promised to agree.
+    let keyless = file_db(dir.path(), "events.duckdb", KEYLESS);
+    let mut s = Session::attach_unpicked(&keyless, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let file = read_only(&keyless);
+    assert_eq!(run.derived.len(), 2);
+    for d in &run.derived {
+        let sql = run.sql_for(&d.name, &|t| quote(t)).unwrap();
+        assert_eq!(
+            fingerprint(&file, &sql).0,
+            fingerprint(s.conn(), &format!("SELECT * FROM {}", src(&d.name))).0,
+            "{}",
+            d.name
+        );
+        assert_eq!(
+            names(&file, &format!("({sql})")),
+            names(s.conn(), &src(&d.name))
+        );
+    }
+}
+
+#[test]
+fn the_pinned_finetype_has_no_nested_support() {
+    let required = std::env::var_os("DOVETAIL_REQUIRE_PROFILED").is_some();
+    if std::env::var_os("DOVETAIL_FINETYPE_EXTENSION").is_none() {
+        assert!(
+            !required,
+            "DOVETAIL_REQUIRE_PROFILED is set but DOVETAIL_FINETYPE_EXTENSION is not"
+        );
+        eprintln!("skipping: DOVETAIL_FINETYPE_EXTENSION is not set");
+        return;
+    }
+    let s = Session::from_sql("CREATE TABLE t AS SELECT 1 AS a;", TypingRequest::Best).unwrap();
+    if !matches!(s.typing, TypingSource::Profiled { .. }) {
+        assert!(
+            !required,
+            "DOVETAIL_REQUIRE_PROFILED is set but FineType's profile is unavailable: {:?}",
+            s.typing
+        );
+        eprintln!(
+            "skipping: FineType's profile is unavailable: {:?}",
+            s.typing
+        );
+        return;
+    }
+    assert!(!nested_support(s.conn()));
+}

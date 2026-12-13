@@ -76,6 +76,7 @@ fn hand_model() -> RoleModel {
         }],
         carried_keys: vec![],
         edges: vec![],
+        unpick: Default::default(),
     }
 }
 

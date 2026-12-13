@@ -1,0 +1,744 @@
+//! unpick_run: unpicking applied to a session.
+//!
+//! [`apply`] measures every nested column of a session's `src`
+//! ([`crate::nested_evidence`]), proposes what to do with each
+//! ([`crate::unpick::propose`]) and rewrites `src` to match: each table that
+//! gives up or neatens a column becomes a view of the same name over its old
+//! rows, which move aside, and each proposed table appears as a view beside
+//! it. dovetail's relationship and role discovery then runs over `src`
+//! unchanged, so the proposed tables get keys, joins and roles like any other.
+//! A second round looks inside the tables the first made, up to
+//! [`UNPICK_ROUNDS`].
+//!
+//! Before proposing, a table of a few rows holding one long list, map or
+//! struct of values is an envelope: it is replaced under its own name by those
+//! elements as rows, with the rest of the table folded onto every row as one
+//! struct column, [`HEADER_COLUMN`].
+//!
+//! The whole rewrite is one transaction: when any step fails, `src` is put back
+//! as it was. Every table it makes is recorded as a [`DerivedTable`] whose SQL
+//! reads the explorer's own tables only, so it runs against the file alone.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+mod envelope;
+mod leaves;
+
+use envelope::{envelope, envelope_decisions, envelope_paths};
+use leaves::type_leaves;
+
+use crate::evidence::{list_columns, EvidenceError, Session, SESSION_PREFIX};
+use crate::finetype_ext::{nested_support, TypingSource};
+use crate::nested_evidence::{
+    measure_nested, table_keys, write_nested, NestedColumnEvidence, Shape, TableKey,
+};
+use crate::nested_key::KeptAs;
+use crate::nested_type::{parse_type, NestedType};
+use crate::relate::quote;
+use crate::unpick::{
+    propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW, POSITION,
+};
+use crate::unpick_sql::{
+    extraction_sql, numbered_sql, parent_sql, repack_keys_sql, simplify_expr, Template,
+};
+
+/// How many times [`apply`] measures and rewrites: the first round over every
+/// table, each later one over the tables the one before made.
+pub const UNPICK_ROUNDS: usize = 2;
+/// The most rows a table may have and still be an envelope.
+pub const ENVELOPE_MAX_ROWS: i64 = 3;
+/// How many times as many elements as its table has rows an envelope's path
+/// must hold.
+pub const ENVELOPE_MIN_RATIO: i64 = 20;
+/// The column an envelope's other columns fold into.
+pub const HEADER_COLUMN: &str = "header";
+/// The most non-null values of a nested text leaf the floor types it from.
+pub const LEAF_SAMPLE: usize = 1000;
+
+/// Each nested column's text leaf labels, by `(table, column)` then leaf
+/// path; see [`UnpickRun::nested_types`].
+pub type NestedTypes = BTreeMap<(String, String), BTreeMap<String, String>>;
+
+/// A table unpicking made or rewrote.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivedTable {
+    pub name: String,
+    /// What it was extracted as; `None` for a rewritten parent of the
+    /// explorer's.
+    pub extraction: Option<Extraction>,
+    /// Its query over the explorer's own tables only, earlier derived tables
+    /// inlined. A child of a table with no key reads that table numbered
+    /// inline, as its parent's query does: the two agree only when the
+    /// source's row order is stable from one read to the next.
+    pub sql: Template,
+}
+
+/// What [`apply`] decided and made.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UnpickRun {
+    /// Every nested path's decision, every round, sorted by table and path.
+    pub decisions: Vec<Decision>,
+    /// Rewritten parents and new tables, sorted by name.
+    pub derived: Vec<DerivedTable>,
+    /// For each kept or neatened column still nested, by `(table, column)`:
+    /// each text leaf's path (`city`, `[*]`, `[*].sku`, a map's `[*].key`)
+    /// and the label the floor gives it. A leaf with no label is left out.
+    pub nested_types: NestedTypes,
+    /// How nested leaves were typed: `floor`, `profiled` or `packages`.
+    pub typing: String,
+}
+
+impl UnpickRun {
+    /// The SQL of the derived table `name`, each of the explorer's tables
+    /// rendered by `relation`.
+    pub fn sql_for(&self, name: &str, relation: &dyn Fn(&str) -> String) -> Option<String> {
+        self.derived
+            .iter()
+            .find(|d| d.name == name)
+            .map(|d| d.sql.render(relation))
+    }
+}
+
+/// What the explorer has already decided.
+#[derive(Debug, Clone, Default)]
+pub struct UnpickOptions {
+    /// `(table, column_path)` pairs never to extract.
+    pub rejected: Vec<(String, String)>,
+}
+
+/// Whether any column of the session's `src` is nested. A type that does not
+/// parse counts as not nested.
+pub fn has_nested(s: &Session) -> Result<bool, EvidenceError> {
+    Ok(list_columns(s.conn(), "src")?
+        .iter()
+        .any(|c| parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested())))
+}
+
+/// Measure, propose and rewrite `src`, up to [`UNPICK_ROUNDS`] times (a second
+/// round looks inside the tables the first created). A session with no nested
+/// column is returned untouched with an empty run.
+///
+/// The evidence of every round is written to `memory.nested_evidence` once
+/// the rewrite has succeeded. A session whose `src` is the attached file
+/// (made by [`Session::attach`]) cannot be rewritten and is an error when it
+/// has a nested column.
+pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, EvidenceError> {
+    if !has_nested(s)? {
+        return Ok(UnpickRun::default());
+    }
+    // FineType's nested typing is probed outside the rewrite's transaction,
+    // since a probe that does not bind would abort it. No release yet types
+    // nested values, so the answer changes nothing in this build.
+    if matches!(s.typing, TypingSource::Profiled { .. }) {
+        let _types_in_place = nested_support(s.conn());
+    }
+    let (run, evidence) = s.rewrite(|s| rounds(s, opts))?;
+    write_nested(s, &evidence)?;
+    Ok(run)
+}
+
+/// What the rounds have made so far.
+#[derive(Default)]
+struct Made {
+    run: UnpickRun,
+    derived: BTreeMap<String, DerivedTable>,
+    /// Each extracted table's key, after checking it on its rows.
+    keys: BTreeMap<String, Vec<String>>,
+    /// The envelopes with a header: what they folded stays one struct, so a
+    /// later round does not look inside it.
+    headers: BTreeSet<String>,
+}
+
+fn rounds(
+    s: &mut Session,
+    opts: &UnpickOptions,
+) -> Result<(UnpickRun, Vec<NestedColumnEvidence>), EvidenceError> {
+    let mut made = Made::default();
+    let mut all = Vec::new();
+    let mut scope: Option<BTreeSet<String>> = None;
+    for _ in 0..UNPICK_ROUNDS {
+        if scope.as_ref().is_some_and(BTreeSet::is_empty) {
+            break;
+        }
+        let keys = table_keys(s)?;
+        let mut evidence = measure_nested(s, &keys, scope.as_ref())?;
+        evidence.retain(|r| {
+            !made.headers.contains(&r.table)
+                || (r.column_path != HEADER_COLUMN
+                    && !r.column_path.starts_with(&format!("{HEADER_COLUMN}.")))
+        });
+        if evidence.is_empty() {
+            break;
+        }
+        all.extend(evidence.iter().cloned());
+        scope = Some(one_round(s, opts, &keys, &evidence, &mut made)?);
+    }
+    let mut run = made.run;
+    run.derived = made.derived.into_values().collect();
+    run.decisions
+        .sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
+    run.nested_types = type_leaves(s, &run.decisions)?;
+    // No package carries a nested leaf's label, and the pinned FineType
+    // types none, so every leaf label is the floor's.
+    run.typing = "floor".to_string();
+    all.sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
+    Ok((run, all))
+}
+
+/// One table's columns and their types, by table, in column order.
+type Columns = BTreeMap<String, Vec<(String, NestedType)>>;
+
+pub(super) fn table_columns(s: &Session) -> Result<Columns, EvidenceError> {
+    let mut out: Columns = BTreeMap::new();
+    for c in list_columns(s.conn(), "src")? {
+        let ty = parse_type(&c.duckdb_type).map_err(|e| {
+            EvidenceError::Session(format!("the type of {}.{}: {e}", c.table, c.column))
+        })?;
+        out.entry(c.table).or_default().push((c.column, ty));
+    }
+    Ok(out)
+}
+
+/// One proposed table, ready to make.
+struct Planned {
+    x: Extraction,
+    sql: Template,
+    /// The decisions that share it.
+    decisions: Vec<usize>,
+}
+
+/// One rewritten parent.
+struct Rewrite {
+    sql: Template,
+    numbered: Option<Template>,
+}
+
+/// Measure nothing; decide and rewrite one round's tables. Returns the names
+/// of the tables it made or replaced, for the next round to look inside.
+fn one_round(
+    s: &mut Session,
+    opts: &UnpickOptions,
+    keys: &[TableKey],
+    evidence: &[NestedColumnEvidence],
+    made: &mut Made,
+) -> Result<BTreeSet<String>, EvidenceError> {
+    let columns = table_columns(s)?;
+    let mut taken: BTreeSet<String> = columns.keys().map(|t| t.to_lowercase()).collect();
+    let rejected: BTreeSet<(&str, &str)> = opts
+        .rejected
+        .iter()
+        .map(|(t, p)| (t.as_str(), p.as_str()))
+        .collect();
+
+    // Envelopes replace their whole table, so nothing else of it is proposed.
+    let mut decisions = Vec::new();
+    let mut envelopes: BTreeMap<String, Template> = BTreeMap::new();
+    for (table, row) in envelope_paths(evidence, &rejected) {
+        let Some(cols) = columns.get(&table) else {
+            continue;
+        };
+        let Ok((sql, x, header)) = envelope(&table, cols, row) else {
+            continue;
+        };
+        decisions.extend(envelope_decisions(&table, row, x, header, evidence));
+        if header {
+            made.headers.insert(table.clone());
+        }
+        envelopes.insert(table, sql);
+    }
+    let rest: Vec<NestedColumnEvidence> = evidence
+        .iter()
+        .filter(|r| !envelopes.contains_key(&r.table))
+        .cloned()
+        .collect();
+    // A table unpicking made is keyed by the key checked on its rows, not by
+    // a column that happens to be unique in it.
+    let keys: Vec<TableKey> = keys
+        .iter()
+        .filter(|k| {
+            made.keys
+                .get(&k.table)
+                .is_none_or(|key| key.as_slice() == std::slice::from_ref(&k.column))
+        })
+        .cloned()
+        .collect();
+    let first = decisions.len();
+    decisions.extend(propose(&rest, &keys, &opts.rejected));
+
+    let types: BTreeMap<(String, String), NestedType> = evidence
+        .iter()
+        .filter_map(|r| {
+            let ty = parse_type(&r.duckdb_type).ok()?;
+            Some(((r.table.clone(), r.column_path.clone()), ty))
+        })
+        .collect();
+    let shapes: BTreeMap<(&str, &str), Shape> = evidence
+        .iter()
+        .map(|r| ((r.table.as_str(), r.column_path.as_str()), r.shape))
+        .collect();
+
+    // Each proposed table: pointed at its parent's checked key when the
+    // parent is one unpicking made, named so it hides no table, and its SQL
+    // built. One whose SQL cannot be built is kept nested.
+    let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    for (i, d) in decisions.iter().enumerate().skip(first) {
+        if let Some(x) = d
+            .extraction
+            .as_ref()
+            .filter(|_| d.action == Action::ExtractTable)
+        {
+            groups
+                .entry((x.parent.clone(), x.name.clone()))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut planned: Vec<Planned> = Vec::new();
+    for ((_, wanted), ids) in groups {
+        let mut x = decisions[ids[0]]
+            .extraction
+            .clone()
+            .expect("grouped by its extraction");
+        if let Some(key) = made.keys.get(&x.parent).filter(|k| k.len() > 1) {
+            if x.parent_key.is_empty() {
+                point_at_made_key(&mut x, key);
+            }
+        }
+        x.name = free_name(&wanted, &taken);
+        let path_types: BTreeMap<String, NestedType> = x
+            .paths
+            .iter()
+            .filter_map(|p| {
+                let ty = types.get(&(x.parent.clone(), p.clone()))?;
+                Some((p.clone(), ty.clone()))
+            })
+            .collect();
+        let sql = match extraction_sql(&x, &path_types) {
+            Ok(sql) => sql,
+            Err(e) => {
+                for j in ids {
+                    let shape = shape_of(&shapes, &decisions[j]);
+                    keep(
+                        &mut decisions[j],
+                        shape,
+                        format!("keep nested: its table cannot be built ({e})"),
+                    );
+                }
+                continue;
+            }
+        };
+        taken.insert(x.name.to_lowercase());
+        if x.name != wanted {
+            for &j in &ids {
+                let d = &mut decisions[j];
+                if let Some(lead) = d.evidence.first_mut() {
+                    *lead = lead.replacen(
+                        &format!("extract {wanted} as"),
+                        &format!("extract {} as", x.name),
+                        1,
+                    );
+                }
+                d.evidence.push(format!(
+                    "named {}, since a table named {wanted} already exists",
+                    x.name
+                ));
+            }
+        }
+        planned.push(Planned {
+            x,
+            sql,
+            decisions: ids,
+        });
+    }
+
+    // Neatenings: their keys read, and each checked to build.
+    let mut repack: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+    for d in decisions.iter_mut().skip(first) {
+        let Some(kind) = d.simplify.filter(|_| d.action == Action::SimplifyOrRepack) else {
+            continue;
+        };
+        let Some(ty) = types.get(&(d.table.clone(), d.column_path.clone())) else {
+            continue;
+        };
+        let path: Vec<String> = d.column_path.split('.').map(str::to_string).collect();
+        let mut keys = Vec::new();
+        if kind == SimplifyKind::RepackStruct {
+            if let Ok(sql) = repack_keys_sql(&d.table, &path, ty) {
+                keys = repack_keys(s, &d.table, &sql)?;
+            }
+        }
+        if let Err(e) = simplify_expr(&path, ty, kind, &keys) {
+            let shape = shape_of(&shapes, d);
+            keep(
+                d,
+                shape,
+                format!("keep nested: it cannot be neatened ({e})"),
+            );
+            continue;
+        }
+        repack
+            .entry(d.table.clone())
+            .or_default()
+            .insert(d.column_path.clone(), keys);
+    }
+
+    // Each parent losing or neatening a column, rebuilt.
+    let mut parents: BTreeMap<String, Rewrite> = BTreeMap::new();
+    let touched: BTreeSet<String> = decisions[first..]
+        .iter()
+        .filter(|d| d.action != Action::KeepNested)
+        .map(|d| d.table.clone())
+        .collect();
+    for table in touched {
+        let Some(cols) = columns.get(&table) else {
+            continue;
+        };
+        let keyless = planned
+            .iter()
+            .any(|p| p.x.parent == table && p.x.parent_key.is_empty());
+        let numbered = if keyless {
+            Some(numbered_sql(&table, cols).map_err(EvidenceError::Session)?)
+        } else {
+            None
+        };
+        let mine: Vec<Decision> = decisions[first..]
+            .iter()
+            .filter(|d| d.table == table)
+            .cloned()
+            .collect();
+        let none = BTreeMap::new();
+        let sql = parent_sql(
+            &table,
+            cols,
+            &mine,
+            keyless,
+            repack.get(&table).unwrap_or(&none),
+        )
+        .map_err(EvidenceError::Session)?;
+        parents.insert(table, Rewrite { sql, numbered });
+    }
+
+    // The rewrite: every relation moved aside first, then the views made.
+    for (table, r) in &parents {
+        s.move_to_base(table, r.numbered.as_ref())?;
+    }
+    for table in envelopes.keys() {
+        s.move_to_base(table, None)?;
+    }
+    // Each relation as the explorer's own tables give it, for the records.
+    let at_start: BTreeMap<String, Template> = made
+        .derived
+        .iter()
+        .map(|(n, d)| (n.clone(), d.sql.clone()))
+        .collect();
+    let numbering: BTreeMap<String, Template> = parents
+        .iter()
+        .filter_map(|(t, r)| Some((t.clone(), r.numbered.clone()?)))
+        .collect();
+    let explorer_terms = |sql: &Template| -> Template {
+        sql.inline(&|t| {
+            let earlier = at_start.get(t).cloned();
+            match numbering.get(t) {
+                Some(n) => Some(match &earlier {
+                    Some(e) => n.inline(&|_| Some(e.clone())),
+                    None => n.clone(),
+                }),
+                None => earlier,
+            }
+        })
+    };
+    let mut created = BTreeSet::new();
+    for (table, sql) in &envelopes {
+        s.define_derived(table, sql)?;
+        let x = decisions[..first]
+            .iter()
+            .find(|d| &d.table == table && d.action == Action::ExtractTable)
+            .and_then(|d| d.extraction.clone());
+        made.derived.insert(
+            table.clone(),
+            DerivedTable {
+                name: table.clone(),
+                extraction: x,
+                sql: explorer_terms(sql),
+            },
+        );
+        created.insert(table.clone());
+    }
+    for (table, r) in &parents {
+        s.define_derived(table, &r.sql)?;
+        let extraction = made.derived.get(table).and_then(|d| d.extraction.clone());
+        made.derived.insert(
+            table.clone(),
+            DerivedTable {
+                name: table.clone(),
+                extraction,
+                sql: explorer_terms(&r.sql),
+            },
+        );
+    }
+    for p in &mut planned {
+        s.define_derived(&p.x.name, &p.sql)?;
+        if let Some(why) = settle_key(s, &mut p.x)? {
+            for &j in &p.decisions {
+                decisions[j].evidence.push(why.clone());
+            }
+        }
+        for &j in &p.decisions {
+            decisions[j].extraction = Some(p.x.clone());
+        }
+        made.keys.insert(p.x.name.clone(), p.x.key.clone());
+        made.derived.insert(
+            p.x.name.clone(),
+            DerivedTable {
+                name: p.x.name.clone(),
+                extraction: Some(p.x.clone()),
+                sql: explorer_terms(&p.sql),
+            },
+        );
+        created.insert(p.x.name.clone());
+    }
+    made.run.decisions.extend(decisions);
+    Ok(created)
+}
+
+/// Point `x`, whose parent unpicking made with the checked key `key` of
+/// several columns, at that key: each column keeps its own name, and the
+/// element's place takes the next free name.
+fn point_at_made_key(x: &mut Extraction, key: &[String]) {
+    x.parent_key = key.to_vec();
+    x.pointers = key.to_vec();
+    let position = x.position_column();
+    x.key = x
+        .key
+        .iter()
+        .flat_map(|c| {
+            if c == PARENT_ROW {
+                key.to_vec()
+            } else if c == POSITION {
+                vec![position.clone()]
+            } else {
+                vec![c.clone()]
+            }
+        })
+        .collect();
+}
+
+/// `wanted`, or the first of `wanted_2`, `wanted_3` and so on that `taken`
+/// does not hold, case ignored.
+fn free_name(wanted: &str, taken: &BTreeSet<String>) -> String {
+    if !taken.contains(&wanted.to_lowercase()) {
+        return wanted.to_string();
+    }
+    (2..)
+        .map(|n| format!("{wanted}_{n}"))
+        .find(|n| !taken.contains(&n.to_lowercase()))
+        .expect("an unbounded range holds a free name")
+}
+
+fn shape_of(shapes: &BTreeMap<(&str, &str), Shape>, d: &Decision) -> Shape {
+    shapes
+        .get(&(d.table.as_str(), d.column_path.as_str()))
+        .copied()
+        .unwrap_or(Shape::Struct)
+}
+
+fn keep(d: &mut Decision, shape: Shape, why: String) {
+    d.action = Action::KeepNested;
+    d.extraction = None;
+    d.simplify = None;
+    d.kept_as = Some(kept_as(shape));
+    d.evidence.insert(0, why);
+}
+
+pub(super) fn kept_as(shape: Shape) -> KeptAs {
+    match shape {
+        Shape::Struct | Shape::TextStruct => KeptAs::Struct,
+        Shape::ListScalar
+        | Shape::ListStruct
+        | Shape::ListMap
+        | Shape::ListJson
+        | Shape::ListList => KeptAs::List,
+        Shape::Map => KeptAs::Map,
+        Shape::Json | Shape::Variant | Shape::Union => KeptAs::Variant,
+    }
+}
+
+/// The keys a repack makes fields of, read from the table's full data in a
+/// sampled session, so a key the sample missed still has its field.
+fn repack_keys(s: &Session, table: &str, sql: &Template) -> Result<Vec<String>, EvidenceError> {
+    let relation = match s.sampled().and(s.full_relation(table)) {
+        Some(full) => full.to_string(),
+        None => format!("{SESSION_PREFIX}{}", quote(table)),
+    };
+    let mut stmt = s.conn().prepare(&sql.render(&|_| relation.clone()))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<duckdb::Result<_>>()?)
+}
+
+/// Check the proposed key on the made table's rows. When it is empty in a
+/// row or repeats, the table is keyed by its pointers and its position when
+/// it has one and that holds, else by nothing; the sentence saying so is
+/// returned.
+fn settle_key(s: &Session, x: &mut Extraction) -> Result<Option<String>, EvidenceError> {
+    if key_holds(s, &x.name, &x.key)? {
+        return Ok(None);
+    }
+    let proposed = x.key.join(", ");
+    let has_position = match x.kind {
+        ExtractKind::ListOfRecords | ExtractKind::SubtypeArray | ExtractKind::ZippedArrays => true,
+        ExtractKind::CombinedSiblings => x.item_column.is_none(),
+        _ => false,
+    };
+    let mut fallback = x.pointer_columns();
+    fallback.push(x.position_column());
+    if has_position && fallback != x.key && key_holds(s, &x.name, &fallback)? {
+        let why = format!(
+            "the proposed key ({proposed}) did not hold on its rows, so it is keyed by ({})",
+            fallback.join(", ")
+        );
+        x.key = fallback;
+        return Ok(Some(why));
+    }
+    x.key = Vec::new();
+    Ok(Some(format!(
+        "the proposed key ({proposed}) did not hold on its rows, so it has no key"
+    )))
+}
+
+/// Whether `key` is filled and unique on every row of the `src` relation
+/// `table`. An empty key holds nothing and is not checked.
+fn key_holds(s: &Session, table: &str, key: &[String]) -> Result<bool, EvidenceError> {
+    if key.is_empty() {
+        return Ok(true);
+    }
+    let cols: Vec<String> = key.iter().map(|k| quote(k)).collect();
+    let filled = cols
+        .iter()
+        .map(|c| format!("{c} IS NOT NULL"))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    let (rows, distinct, full): (i64, i64, i64) = s.conn().query_row(
+        &format!(
+            "SELECT count(*), count(DISTINCT ({})), count(*) FILTER (WHERE {filled}) \
+             FROM {SESSION_PREFIX}{}",
+            cols.join(", "),
+            quote(table)
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(distinct == rows && full == rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rows_of(s: &Session, sql: &str) -> Vec<String> {
+        let mut stmt = s.conn().prepare(sql).unwrap();
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        rows.collect::<Result<_, _>>().unwrap()
+    }
+
+    #[test]
+    fn a_failed_rewrite_puts_src_back() {
+        use crate::finetype_ext::TypingRequest;
+        let mut s = Session::from_sql(
+            "CREATE TABLE t AS SELECT 'a' AS x, [1, 2] AS xs;",
+            TypingRequest::Floor,
+        )
+        .unwrap();
+        let failed: Result<(), EvidenceError> = s.rewrite(|s| {
+            s.move_to_base("t", None)?;
+            s.define_derived(
+                "t",
+                &Template {
+                    text: "SELECT x FROM {{t}}".into(),
+                },
+            )?;
+            s.define_derived(
+                "t_xs",
+                &Template {
+                    text: "SELECT x, unnest(xs) AS v FROM {{t}}".into(),
+                },
+            )?;
+            assert!(s.is_derived("t_xs"));
+            Err(EvidenceError::Session("a later step failed".into()))
+        });
+        assert!(failed.is_err());
+        assert!(!s.is_derived("t") && !s.is_derived("t_xs"));
+        // The table is back, whole, and nothing made is left.
+        assert_eq!(
+            rows_of(
+                &s,
+                "SELECT table_name || ':' || table_type FROM information_schema.tables \
+                 WHERE table_catalog = 'src' ORDER BY 1"
+            ),
+            ["t:BASE TABLE"]
+        );
+        assert_eq!(
+            rows_of(&s, "SELECT x || CAST(xs AS VARCHAR) FROM src.main.t"),
+            ["a[1, 2]"]
+        );
+        // And the session can still rewrite.
+        s.rewrite(|s| {
+            s.move_to_base("t", None)?;
+            s.define_derived(
+                "t",
+                &Template {
+                    text: "SELECT x FROM {{t}}".into(),
+                },
+            )
+        })
+        .unwrap();
+        assert!(s.is_derived("t"));
+        assert_eq!(rows_of(&s, "SELECT x FROM src.main.t"), ["a"]);
+    }
+
+    #[test]
+    fn the_attached_file_is_never_rewritten() {
+        use crate::finetype_ext::TypingRequest;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("n.duckdb");
+        duckdb::Connection::open(&path)
+            .unwrap()
+            .execute_batch("CREATE TABLE t AS SELECT [1, 2] AS xs;")
+            .unwrap();
+        let mut s = Session::attach(&path, TypingRequest::Floor).unwrap();
+        let refused = apply(&mut s, &UnpickOptions::default()).unwrap_err();
+        assert!(refused.to_string().contains("attach_unpicked"), "{refused}");
+        let mut s = s.into_unpicked().unwrap();
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        assert_eq!(run.decisions.len(), 1);
+    }
+
+    #[test]
+    fn a_free_name_takes_the_next_suffix() {
+        let taken: BTreeSet<String> = ["orders_items", "orders_items_2"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(free_name("Orders_Items", &taken), "Orders_Items_3");
+        assert_eq!(free_name("orders_tags", &taken), "orders_tags");
+    }
+
+    #[test]
+    fn a_child_of_a_made_table_points_by_its_key() {
+        let mut x = Extraction {
+            name: "orders_line_items_discounts".into(),
+            kind: ExtractKind::ListOfRecords,
+            parent: "orders_line_items".into(),
+            paths: vec!["discounts".into()],
+            key: vec![PARENT_ROW.into(), POSITION.into()],
+            parent_key: Vec::new(),
+            pointers: Vec::new(),
+            targets: Vec::new(),
+            item_column: None,
+            source_column: None,
+            filter: None,
+        };
+        point_at_made_key(&mut x, &["order_id".into(), "position".into()]);
+        assert_eq!(x.key, ["order_id", "position", "position_2"]);
+        assert_eq!(x.pointer_columns(), ["order_id", "position"]);
+    }
+}
