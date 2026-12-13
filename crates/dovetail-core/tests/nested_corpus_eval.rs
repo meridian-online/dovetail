@@ -10,9 +10,15 @@
 //! `tests/role-corpus/RESULTS.md`, from its heading to the end.
 //!
 //! The weights are not tuned against this set, so it asserts only what must
-//! hold with untuned weights: every landing and every derived table's SQL
-//! runs, no kept column is split out, and table precision is at least
-//! [`MIN_TABLE_PRECISION`]. Recall is recorded, not asserted.
+//! hold with untuned weights, in this order: every landing's SQL runs;
+//! unpicking ran to the end (not abandoned, no round failed, no rewrite kept
+//! with guard `failed`) and proposed at least one derived table; every
+//! derived table's SQL runs against the file alone; at least one proposed
+//! table matched the key, so the checks that follow cannot pass on an empty
+//! run; no kept column is split out; and table precision is at least
+//! [`MIN_TABLE_PRECISION`]. Recall and the rest of the table are recorded,
+//! not asserted. The record is written before the quality checks, so a
+//! failing run is still recorded.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -139,6 +145,10 @@ fn brewtrend_baseline() {
         .map(|d| format!("{}.{}: {}", d.table, d.column_path, d.evidence.join("; ")))
         .collect();
     assert!(failed.is_empty(), "rewrites failed:\n{}", failed.join("\n"));
+    assert!(
+        !run.derived.is_empty(),
+        "unpicking proposed no table: {warnings:?}"
+    );
 
     // Every derived table's SQL runs against the file alone.
     let conn = duckdb::Connection::open(&db).expect("open the DuckDB file");
@@ -180,17 +190,19 @@ fn brewtrend_baseline() {
         std::fs::write(&path, whole).expect("write RESULTS.md");
     }
 
+    let t = &result.tables;
+    assert!(
+        t.true_pos > 0,
+        "no proposed table matched the key: extra {:?}",
+        result.extra_tables
+    );
     assert!(
         result.over_split.is_empty(),
         "kept columns split out: {:?}",
         result.over_split
     );
-    let t = &result.tables;
-    let precision = if t.true_pos + t.false_pos == 0 {
-        1.0
-    } else {
-        t.true_pos as f64 / (t.true_pos + t.false_pos) as f64
-    };
+    // At least one true positive, so no division by zero.
+    let precision = t.true_pos as f64 / (t.true_pos + t.false_pos) as f64;
     assert!(
         precision >= MIN_TABLE_PRECISION,
         "table precision {precision:.2} is below {MIN_TABLE_PRECISION}: extra {:?}",

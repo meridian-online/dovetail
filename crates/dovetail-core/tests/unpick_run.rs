@@ -880,6 +880,48 @@ fn a_taken_name_gets_a_suffix() {
 }
 
 #[test]
+fn two_tables_wanting_one_name_are_both_made() {
+    // `depends_on.cask` and `conflicts_with.cask` both want `c_cask`.
+    let dir = tempfile::tempdir().unwrap();
+    let path = file_db(
+        dir.path(),
+        "casks.duckdb",
+        "CREATE TABLE c AS SELECT
+             'c' || i AS token,
+             {'cask': list_transform(range(i % 3), lambda k: 'c' || ((i + k + 1) % 30))} AS depends_on,
+             {'cask': list_transform(range(i % 2 + 1), lambda k: 'c' || ((i + k + 7) % 30))} AS conflicts_with
+         FROM range(30) r(i);",
+    );
+    let mut s = Session::attach_unpicked(&path, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let made = |p: &str| {
+        let d = decision(&run, "c", p);
+        assert_eq!(d.action, Action::ExtractTable, "{p}: {:?}", d.evidence);
+        let x = d.extraction.clone().unwrap();
+        assert_eq!(x.paths, [p], "{p}");
+        x.name
+    };
+    let mut names = [made("conflicts_with.cask"), made("depends_on.cask")];
+    names.sort();
+    assert_eq!(names, ["c_cask", "c_cask_2"]);
+    let conn = s.conn();
+    for (name, path) in [
+        ("conflicts_with.cask", "conflicts_with"),
+        ("depends_on.cask", "depends_on"),
+    ] {
+        let table = decision(&run, "c", name).extraction.clone().unwrap().name;
+        assert_same(
+            conn,
+            &format!("SELECT c_token, cask FROM {}", src(&table)),
+            &format!(
+                "SELECT DISTINCT token, cask FROM
+                    (SELECT t.token, unnest(t.{path}.cask) AS cask FROM src.unpick_base.c AS t)"
+            ),
+        );
+    }
+}
+
+#[test]
 fn a_rejected_extraction_stays_in_its_parent() {
     let dir = tempfile::tempdir().unwrap();
     let (mut s, _) = orders_session(dir.path(), "");

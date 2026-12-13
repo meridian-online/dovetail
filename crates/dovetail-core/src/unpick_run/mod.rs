@@ -481,8 +481,11 @@ fn plan_round_with(
 
     // Each proposed table: pointed at its parent's checked key when the
     // parent is one unpicking made, named so it hides no table, and its SQL
-    // built. One whose SQL cannot be built is kept nested.
-    let mut groups: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
+    // built. One whose SQL cannot be built is kept nested. A table is the
+    // paths it unpicks, so two that want one name (`depends_on.cask` and
+    // `conflicts_with.cask`) stay two tables, the second named by
+    // `free_name`.
+    let mut groups: BTreeMap<(String, String, Vec<String>), Vec<usize>> = BTreeMap::new();
     for (i, d) in decisions.iter().enumerate().skip(first) {
         if let Some(x) = d
             .extraction
@@ -490,13 +493,13 @@ fn plan_round_with(
             .filter(|_| d.action == Action::ExtractTable)
         {
             groups
-                .entry((x.parent.clone(), x.name.clone()))
+                .entry((x.parent.clone(), x.name.clone(), x.paths.clone()))
                 .or_default()
                 .push(i);
         }
     }
     let mut planned: Vec<Planned> = Vec::new();
-    for ((_, wanted), ids) in groups {
+    for ((_, wanted, _), ids) in groups {
         let mut x = decisions[ids[0]]
             .extraction
             .clone()

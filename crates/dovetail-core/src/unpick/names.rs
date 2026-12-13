@@ -161,8 +161,21 @@ pub(super) fn key_rank(table: &str, column: &str) -> u8 {
 
 /// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
 /// `formulae` → `formula`, `files` → `file`, `line_items` → `line_item`. A
-/// word ending in `ss` is left alone.
+/// word ending in `ss` is left alone, and so is one whose last `_`-separated
+/// word ends in `os`, `us` or `is` after a stem holding a vowel (`macos`,
+/// `status`, `analysis`, `various`): those endings are usually part of the
+/// word, and a plural left as it is reads better than a wrong singular. After
+/// a stem of consonants alone the word is an initialism's plural and loses
+/// its `s` (`skus` → `sku`, `cpus` → `cpu`).
 pub fn singular(word: &str) -> String {
+    let last = word.rsplit('_').next().unwrap_or(word).to_ascii_lowercase();
+    let latin = ["os", "us", "is"].iter().any(|ending| {
+        last.strip_suffix(ending)
+            .is_some_and(|stem| stem.is_empty() || stem.chars().any(|c| "aeiouy".contains(c)))
+    });
+    if latin {
+        return word.to_string();
+    }
     if word.len() > 3 {
         if let Some(stem) = word.strip_suffix("ies") {
             return format!("{stem}y");
@@ -241,6 +254,30 @@ mod tests {
         assert_eq!(singular("related_skus"), "related_sku");
         assert_eq!(singular("address"), "address");
         assert_eq!(singular("data"), "data");
+    }
+
+    #[test]
+    fn singular_leaves_latin_and_greek_endings_alone() {
+        // Words whose -os, -us or -is is part of the word, not a plural.
+        for word in [
+            "macos",
+            "uses_from_macos",
+            "status",
+            "address",
+            "analysis",
+            "census",
+            "various",
+            "ios",
+        ] {
+            assert_eq!(singular(word), word, "{word}");
+        }
+        // Plurals still lose their ending as before.
+        assert_eq!(singular("orders"), "order");
+        assert_eq!(singular("boxes"), "box");
+        assert_eq!(singular("categories"), "category");
+        // An ending after a stem with no vowel is a plural of an initialism.
+        assert_eq!(singular("related_skus"), "related_sku");
+        assert_eq!(singular("cpus"), "cpu");
     }
 
     // --- Pointers and constants ----------------------------------------------

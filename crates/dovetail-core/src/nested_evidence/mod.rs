@@ -37,6 +37,18 @@ pub const ELEMENT_SAMPLE: u64 = 100_000;
 /// The share of rows on which sibling lists must have one length to be
 /// parallel.
 pub const PARALLEL_MIN_AGREEMENT: f64 = 0.98;
+/// The fewest rows filling both of two sibling lists before their lengths can
+/// count as agreeing. A row filling one list says nothing of alignment, and
+/// short lists agree by chance: two lists of one or two elements match on a
+/// row about half the time, so five rows agreeing by chance alone happens
+/// about once in thirty-two (0.5^5). A table with fewer rows filling either
+/// list cannot show five, so there every row filling either must fill both.
+pub const PARALLEL_MIN_COFILLED_ROWS: i64 = 5;
+/// The least share of the rows filling either of two sibling lists that must
+/// fill both. Lists storing one list of records column by column are filled
+/// together; when most rows fill only one, the lists are independent, and the
+/// few rows filling both show nothing about the rest.
+pub const PARALLEL_MIN_COFILLED_SHARE: f64 = 0.5;
 /// The most sibling lists under one parent compared pair by pair for
 /// parallel lengths; past it none of them is compared, and each says so in
 /// `bounded`.
@@ -133,6 +145,11 @@ pub struct Lengths {
     pub distinct_elements: Option<i64>,
     /// The one length every populated row has, when they share one.
     pub fixed: Option<i64>,
+    /// For a map, the share of its populated rows holding its commonest key,
+    /// among the elements read: near 1 when every row sets one option, low
+    /// when each row's keys are its own values. `None` for a list, and for a
+    /// map whose keys were not read.
+    pub top_key_share: Option<f64>,
 }
 
 /// How far a path's distinct values fall inside one table key.
@@ -425,9 +442,35 @@ struct Counted {
     lengths: Option<Lengths>,
 }
 
-/// A table's rows, what each path counted, and for each pair of sibling lists
-/// `(rows compared, rows whose lengths agree)`.
-type TableCounts = (i64, Vec<Counted>, Vec<(i64, i64)>);
+/// How two sibling lists' lengths compare across a table's rows.
+struct PairCounts {
+    /// Rows where both are non-null and one is non-empty.
+    compared: i64,
+    /// Of those, rows where their lengths agree.
+    agree: i64,
+    /// Rows where both are non-empty.
+    cofilled: i64,
+    /// Rows where either is non-empty.
+    either: i64,
+}
+
+impl PairCounts {
+    /// Whether the lists are parallel: filled together on at least
+    /// [`PARALLEL_MIN_COFILLED_ROWS`] rows (or on every row filling either,
+    /// when fewer fill either) and [`PARALLEL_MIN_COFILLED_SHARE`] of the
+    /// rows filling either, with lengths agreeing on at least
+    /// [`PARALLEL_MIN_AGREEMENT`] of the rows compared.
+    fn parallel(&self) -> bool {
+        self.compared > 0
+            && self.cofilled >= PARALLEL_MIN_COFILLED_ROWS.min(self.either)
+            && share(self.cofilled, self.either) >= PARALLEL_MIN_COFILLED_SHARE
+            && share(self.agree, self.compared) >= PARALLEL_MIN_AGREEMENT
+    }
+}
+
+/// A table's rows, what each path counted, and how each pair of sibling
+/// lists compares.
+type TableCounts = (i64, Vec<Counted>, Vec<PairCounts>);
 
 /// Sibling lists group by parent path, element type and target key.
 type SiblingKey<'a> = (&'a [String], Option<String>, Option<(String, String)>);
@@ -482,8 +525,8 @@ impl Measurer<'_> {
         }
 
         let mut groups = Groups::new(probes.len());
-        for (&(i, j), (both, agree)) in pairs.iter().zip(agreement) {
-            if both > 0 && agree as f64 / both as f64 >= PARALLEL_MIN_AGREEMENT {
+        for (&(i, j), counts) in pairs.iter().zip(agreement) {
+            if counts.parallel() {
                 groups.join(i, j);
             }
         }
@@ -520,8 +563,8 @@ impl Measurer<'_> {
 
     /// One query over the table: its rows, each path's populated rows and
     /// lengths, and for each pair of sibling lists the rows where both are
-    /// non-null and one is non-empty, and of those the rows where their
-    /// lengths agree.
+    /// non-null and one is non-empty, of those the rows where their lengths
+    /// agree, and the rows filling both and filling either.
     fn count(
         &self,
         table: &str,
@@ -550,6 +593,9 @@ impl Measurer<'_> {
             );
             select.push(format!("count(*) FILTER (WHERE {both})"));
             select.push(format!("count(*) FILTER (WHERE {both} AND {la} = {lb})"));
+            let (pa, pb) = (a.present_sql(), b.present_sql());
+            select.push(format!("count(*) FILTER (WHERE {pa} AND {pb})"));
+            select.push(format!("count(*) FILTER (WHERE {pa} OR {pb})"));
         }
         let sql = format!("SELECT {} FROM {}", select.join(", "), from_sql(table));
         Ok(self.conn.query_row(&sql, [], |r| {
@@ -578,6 +624,7 @@ impl Measurer<'_> {
                             total_elements: total,
                             distinct_elements: None,
                             fixed: (min == max).then_some(min),
+                            top_key_share: None,
                         });
                     }
                 }
@@ -585,8 +632,13 @@ impl Measurer<'_> {
             }
             let mut agreement = Vec::with_capacity(pairs.len());
             for _ in pairs {
-                agreement.push((r.get(at)?, r.get(at + 1)?));
-                at += 2;
+                agreement.push(PairCounts {
+                    compared: r.get(at)?,
+                    agree: r.get(at + 1)?,
+                    cofilled: r.get(at + 2)?,
+                    either: r.get(at + 3)?,
+                });
+                at += 4;
             }
             Ok((rows, counted, agreement))
         })?)
@@ -729,8 +781,20 @@ impl Measurer<'_> {
         if let Some(v) = values {
             let (distinct, overlaps) =
                 self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), family)?;
+            let top_key_share = match p.ty {
+                NestedType::Map(..) => Some(self.conn.query_row(
+                    &format!(
+                        "SELECT coalesce(max(n), 0), (SELECT count(DISTINCT r) FROM {ELEMENTS})
+                         FROM (SELECT count(DISTINCT r) AS n FROM {ELEMENTS} GROUP BY e)"
+                    ),
+                    [],
+                    |r| Ok(share(r.get(0)?, r.get(1)?)),
+                )?),
+                _ => None,
+            };
             if let Some(lengths) = ev.lengths.as_mut() {
                 lengths.distinct_elements = Some(distinct);
+                lengths.top_key_share = top_key_share;
             }
             ev.key_overlaps = overlaps;
             return Ok(());

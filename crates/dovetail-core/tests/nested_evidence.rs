@@ -9,7 +9,9 @@ use dovetail_core::evidence::Session;
 use dovetail_core::finetype_ext::TypingRequest;
 use dovetail_core::nested_evidence::{
     nested_evidence, table_keys, NestedColumnEvidence, Shape, ELEMENT_SAMPLE, NESTED_MAX_FIELDS,
+    PARALLEL_MIN_COFILLED_ROWS, PARALLEL_MIN_COFILLED_SHARE,
 };
+use dovetail_core::unpick::{propose, Action, ExtractKind};
 
 fn fixture(name: &str) -> String {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -155,6 +157,116 @@ fn parallel_and_sibling_lists() {
     for lone in ["t.names", "t.reasons", "t.others"] {
         assert!(ev[lone].sibling_group.is_empty(), "{lone}");
     }
+}
+
+/// The parallel group of list `a` in a table whose first `both` rows fill
+/// lists `a` and `b` with equal lengths and whose next `only_a` rows fill
+/// `a` alone.
+fn parallel_group_of(both: i64, only_a: i64) -> Vec<String> {
+    let ev = by_path(&run(&format!(
+        "CREATE TABLE t AS SELECT
+             i AS id,
+             list_transform(range(i % 2 + 1), lambda k: 'a' || i || k) AS a,
+             CASE WHEN i < {both} THEN list_transform(range(i % 2 + 1), lambda k: 'b' || i || k) END AS b
+         FROM range({}) r(i);",
+        both + only_a
+    )));
+    ev["t.a"].parallel_group.clone()
+}
+
+#[test]
+fn lists_filled_together_on_enough_rows_are_parallel() {
+    let pair = vec!["a".to_string(), "b".to_string()];
+    let rows = PARALLEL_MIN_COFILLED_ROWS;
+    // Always filled together, on just enough rows.
+    assert_eq!(parallel_group_of(rows, 0), pair);
+    // Filled together on enough rows, with one more filling only one list.
+    assert_eq!(parallel_group_of(rows, 1), pair);
+    // One row fewer filling both is too few to show their lengths agree by
+    // more than chance, when more rows than that fill either.
+    assert!(parallel_group_of(rows - 1, 1).is_empty());
+    // A table with fewer rows filling either list than the least asks every
+    // one of them to fill both.
+    assert_eq!(parallel_group_of(rows - 1, 0), pair);
+    // Filled together on exactly the least share of the rows filling either.
+    let alone = (rows as f64 * (1.0 / PARALLEL_MIN_COFILLED_SHARE - 1.0)).round() as i64;
+    assert_eq!(parallel_group_of(rows, alone), pair);
+    // One more row filling only one list takes them under it.
+    assert!(parallel_group_of(rows, alone + 1).is_empty());
+}
+
+#[test]
+fn lists_mostly_filled_apart_are_judged_alone() {
+    // A cask depends on casks on 44 rows and on formulae on 28; one row
+    // names both, with lists of one length. That row says nothing of
+    // alignment, so each list is its own bridge.
+    let sql = "CREATE TABLE f AS SELECT 'f' || i AS name FROM range(5) r(i);
+         CREATE TABLE c AS SELECT
+             'c' || i AS token,
+             {'cask': CASE WHEN i < 44
+                  THEN list_transform(range(i % 2 + 1), lambda k: 'c' || ((i + k + 1) % 72)) END,
+              'formula': CASE WHEN i >= 43 AND i < 71
+                  THEN list_transform(range(i % 2 + 1), lambda k: 'f' || ((i + k) % 5)) END} AS depends_on
+         FROM range(72) r(i);";
+    let s = session(sql);
+    let keys = table_keys(&s).unwrap();
+    let rows = nested_evidence(&s, &keys).unwrap();
+    let ev = by_path(&rows);
+    assert!(ev["c.depends_on.cask"].parallel_group.is_empty());
+    assert!(ev["c.depends_on.formula"].parallel_group.is_empty());
+    let decisions = propose(&rows, &keys, &[]);
+    let table = |path: &str| {
+        let d = decisions
+            .iter()
+            .find(|d| d.table == "c" && d.column_path == path)
+            .unwrap();
+        let x = d
+            .extraction
+            .as_ref()
+            .unwrap_or_else(|| panic!("{path}: {:?}", d.evidence));
+        (x.kind, x.paths.clone())
+    };
+    assert_eq!(
+        table("depends_on.cask"),
+        (ExtractKind::ListOfKeys, vec!["depends_on.cask".to_string()])
+    );
+    assert_eq!(
+        table("depends_on.formula"),
+        (
+            ExtractKind::ListOfKeys,
+            vec!["depends_on.formula".to_string()]
+        )
+    );
+}
+
+#[test]
+fn a_map_records_how_widely_its_commonest_key_recurs() {
+    // Options: user_agent on 6 of 10 rows. Checksums: each row's own path.
+    let sql = "CREATE TABLE t AS SELECT
+             'r' || i AS id,
+             CASE WHEN i < 6 THEN MAP {'user_agent': 'ua', 'referer': 'r' || i}
+                  ELSE MAP {'cookies': 'c' || i} END AS opts,
+             CASE WHEN i % 2 = 0 THEN MAP {('patches/' || i || '.diff'): md5('p' || i)}
+                  ELSE MAP {('patches/' || i || '.diff'): md5('p' || i),
+                            ('patches/' || i || '-2.diff'): md5('q' || i)} END AS sums
+         FROM range(10) r(i);";
+    let s = session(sql);
+    let keys = table_keys(&s).unwrap();
+    let rows = nested_evidence(&s, &keys).unwrap();
+    let ev = by_path(&rows);
+    let share = |p: &str| ev[p].lengths.as_ref().unwrap().top_key_share;
+    assert_eq!(share("t.opts"), Some(0.6));
+    assert_eq!(share("t.sums"), Some(0.1));
+    let decisions = propose(&rows, &keys, &[]);
+    let by = |p: &str| decisions.iter().find(|d| d.column_path == p).unwrap();
+    assert_eq!(by("opts").action, Action::KeepNested);
+    assert_eq!(by("opts").guard, Some("option_bag"));
+    assert_eq!(
+        by("sums").action,
+        Action::ExtractTable,
+        "{:?}",
+        by("sums").evidence
+    );
 }
 
 #[test]

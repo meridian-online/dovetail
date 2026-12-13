@@ -42,7 +42,7 @@ The `.sql` header names dovetail's version, DuckDB's version and source id, the 
 
 Unpicking is a rewrite of the session's `src` catalogue. The file is attached read-only; `src` becomes an in-memory catalogue with a view of each of its tables. `unpick_run::apply` then runs up to `UNPICK_ROUNDS` (2) rounds, each one:
 
-1. **Measures** every nested path of every table (in a later round, of the tables the round before made) into `NestedColumnEvidence` rows: the column and each struct field below it, through structs only, to `NESTED_MAX_DEPTH` (4) levels. A row holds the shape, how many rows are populated, list lengths (min, median, 95th percentile, max, fixed length), element and key types, struct fields, whether field names look like values, overlaps of the elements with each table's candidate key, inner identifiers of a list of records, parallel and sibling lists, a key-value shape and a discriminator. Only these rows leave DuckDB; they are written to `memory.nested_evidence` once the rewrite stands.
+1. **Measures** every nested path of every table (in a later round, of the tables the round before made) into `NestedColumnEvidence` rows: the column and each struct field below it, through structs only, to `NESTED_MAX_DEPTH` (4) levels. A row holds the shape, how many rows are populated, list lengths (min, median, 95th percentile, max, fixed length), for a map the share of its rows holding its commonest key, element and key types, struct fields, whether field names look like values, overlaps of the elements with each table's candidate key, inner identifiers of a list of records, parallel and sibling lists, a key-value shape and a discriminator. Only these rows leave DuckDB; they are written to `memory.nested_evidence` once the rewrite stands.
 2. **Finds envelopes** (first round only): a table of the explorer's with exactly `ENVELOPE_MAX_ROWS` (1) row and one outermost path holding at least `ENVELOPE_MIN_RATIO` (20) times as many elements as rows (a list, a map, or a struct whose field names are values, reached through struct fields) is replaced under its own name by those elements as rows, its other columns folded onto every row as one struct column, `HEADER_COLUMN` (`header`). A map of lists unpacks both levels, as Homebrew's install analytics need. An envelope whose SQL does not bind is none, and its table is decided as any other.
 3. **Proposes** with `unpick::propose`, a pure function of the evidence rows, the tables' keys and the explorer's rejections.
 4. **Rewrites** `src` in one transaction: base relations move to `src.unpick_base`, each table that gives up or neatens a column becomes a view of the same name over its base, and each proposed table appears as a view beside it. For a sampled session, each derived relation also has a view over the full data in `src.unpick_full`.
@@ -81,7 +81,7 @@ The neatenings (`SimplifyKind`): `unwrap_struct` (a struct of one field, `ruby_s
 
 ### The guards
 
-A guard is a shape that should never become a table. It adds `KEEP_GUARD` (2.0) to keeping, more than every extract weight together, and names itself in the decision's `guard`. A guard that also names a neatening adds the same weight to neatening, so the guard rules out a table and the neatening's own weight then competes with keeping's prior.
+A guard is a shape that should never become a table. It adds `KEEP_GUARD` (2.0) to keeping, more than any extract score can reach, and names itself in the decision's `guard`. A guard that also names a neatening adds the same weight to neatening, so the guard rules out a table and the neatening's own weight then competes with keeping's prior.
 
 | Guard | Fires on | Example | Then |
 |---|---|---|---|
@@ -92,19 +92,24 @@ A guard is a shape that should never become a table. It adds `KEEP_GUARD` (2.0) 
 | `text_struct` | A struct with a `#text` field | `PMID`, `ArticleTitle` | `unwrap_text` |
 | `attribute_struct` | A struct whose field names are not data values | `versions`, `urls` | kept; a one-field struct takes `unwrap_struct` |
 | `inverted_index` | A map to integer lists with at least `INVERTED_INDEX_MIN_KEYS` (100) distinct keys | `abstract_inverted_index` | kept |
+| `option_bag` | A map whose values are single settings (scalars, `JSON` or `VARIANT`, not structs, maps or lists), with at most `OPTION_BAG_MAX_KEYS` (100) distinct keys, at most `OPTION_BAG_MAX_ENTRIES` (4) entries a row at the median, and its commonest key on at least `OPTION_BAG_MIN_KEY_SHARE` (0.5) of its rows | Homebrew's `url_specs`, a service's `environment_variables` | kept |
 | `singleton_list` | Never more than one element in a row | FHIR `telecom` | kept; a list of structs takes `collapse_singleton` |
 | `numeric_tuple` | A numeric list of fixed length 2 to `TUPLE_MAX_LEN` (4) | coordinates | kept |
 | `code_bag` | A list of values that are no table's keys | `aliases`, `package_ndc` | kept, unless it zips with a sibling |
 | `small_pair` | A key-value list, or a two-field list of structs where neither field points at a table | OpenTelemetry `attributes`, `resolves` | a key-value list repacks; otherwise kept |
 | `failed` | The column's rewrite did not build or bind in DuckDB | | kept; set by `unpick_run`, not the proposer |
 
+Six extract weights sum to 2.1, but they never all apply to one path: `EXTRACT_VALUE_NAMES` is for maps and structs only, `EXTRACT_KEYS` for lists of values only, and `EXTRACT_RECORDS` and `EXTRACT_INNER_ID` for lists of records only. The most a path can score is 1.2, a list of keys holding several values that zips (`EXTRACT_KEYS`, `EXTRACT_MULTIPLE`, `EXTRACT_PARALLEL`); a list of records reaches 1.1 and a map or struct 0.7. A guarded path gains no extract weight, save a bag of codes that zips, which sheds its guard first, so keeping a guarded path scores 2.35 with the prior, above anything extracting can reach.
+
+The option-bag guard tells a bag of settings from a map keyed by data. A bag offers a fixed set of options, so the common ones recur: one key is on most of the rows that fill the map, and each row sets a handful. A map keyed by data holds each row's own keys (file paths, dates), so no key reaches a majority, or holds a record per key (a platform's file, a concept's units), which is a row of a table whatever its keys. A map whose values are scalars with keys that recur on most rows (a platform to a checksum) is kept: it reads as a sparse struct as well as a table, and keeping it costs the explorer one decision.
+
 A key-value list repacks to a struct when it has at most `REPACK_STRUCT_MAX_KEYS` (20) distinct keys, no key repeats within a row, and at least `REPACK_STRUCT_MIN_KEY_REUSE` (0.5) of its keys appear on more than one row; otherwise to a map. A list whose key repeats within a row is never repacked, since that would lose values; it falls to the other rules. A `JSON` value and a list of lists are kept with a sentence and no guard. A path inside an extracted path travels with that table, a struct holding an extracted path is not neatened, and a path inside a neatened path is not neatened again.
 
 ### Grouping, names and keys
 
-Rows are scored alone, then grouped. A parallel group (sibling lists whose lengths agree on at least `PARALLEL_MIN_AGREEMENT`, 0.98, of rows where both are populated) zips into one `zipped_arrays` table when one member makes a table alone, or when it has at least two lists, a 95th-percentile length above one, and is not all fixed-length tuples of at most `TUPLE_MAX_LEN`. Its members shed `code_bag` and gain `EXTRACT_PARALLEL`. Then sibling lists of one element type and target (a scalar list's target needs `SIBLING_TARGET_MIN_OVERLAP`, 0.5) that each make a table combine into one `combined_siblings` table. Zipping comes before combining; a `subtype_array` never zips.
+Rows are scored alone, then grouped. A parallel group (sibling lists whose lengths agree on at least `PARALLEL_MIN_AGREEMENT`, 0.98, of rows where both are populated, and that are both filled on at least `PARALLEL_MIN_COFILLED_ROWS`, 5, rows, or on every row filling either when fewer than that fill either, and on at least `PARALLEL_MIN_COFILLED_SHARE`, 0.5, of the rows filling either) zips into one `zipped_arrays` table when one member makes a table alone, or when it has at least two lists, a 95th-percentile length above one, and is not all fixed-length tuples of at most `TUPLE_MAX_LEN`. Its members shed `code_bag` and gain `EXTRACT_PARALLEL`. Then sibling lists of one element type and target (a scalar list's target needs `SIBLING_TARGET_MIN_OVERLAP`, 0.5) that each make a table combine into one `combined_siblings` table. Zipping comes before combining; a `subtype_array` never zips.
 
-A proposed table is named `<parent>_<last path segment>`; a combined one `<parent>_<the struct holding its lists, or the words their names end with, made singular>`. A name a table already has takes `_2`, `_3` and so on: a proposal never hides or replaces the explorer's table.
+A proposed table is named `<parent>_<last path segment>`; a combined one `<parent>_<the struct holding its lists, or the words their names end with, made singular>`. A name a table already has takes `_2`, `_3` and so on: a proposal never hides or replaces the explorer's table, and two proposals that want one name (`depends_on.cask` and `conflicts_with.cask` both want `cask_cask`) stay two tables, the second taking the suffix. A word is made singular by its ending (`dependencies`, `boxes`, `formulae`, `orders`); a last word ending in `os`, `us` or `is` after a stem holding a vowel is left as it is (`macos`, `status`, `analysis`), since those endings are usually part of the word, while after a stem of consonants alone it is an initialism's plural (`skus`, `cpus`).
 
 A child points at its parent's preferred key: a column named `id` or `<singular table>_id` first, then a name whose last word is `id` or `key`, then the rest, ties to schema order. The pointer is named `<singular parent>_<key>`, or the key unchanged when its words already hold the parent's name (`orders.order_id` gives `order_id`, `orders.id` gives `order_id`, `issues.number` gives `issue_number`). A parent with no key gives its children `parent_row`: for a table of the file it is the file's `rowid`, read through a view, the same on every run; for any other relation it is numbered once per build, and the model's `warnings` say so. A column the table adds (a pointer, `position`, `key`, `kind`, `header`, `parent_row`) takes its name first: a record field of that name becomes `<name>_2` and is never a key or pointer, and a list's item of that name is renamed.
 
@@ -146,6 +151,8 @@ A child points at its parent's preferred key: a column named `id` or `<singular 
 | `NESTED_MAX_FIELDS` | 1,000 | `nested_evidence/mod.rs` |
 | `ELEMENT_SAMPLE` | 100,000 (more elements are sampled, not bounded) | `nested_evidence/mod.rs` |
 | `PARALLEL_MIN_AGREEMENT` | 0.98 | `nested_evidence/mod.rs` |
+| `PARALLEL_MIN_COFILLED_ROWS` | 5 | `nested_evidence/mod.rs` |
+| `PARALLEL_MIN_COFILLED_SHARE` | 0.5 | `nested_evidence/mod.rs` |
 | `PARALLEL_MAX_SIBLINGS` | 32 | `nested_evidence/mod.rs` |
 | `DISCRIMINATOR_MIN_EXPLAINED` | 0.90 | `nested_evidence/mod.rs` |
 | `DISCRIMINATOR_MAX_DISTINCT` | 50 | `nested_evidence/mod.rs` |
@@ -160,6 +167,9 @@ A child points at its parent's preferred key: a column named `id` or `<singular 
 | `REPACK_STRUCT_MIN_KEY_REUSE` | 0.5 | `unpick/mod.rs` |
 | `TUPLE_MAX_LEN` | 4 | `unpick/mod.rs` |
 | `INVERTED_INDEX_MIN_KEYS` | 100 | `unpick/mod.rs` |
+| `OPTION_BAG_MIN_KEY_SHARE` | 0.5 | `unpick/mod.rs` |
+| `OPTION_BAG_MAX_ENTRIES` | 4 | `unpick/mod.rs` |
+| `OPTION_BAG_MAX_KEYS` | 100 | `unpick/mod.rs` |
 | `EXTRACT_KEYS`, `EXTRACT_RECORDS`, `EXTRACT_INNER_ID`, `EXTRACT_MULTIPLE`, `EXTRACT_VALUE_NAMES`, `EXTRACT_PARALLEL` | 0.6, 0.3, 0.2, 0.3, 0.4, 0.3 | `unpick/mod.rs` |
 | `SIMPLIFY_WRAPPER`, `SIMPLIFY_SINGLETON`, `SIMPLIFY_KEY_VALUE` | 0.5 each | `unpick/mod.rs` |
 | `KEEP_GUARD` | 2.0 | `unpick/mod.rs` |
@@ -200,6 +210,9 @@ Each decision, with its reason.
 - **Sibling lists group only on a shared target.** Scalar lists combine only when they point at the same table; lists of structs or maps with one element type combine when their targets agree or neither has one (`vulnerabilities.open` and `vulnerabilities.patched`).
 - **Aligned lists zip when one makes a table alone, or when their alignment is itself the evidence** of a hidden list of records (at least two lists, longer than one element at the 95th percentile, not all tuples). A zipped table is keyed by parent and `position`; its anchor list's items are a pointer column, not a key.
 - **A subtype's child list never zips**, since zipping would lose its filter.
+- **Lists align only on rows that fill both.** A row filling one list says nothing of alignment, and short lists agree by chance (two lists of one or two elements match on a row about half the time), so at least 5 rows must fill both, about one chance in thirty-two of agreeing by luck, and those rows must be at least half of the rows filling either. A table with fewer than five rows filling either list cannot show five, so there every such row must fill both. Lists storing one list of records column by column are filled together; lists mostly filled apart are independent, and each is judged alone.
+- **A small bag of options stays a map.** The design excludes small heterogeneous option bags from the maps that become tables. A map of single settings whose commonest key is on a majority of its rows, with a handful of entries a row and at most a hundred keys, is such a bag; a map keyed by data has no majority key, since each row holds its own, or holds a record per key. The rule reads only what is measured: the map's value type, its distinct keys, its entries a row and its commonest key's share of rows.
+- **A plural that is not a plural keeps its name.** A word's last `os`, `us` or `is` after a vowel is left alone: a plural left as it is reads better than a wrong singular (`macos` is not the plural of `maco`).
 - **A pointer by integer needs a name.** Dense integer keys match by chance, so an integer list or field points at a table only when its name shares a whole word with the key column or table, generic words aside; `qty` or `reorder_level` never points at `orders.order_id`.
 - **The child's pointer is named for its parent.** `<singular parent>_<key>`, so `orders.id` and `line_items[].id` do not collide, the common shape of nested JSON.
 - **A parent's key is chosen by name, then schema order.** `id` or `<table>_id`, then a name ending in `id` or `key`; sorting by name instead would point children at `body` or `created_at`.
@@ -255,7 +268,7 @@ DOVETAIL_CORPUS=/path/to/corpus DOVETAIL_UPDATE_RESULTS=1 \
   cargo test -p dovetail-core --no-default-features --test nested_corpus_eval -- --nocapture
 ```
 
-`DOVETAIL_UPDATE_RESULTS=1` rewrites the `# Nested baseline` section at the end of `tests/role-corpus/RESULTS.md`. The test asserts only what must hold with untuned weights: every landing and every derived table's SQL runs, no kept column is split out, and table precision is at least 0.8. Recall is recorded, not asserted.
+`DOVETAIL_UPDATE_RESULTS=1` rewrites the `# Nested baseline` section at the end of `tests/role-corpus/RESULTS.md`, before the quality checks, so a failing run is still recorded. The test asserts only what must hold with untuned weights, in this order: every landing's SQL runs; unpicking ran to the end (not abandoned, no round failed, no rewrite kept with guard `failed`) and made at least one derived table; every derived table's SQL runs against the file alone; at least one proposed table matches the key, so the checks after it cannot pass on an empty run; no kept column is split out; and table precision is at least 0.8. Recall and the rest of the table are recorded, not asserted.
 
 The first baseline, on Homebrew's files of 13 December 2026, does not meet the last two. Every landing and derived SQL ran. Table precision is 0.50 and recall 0.60 (12 of 24 proposed tables match the key's 20); 23 of 26 kept columns stay nested; 10 of 12 matched keys, 14 of 15 pointers and 9 of 12 roles are right. What it shows:
 

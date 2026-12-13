@@ -15,8 +15,8 @@
 //!
 //! A guard is a named shape that should never become a table (a list that
 //! always holds one element, a coordinate pair, a bag of codes pointing
-//! nowhere). A guard adds [`KEEP_GUARD`] to keeping, more than every extract
-//! weight together. A guard that also names a neatening adds the same weight
+//! nowhere). A guard adds [`KEEP_GUARD`] to keeping, more than any extract
+//! score can reach (see [`KEEP_GUARD`]). A guard that also names a neatening adds the same weight
 //! to neatening, so the guard settles that no table is made and the
 //! neatening's own weight then competes with keeping's prior.
 //!
@@ -36,8 +36,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::nested_evidence::{InnerId, KeyOverlap, NestedColumnEvidence, Shape, TableKey};
+use crate::nested_evidence::{InnerId, KeyOverlap, Lengths, NestedColumnEvidence, Shape, TableKey};
 use crate::nested_key::KeptAs;
+use crate::nested_type::{parse_type, NestedType};
 use crate::relate::type_family;
 
 mod group;
@@ -69,6 +70,20 @@ pub const INVERTED_INDEX_MIN_KEYS: i64 = 100;
 /// The share of distinct keys a key-value list must reuse across rows to
 /// repack into a struct.
 pub const REPACK_STRUCT_MIN_KEY_REUSE: f64 = 0.5;
+/// The share of a map's populated rows its commonest key must be on for the
+/// map to be a bag of options. A majority: when most rows set the same key,
+/// that key is a setting the map offers, not a value of each row's own, as a
+/// file path or a date would be. Each row of a map keyed by data holds its
+/// own keys, so none reaches a majority.
+pub const OPTION_BAG_MIN_KEY_SHARE: f64 = 0.5;
+/// The most entries a typical row (the median) of a bag of options holds. A
+/// bag sets a handful of options a row; a row holding more is a series of
+/// values (a month per entry, a file per entry) that reads as rows.
+pub const OPTION_BAG_MAX_ENTRIES: f64 = 4.0;
+/// The most distinct keys a bag of options has across its table. The options
+/// a format offers run to dozens; past a hundred, the keys are open-ended
+/// data, the same line [`INVERTED_INDEX_MIN_KEYS`] draws.
+pub const OPTION_BAG_MAX_KEYS: i64 = 100;
 
 // --- Weights -----------------------------------------------------------------
 
@@ -93,8 +108,17 @@ pub const SIMPLIFY_WRAPPER: f64 = 0.5;
 pub const SIMPLIFY_SINGLETON: f64 = 0.5;
 /// For neatening: a list of key-value pairs repacks into a struct or map.
 pub const SIMPLIFY_KEY_VALUE: f64 = 0.5;
-/// For keeping, when a guard fires: more than every extract weight together,
-/// so no extract score beats it.
+/// For keeping, when a guard fires: more than any extract score can reach, so
+/// no extract score beats it. The six extract weights sum to 2.1, but they
+/// never all apply to one path: [`EXTRACT_VALUE_NAMES`] is for maps and
+/// structs only, [`EXTRACT_KEYS`] for lists of values only, and
+/// [`EXTRACT_RECORDS`] and [`EXTRACT_INNER_ID`] for lists of records only. The
+/// most a path can score is 1.2, a list of keys holding several values that
+/// zips ([`EXTRACT_KEYS`], [`EXTRACT_MULTIPLE`], [`EXTRACT_PARALLEL`]); a list
+/// of records reaches 1.1 and a map or struct 0.7. A guarded path gains no
+/// extract weight, save a bag of codes that zips, which sheds its guard
+/// first; with [`KEEP_PRIOR`], keeping a guarded path scores 2.35, above the
+/// 1.2 any path can reach.
 pub const KEEP_GUARD: f64 = 2.0;
 
 // --- Column names ------------------------------------------------------------
@@ -543,6 +567,17 @@ fn score_map(s: &mut Scored, cx: &Context) {
         );
         return;
     }
+    if let Some(top) = option_bag(lengths, value) {
+        s.guard(
+            "option_bag",
+            format!(
+                "a bag of options: {keys} distinct keys, the commonest on {} of rows, {} a row at the median, each value a single setting rather than a record",
+                percent(top),
+                lengths.median
+            ),
+        );
+        return;
+    }
     s.extract(EXTRACT_VALUE_NAMES, "its keys are data values".to_string());
     multiple(s, lengths.max, lengths.median);
     let targets = pointer(ev, ev.key_type.as_deref().unwrap_or(""))
@@ -556,6 +591,30 @@ fn score_map(s: &mut Scored, cx: &Context) {
         targets,
         Some(KEY_COLUMN.into()),
     ));
+}
+
+/// The commonest key's share of rows, when a map of `value` values is a bag
+/// of options: each value a single setting (a scalar, or `JSON` or a
+/// `VARIANT`, which hold values of several shapes), at most
+/// [`OPTION_BAG_MAX_KEYS`] distinct keys, at most [`OPTION_BAG_MAX_ENTRIES`]
+/// entries a row at the median, and one key on at least
+/// [`OPTION_BAG_MIN_KEY_SHARE`] of rows. A map whose values are structs, maps
+/// or lists holds a record per key, which is a row of a table whatever its
+/// keys.
+fn option_bag(lengths: &Lengths, value: &str) -> Option<f64> {
+    let record = matches!(
+        parse_type(value),
+        Ok(NestedType::Struct(_)
+            | NestedType::Map(..)
+            | NestedType::List(_)
+            | NestedType::Array(..))
+    );
+    let top = lengths.top_key_share?;
+    let small = lengths
+        .distinct_elements
+        .is_some_and(|k| k <= OPTION_BAG_MAX_KEYS)
+        && lengths.median <= OPTION_BAG_MAX_ENTRIES + EPS;
+    (!record && small && top >= OPTION_BAG_MIN_KEY_SHARE - EPS).then_some(top)
 }
 
 fn score_value_list(s: &mut Scored, cx: &Context) {
@@ -1090,6 +1149,7 @@ mod tests {
                 total_elements: 200,
                 distinct_elements: None,
                 fixed: None,
+                top_key_share: None,
             }),
             element_type: None,
             key_type: None,
@@ -1162,6 +1222,7 @@ mod tests {
             total_elements: 100 * (min + max) / 2,
             distinct_elements: None,
             fixed: (min == max).then_some(min),
+            top_key_share: None,
         })
     }
 
@@ -1254,6 +1315,81 @@ mod tests {
         assert_eq!(d.guard, Some("inverted_index"));
         assert_eq!(d.kept_as, Some(KeptAs::Map));
         keep_is_largest(&d);
+    }
+
+    /// A map of `value` values whose `distinct` keys recur so that the
+    /// commonest is on `top` of its rows, `median` entries a row.
+    fn keyed_map(value: &str, distinct: i64, top: f64, median: f64) -> NestedColumnEvidence {
+        let mut r = at(row(Shape::Map), "t", "m");
+        r.key_type = Some("VARCHAR".into());
+        r.element_type = Some(value.into());
+        r.all_fields_same_type = true;
+        r.field_names_look_like_values = true;
+        r.lengths = Some(Lengths {
+            median,
+            distinct_elements: Some(distinct),
+            top_key_share: Some(top),
+            ..lengths(1, 3).unwrap()
+        });
+        r
+    }
+
+    fn option_bag_kept(d: &Decision) {
+        assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+        assert_eq!(d.guard, Some("option_bag"));
+        assert_eq!(d.kept_as, Some(KeptAs::Map));
+        assert!(d.evidence[0].contains("options"), "{:?}", d.evidence);
+        keep_is_largest(d);
+    }
+
+    fn map_extracted(d: &Decision) {
+        assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+        assert_eq!(d.guard, None);
+        assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::MapKeys);
+    }
+
+    #[test]
+    fn a_small_bag_of_options_stays_a_map() {
+        // Download options: seven keys, the commonest on most rows, two a
+        // row, values of mixed shapes.
+        option_bag_kept(&one(keyed_map("JSON", 7, 0.85, 2.0)));
+        // Environment variables: text values, one setting most rows carry.
+        option_bag_kept(&one(keyed_map("VARCHAR", 38, 0.55, 1.0)));
+    }
+
+    #[test]
+    fn a_map_keyed_by_data_of_the_same_size_still_extracts() {
+        // File path to checksum: as few entries a row, but each row's keys
+        // are its own, so no key is on most rows.
+        map_extracted(&one(keyed_map("VARCHAR", 38, 0.18, 1.0)));
+        // Platform to a record: every row carries the same keys, but each
+        // value is a record of its own fields.
+        map_extracted(&one(keyed_map(
+            "STRUCT(url VARCHAR, sha256 VARCHAR)",
+            7,
+            1.0,
+            2.0,
+        )));
+        map_extracted(&one(keyed_map("MAP(VARCHAR, JSON)", 7, 1.0, 2.0)));
+        map_extracted(&one(keyed_map("VARCHAR[]", 7, 1.0, 2.0)));
+    }
+
+    #[test]
+    fn the_option_bag_guard_holds_to_its_bounds() {
+        let bag = |distinct, top, median| one(keyed_map("VARCHAR", distinct, top, median));
+        // The commonest key's share of rows.
+        option_bag_kept(&bag(7, OPTION_BAG_MIN_KEY_SHARE, 2.0));
+        map_extracted(&bag(7, OPTION_BAG_MIN_KEY_SHARE - 0.01, 2.0));
+        // Entries a row at the median.
+        option_bag_kept(&bag(7, 0.9, OPTION_BAG_MAX_ENTRIES));
+        map_extracted(&bag(7, 0.9, OPTION_BAG_MAX_ENTRIES + 0.5));
+        // Distinct keys across the table.
+        option_bag_kept(&bag(OPTION_BAG_MAX_KEYS, 0.9, 2.0));
+        map_extracted(&bag(OPTION_BAG_MAX_KEYS + 1, 0.9, 2.0));
+        // A map whose keys were not read has no share, and is not guarded.
+        let mut unmeasured = keyed_map("VARCHAR", 7, 0.9, 2.0);
+        unmeasured.lengths.as_mut().unwrap().top_key_share = None;
+        map_extracted(&one(unmeasured));
     }
 
     #[test]
