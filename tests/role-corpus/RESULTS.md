@@ -821,8 +821,8 @@ Tables and databases that could not be loaded or scored, and why.
 
 brewtrend landed by survey, unpicked with the proposer's weights as built (not tuned against this set) and scored against `nested/brewtrend.json`. Written by the `nested_corpus_eval` test's `brewtrend_baseline` with `DOVETAIL_UPDATE_RESULTS=1`; Homebrew publishes only the current day's files, so a later fetch may move the counts.
 
-Stamp: fetched 2026-12-13, floor typing, dovetail d4f738a-dirty
+Stamp: fetched 2026-12-13, floor typing, dovetail ae8476e
 
 | set | tables P / R | F | kept retained | simplified | keys | pointers | roles | extra | missed | over-split |
 |---|---|---|---|---|---|---|---|---|---|---|
-| brewtrend | 0.50 / 0.60 | 0.53 | 23/26 | 0/0 | 10/12 | 14/15 | 9/12 | cask_artifacts_artifact, cask_depends_on, cask_language_variations_artifacts, cask_url_specs, formula_build_dependency, formula_environment_variables, formula_head_dependency, formula_open, formula_patched, formula_post_install_steps_post_install_step, formula_uses_from_macos, formula_uses_from_macos_bounds | cask_depends_on_cask, cask_depends_on_formula, cask_install, cask_rename, formula_dependency, formula_install, formula_versioned, formula_vulnerability | cask.depends_on, cask.url_specs, formula.service |
+| brewtrend | 0.67 / 0.70 | 0.68 | 26/26 | 0/0 | 12/14 | 16/19 | 11/14 | cask_language_variations_artifacts, formula_build_dependency, formula_head_dependency, formula_open, formula_patched, formula_uses_from_macos, formula_uses_from_macos_bounds | cask_install, cask_rename, formula_dependency, formula_install, formula_versioned, formula_vulnerability | - |
