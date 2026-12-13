@@ -24,8 +24,8 @@ use crate::nested_evidence::{KEY_VALUE_EXTRA_NAMES, KEY_VALUE_KEY_NAMES, KEY_VAL
 use crate::nested_type::{path_text, NestedType};
 use crate::relate::quote;
 use crate::unpick::{
-    singular, Action, Decision, ExtractKind, Extraction, SimplifyKind, KEY_COLUMN, PARENT_ROW,
-    POSITION, SOURCE_COLUMN,
+    pointer_name, singular, Action, Decision, ExtractKind, Extraction, SimplifyKind, KEY_COLUMN,
+    PARENT_ROW, POSITION, SOURCE_COLUMN,
 };
 
 /// The column a map's or a struct's values land in when they are not a
@@ -140,10 +140,16 @@ fn from(parent: &str) -> Result<String, String> {
     Ok(format!("{} AS {}", relation(parent)?, q(PARENT_ALIAS)))
 }
 
-/// The relation `table` with its row number first, as [`PARENT_ROW`]. Its
-/// result must be held, as a table, and read by the parent's template and its
-/// children's, so both see one numbering.
-pub fn numbered_sql(table: &str) -> Result<Template, String> {
+/// The relation `table` with its row number first, as [`PARENT_ROW`].
+///
+/// Its result must be held, as a table, and read by the parent's template and
+/// its children's, so both see one numbering. The numbering is stable only
+/// within that one materialisation: another run may number the rows
+/// differently, so nothing should persist `parent_row` values or compare them
+/// across runs. `columns` are the table's own, and one already named
+/// `parent_row` is an error rather than a second column of that name.
+pub fn numbered_sql(table: &str, columns: &[(String, NestedType)]) -> Result<Template, String> {
+    refuse_parent_row(table, columns)?;
     Ok(Template {
         text: format!(
             "SELECT row_number() OVER () AS {}, * FROM {}",
@@ -153,62 +159,174 @@ pub fn numbered_sql(table: &str) -> Result<Template, String> {
     })
 }
 
+fn refuse_parent_row(table: &str, columns: &[(String, NestedType)]) -> Result<(), String> {
+    if columns
+        .iter()
+        .any(|(n, _)| n.eq_ignore_ascii_case(PARENT_ROW))
+    {
+        return Err(format!(
+            "{table} already has a column named {PARENT_ROW}, so its rows cannot be numbered under that name"
+        ));
+    }
+    Ok(())
+}
+
 // --- Column names ------------------------------------------------------------
 
-/// The output columns of one SELECT: a name already taken, ignoring case as
-/// DuckDB does, takes `_2`, `_3` and so on.
+/// The output columns of one SELECT, names compared ignoring case as DuckDB
+/// does. An element column whose name is taken takes `_2`, `_3` and so on,
+/// unless the extraction names it as a key or pointer column: renaming that
+/// would leave the key or pointer naming the wrong column, so it is an error.
 struct Names {
     taken: BTreeSet<String>,
+    fixed: BTreeSet<String>,
 }
 
 impl Names {
-    fn new(reserved: &[String]) -> Names {
-        Names {
-            taken: reserved.iter().map(|n| n.to_lowercase()).collect(),
+    fn take(&mut self, want: &str) -> Result<String, String> {
+        if self.taken.insert(want.to_lowercase()) {
+            return Ok(want.to_string());
         }
-    }
-
-    fn take(&mut self, want: &str) -> String {
-        let mut name = want.to_string();
+        if self.fixed.contains(&want.to_lowercase()) {
+            return Err(format!(
+                "the key or pointer column {want} shares its name with another column of the table"
+            ));
+        }
         let mut n = 2;
-        while !self.taken.insert(name.to_lowercase()) {
-            name = format!("{want}_{n}");
+        loop {
+            let name = format!("{want}_{n}");
+            if self.taken.insert(name.to_lowercase()) {
+                return Ok(name);
+            }
             n += 1;
         }
-        name
     }
 }
 
 /// `source` as output columns: a struct's fields one column each, anything
 /// else one column named `whole`.
-fn spread(source: &str, ty: &NestedType, whole: &str, names: &mut Names) -> Vec<String> {
+fn spread(
+    source: &str,
+    ty: &NestedType,
+    whole: &str,
+    names: &mut Names,
+) -> Result<Vec<String>, String> {
     match ty {
         NestedType::Struct(fields) => fields
             .iter()
-            .map(|(f, _)| format!("{source}.{} AS {}", q(f), q(&names.take(f))))
+            .map(|(f, _)| Ok(format!("{source}.{} AS {}", q(f), q(&names.take(f)?))))
             .collect(),
-        _ => vec![format!("{source} AS {}", q(&names.take(whole)))],
+        _ => Ok(vec![format!("{source} AS {}", q(&names.take(whole)?))]),
     }
 }
 
 // --- Extractions -------------------------------------------------------------
 
+/// What every SELECT of one proposed table shares.
+struct Child<'a> {
+    parent: &'a str,
+    /// Each pointer column: the parent's column it reads, and its name here.
+    pointers: Vec<(String, String)>,
+    /// The key and pointing columns besides the pointers, lower-cased.
+    fixed: BTreeSet<String>,
+}
+
+impl<'a> Child<'a> {
+    fn new(e: &'a Extraction) -> Child<'a> {
+        let pointers: Vec<(String, String)> = if e.parent_key.is_empty() {
+            vec![(PARENT_ROW.to_string(), PARENT_ROW.to_string())]
+        } else {
+            e.parent_key
+                .iter()
+                .map(|k| (k.clone(), pointer_name(&e.parent, k)))
+                .collect()
+        };
+        let own: BTreeSet<String> = pointers.iter().map(|(_, n)| n.to_lowercase()).collect();
+        let fixed = e
+            .key
+            .iter()
+            .chain(e.targets.iter().map(|t| &t.column))
+            .map(|n| n.to_lowercase())
+            .filter(|n| !own.contains(n))
+            .collect();
+        Child {
+            parent: &e.parent,
+            pointers,
+            fixed,
+        }
+    }
+
+    fn names(&self) -> Names {
+        Names {
+            taken: self
+                .pointers
+                .iter()
+                .map(|(_, n)| n.to_lowercase())
+                .collect(),
+            fixed: self.fixed.clone(),
+        }
+    }
+
+    /// The pointers as the inner SELECT reads them from the parent.
+    fn inner(&self) -> Vec<String> {
+        self.pointers
+            .iter()
+            .map(|(source, name)| {
+                if source == name {
+                    q(name)
+                } else {
+                    format!("{} AS {}", q(source), q(name))
+                }
+            })
+            .collect()
+    }
+
+    /// The pointers as the outer SELECT names them.
+    fn outer(&self) -> Vec<String> {
+        self.pointers.iter().map(|(_, n)| q(n)).collect()
+    }
+
+    /// The inner and outer columns of the pointers, then of a combined
+    /// table's source column holding `label`.
+    fn lead(
+        &self,
+        tag: Option<(&str, &str)>,
+        names: &mut Names,
+    ) -> Result<(Vec<String>, Vec<String>), String> {
+        let mut inner = self.inner();
+        let mut outer = self.outer();
+        if let Some((source, label)) = tag {
+            let name = q(&names.take(source)?);
+            inner.push(format!("{} AS {name}", lit(label)));
+            outer.push(name);
+        }
+        Ok((inner, outer))
+    }
+
+    fn from(&self) -> Result<String, String> {
+        from(self.parent)
+    }
+}
+
 /// The child table of an extraction: a SELECT over the parent.
 ///
-/// `parent_key` is the parent's pointer columns, which every child row
-/// carries first; `path_types` holds the type of each path the extraction
-/// consumes, by its dotted `column_path`.
+/// Every child row carries the parent's pointer first: each of the parent's
+/// `parent_key` columns, named by [`pointer_name`] (`orders.id` becomes
+/// `order_id`), or [`PARENT_ROW`] when `parent_key` is empty, read from the
+/// relation [`numbered_sql`] made. `path_types` holds the type of each path
+/// the extraction consumes, by its dotted `column_path`.
+///
+/// An element column whose name another column already has takes `_2`, `_3`
+/// and so on; one named in the extraction's `key` or `targets` cannot move,
+/// and a clash on it is an error.
 pub fn extraction_sql(
     e: &Extraction,
-    parent_key: &[String],
     path_types: &BTreeMap<String, NestedType>,
 ) -> Result<Template, String> {
-    if parent_key.is_empty() {
-        return Err(format!("{}: no parent key to carry", e.name));
-    }
     if e.paths.is_empty() {
         return Err(format!("{}: no path to extract", e.name));
     }
+    let child = Child::new(e);
     let ty = |path: &str| {
         path_types
             .get(path)
@@ -224,27 +342,24 @@ pub fn extraction_sql(
         }
         ExtractKind::ListOfKeys => {
             let item = item_name(e, first);
-            list_of_keys(&e.parent, parent_key, first, ty(first)?, &item, None)?
+            list_of_keys(&child, (first, ty(first)?), &item, None)?
         }
         ExtractKind::ListOfRecords | ExtractKind::SubtypeArray => list_of_records(
-            &e.parent,
-            parent_key,
+            &child,
             (first, ty(first)?),
             &item_name(e, first),
             None,
             e.filter.as_deref(),
         )?,
-        ExtractKind::MapKeys => map_keys(&e.parent, parent_key, first, ty(first)?, e)?,
-        ExtractKind::HomogeneousStruct => {
-            homogeneous_struct(&e.parent, parent_key, first, ty(first)?, e)?
-        }
+        ExtractKind::MapKeys => map_keys(&child, first, ty(first)?, e)?,
+        ExtractKind::HomogeneousStruct => homogeneous_struct(&child, first, ty(first)?, e)?,
         ExtractKind::ZippedArrays => {
             let typed = e
                 .paths
                 .iter()
                 .map(|p| Ok((p.as_str(), ty(p)?)))
                 .collect::<Result<Vec<_>, String>>()?;
-            zipped(&e.parent, parent_key, &typed)?
+            zipped(&child, &typed)?
         }
         ExtractKind::CombinedSiblings => {
             let source = e.source_column.as_deref().unwrap_or(SOURCE_COLUMN);
@@ -256,15 +371,8 @@ pub fn extraction_sql(
             for (path, label) in e.paths.iter().zip(&labels) {
                 let tag = Some((source, label.as_str()));
                 selects.push(match &e.item_column {
-                    Some(item) => list_of_keys(&e.parent, parent_key, path, ty(path)?, item, tag)?,
-                    None => list_of_records(
-                        &e.parent,
-                        parent_key,
-                        (path, ty(path)?),
-                        &whole,
-                        tag,
-                        None,
-                    )?,
+                    Some(item) => list_of_keys(&child, (path, ty(path)?), item, tag)?,
+                    None => list_of_records(&child, (path, ty(path)?), &whole, tag, None)?,
                 });
             }
             selects
@@ -308,38 +416,19 @@ fn element_of<'a>(path: &str, ty: &'a NestedType) -> Result<&'a NestedType, Stri
     }
 }
 
-/// The inner and outer columns of the parent key, then of a combined table's
-/// source column holding `label`.
-fn lead(
-    parent_key: &[String],
-    tag: Option<(&str, &str)>,
-    names: &mut Names,
-) -> (Vec<String>, Vec<String>) {
-    let mut inner: Vec<String> = parent_key.iter().map(|k| q(k)).collect();
-    let mut outer = inner.clone();
-    if let Some((source, label)) = tag {
-        let name = q(&names.take(source));
-        inner.push(format!("{} AS {name}", lit(label)));
-        outer.push(name);
-    }
-    (inner, outer)
-}
-
-/// `SELECT DISTINCT` the parent key and each non-null element: a list may
-/// repeat a value, and the distinct pair is the table's key. A JSON element is
-/// its string, or its first key when it is an object.
+/// `SELECT DISTINCT` the pointer and each non-null element: a list may repeat
+/// a value, and the distinct pair is the table's key. A JSON element is its
+/// string, or its first key when it is an object.
 fn list_of_keys(
-    parent: &str,
-    parent_key: &[String],
-    path: &str,
-    ty: &NestedType,
+    child: &Child,
+    (path, ty): (&str, &NestedType),
     item: &str,
     tag: Option<(&str, &str)>,
 ) -> Result<String, String> {
     let element = element_of(path, ty)?;
-    let mut names = Names::new(parent_key);
-    let (mut inner, mut outer) = lead(parent_key, tag, &mut names);
-    let item = q(&names.take(item));
+    let mut names = child.names();
+    let (mut inner, mut outer) = child.lead(tag, &mut names)?;
+    let item = q(&names.take(item)?);
     let list = expr(&parts(path));
     let values = if *element == NestedType::Json {
         let x = q(LAMBDA_X);
@@ -356,74 +445,62 @@ fn list_of_keys(
         "SELECT DISTINCT {} FROM (SELECT {} FROM {}) AS {} WHERE {item} IS NOT NULL",
         outer.join(", "),
         inner.join(", "),
-        from(parent)?,
+        child.from()?,
         q(ROWS_ALIAS)
     ))
 }
 
-/// The parent key, the element's 1-based position, a subtype's discriminator,
+/// The pointer, the element's 1-based position, a subtype's discriminator,
 /// then the element's fields spread, or the element whole as `whole`. A NULL
 /// element is no record and makes no row; the positions of the others still
 /// count it.
 fn list_of_records(
-    parent: &str,
-    parent_key: &[String],
+    child: &Child,
     (path, ty): (&str, &NestedType),
     whole: &str,
     tag: Option<(&str, &str)>,
     filter: Option<&str>,
 ) -> Result<String, String> {
     let element = element_of(path, ty)?;
-    let mut names = Names::new(parent_key);
-    let (mut inner, mut outer) = lead(parent_key, tag, &mut names);
+    let mut names = child.names();
+    let (mut inner, mut outer) = child.lead(tag, &mut names)?;
     let list = expr(&parts(path));
-    let position = q(&names.take(POSITION));
+    let position = q(&names.take(POSITION)?);
     inner.push(format!("generate_subscripts({list}, 1) AS {position}"));
-    let filter = filter.map(|f| {
-        let name = q(&names.take(last_segment(f)));
+    outer.push(position);
+    let mut only_filled = String::new();
+    if let Some(f) = filter {
+        let name = q(&names.take(last_segment(f))?);
         inner.push(format!("{} AS {name}", expr(&parts(f))));
-        name
-    });
+        outer.push(name);
+        only_filled = format!(" WHERE {list} IS NOT NULL");
+    }
     let el = q(ELEMENT);
     inner.push(format!("unnest({list}) AS {el}"));
-    outer.push(position);
-    let only_filled = if filter.is_some() {
-        format!(" WHERE {list} IS NOT NULL")
-    } else {
-        String::new()
-    };
-    outer.extend(filter);
-    outer.extend(spread(&el, element, whole, &mut names));
+    outer.extend(spread(&el, element, whole, &mut names)?);
     Ok(format!(
         "SELECT {} FROM (SELECT {} FROM {}{only_filled}) AS {} WHERE {el} IS NOT NULL",
         outer.join(", "),
         inner.join(", "),
-        from(parent)?,
+        child.from()?,
         q(ROWS_ALIAS)
     ))
 }
 
-/// The parent key, each entry's key, and its value: a struct's fields spread,
+/// The pointer, each entry's key, and its value: a struct's fields spread,
 /// anything else as [`VALUE_COLUMN`].
-fn map_keys(
-    parent: &str,
-    parent_key: &[String],
-    path: &str,
-    ty: &NestedType,
-    e: &Extraction,
-) -> Result<String, String> {
+fn map_keys(child: &Child, path: &str, ty: &NestedType, e: &Extraction) -> Result<String, String> {
     let NestedType::Map(_, value) = ty else {
         return Err(format!("{path} is a {}, not a map", ty.to_sql()));
     };
     let entries = format!("map_entries({})", expr(&parts(path)));
-    unpivoted(parent, parent_key, &entries, value, e, None)
+    unpivoted(child, &entries, value, e, None)
 }
 
 /// A struct whose field names are values: one row per non-null field, its
 /// name as the key and its value spread as a map's is.
 fn homogeneous_struct(
-    parent: &str,
-    parent_key: &[String],
+    child: &Child,
     path: &str,
     ty: &NestedType,
     e: &Extraction,
@@ -451,28 +528,27 @@ fn homogeneous_struct(
         })
         .collect();
     let entries = format!("[{}]", pairs.join(", "));
-    unpivoted(parent, parent_key, &entries, value, e, Some(&base))
+    unpivoted(child, &entries, value, e, Some(&base))
 }
 
-/// Rows from a list of `{key, value}` entries: the parent key, the key, the
+/// Rows from a list of `{key, value}` entries: the pointer, the key, the
 /// value spread. A NULL value, as a struct's empty field, makes no row.
 fn unpivoted(
-    parent: &str,
-    parent_key: &[String],
+    child: &Child,
     entries: &str,
     value: &NestedType,
     e: &Extraction,
     filled: Option<&str>,
 ) -> Result<String, String> {
-    let mut names = Names::new(parent_key);
+    let mut names = child.names();
     let el = q(ELEMENT);
-    let key = q(&names.take(e.item_column.as_deref().unwrap_or(KEY_COLUMN)));
-    let mut inner: Vec<String> = parent_key.iter().map(|k| q(k)).collect();
+    let key = q(&names.take(e.item_column.as_deref().unwrap_or(KEY_COLUMN))?);
+    let mut inner = child.inner();
     inner.push(format!("unnest({entries}) AS {el}"));
-    let mut outer: Vec<String> = parent_key.iter().map(|k| q(k)).collect();
+    let mut outer = child.outer();
     outer.push(format!("{el}.{} AS {key}", q(KEY_COLUMN)));
     let value_expr = format!("{el}.{}", q(VALUE_COLUMN));
-    outer.extend(spread(&value_expr, value, VALUE_COLUMN, &mut names));
+    outer.extend(spread(&value_expr, value, VALUE_COLUMN, &mut names)?);
     let only_filled = filled
         .map(|f| format!(" WHERE {f} IS NOT NULL"))
         .unwrap_or_default();
@@ -480,7 +556,7 @@ fn unpivoted(
         "SELECT {} FROM (SELECT {} FROM {}{only_filled}) AS {}",
         outer.join(", "),
         inner.join(", "),
-        from(parent)?,
+        child.from()?,
         q(ROWS_ALIAS)
     );
     if filled.is_some() {
@@ -492,23 +568,19 @@ fn unpivoted(
 /// Lists unnested in lockstep, one row per position up to the longest list in
 /// the row, the shorter padded with NULL. A scalar list lands in a column
 /// named for its path's last segment, singular; a list of structs spreads.
-fn zipped(
-    parent: &str,
-    parent_key: &[String],
-    lists: &[(&str, &NestedType)],
-) -> Result<String, String> {
-    let mut names = Names::new(parent_key);
-    let position = q(&names.take(POSITION));
+fn zipped(child: &Child, lists: &[(&str, &NestedType)]) -> Result<String, String> {
+    let mut names = child.names();
+    let position = q(&names.take(POSITION)?);
     let lengths: Vec<String> = lists
         .iter()
         .map(|(p, _)| format!("coalesce(len({}), 0)", expr(&parts(p))))
         .collect();
-    let mut inner: Vec<String> = parent_key.iter().map(|k| q(k)).collect();
+    let mut inner = child.inner();
     inner.push(format!(
         "unnest(range(1, greatest({}) + 1)) AS {position}",
         lengths.join(", ")
     ));
-    let mut outer: Vec<String> = parent_key.iter().map(|k| q(k)).collect();
+    let mut outer = child.outer();
     outer.push(position);
     for (i, (path, ty)) in lists.iter().enumerate() {
         let element = element_of(path, ty)?;
@@ -519,13 +591,13 @@ fn zipped(
             element,
             &singular(last_segment(path)),
             &mut names,
-        ));
+        )?);
     }
     Ok(format!(
         "SELECT {} FROM (SELECT {} FROM {}) AS {}",
         outer.join(", "),
         inner.join(", "),
-        from(parent)?,
+        child.from()?,
         q(ROWS_ALIAS)
     ))
 }
@@ -560,6 +632,7 @@ pub fn parent_sql(
     };
     let mut select = Vec::new();
     if with_row {
+        refuse_parent_row(table, columns)?;
         select.push(q(PARENT_ROW));
     }
     for (name, ty) in columns {
@@ -646,9 +719,15 @@ impl Rebuild<'_> {
 ///
 /// `keys` are the fields a [`SimplifyKind::RepackStruct`] makes, which it
 /// sorts; other kinds ignore them. A key-value list's key and value fields are
-/// found by name as measurement finds them. A repacked map keeps the first
-/// value of a key a row repeats and skips a NULL key, since a map holds each
-/// key once.
+/// found by name as measurement finds them. A NULL or empty list repacks to a
+/// NULL struct; a repacked map is NULL for a NULL list and empty for an empty
+/// one.
+///
+/// The proposer never repacks a list whose key repeats within a row of the
+/// sample. A repeat in a row the sample did not show is caught here as a
+/// safety net: both repacks keep the first value of the key and skip a NULL
+/// key, and the full pass counts such rows with [`repack_duplicates_sql`] to
+/// warn about them.
 pub fn simplify_expr(
     path: &[String],
     ty: &NestedType,
@@ -702,7 +781,7 @@ pub fn simplify_expr(
                 })
                 .collect();
             Ok(format!(
-                "CASE WHEN {p} IS NULL THEN NULL ELSE struct_pack({}) END",
+                "CASE WHEN len({p}) > 0 THEN struct_pack({}) END",
                 fields.join(", ")
             ))
         }
@@ -735,6 +814,27 @@ pub fn repack_keys_sql(table: &str, path: &[String], ty: &NestedType) -> Result<
             expr(path),
             from(table)?,
             q(ROWS_ALIAS)
+        ),
+    })
+}
+
+/// One row, one column `repeated_rows`: how many rows of `table` hold a
+/// key-value list at `path` whose key repeats within the row, the rows where
+/// a repack keeps only a key's first value.
+pub fn repack_duplicates_sql(
+    table: &str,
+    path: &[String],
+    ty: &NestedType,
+) -> Result<Template, String> {
+    let at = path_text(path);
+    let (k, _) = key_value(&at, ty)?;
+    let (x, y) = (q(LAMBDA_X), q(LAMBDA_Y));
+    let keys = format!("list_transform({}, lambda {x}: {x}.{k})", expr(path));
+    Ok(Template {
+        text: format!(
+            "SELECT count(*) AS {} FROM {} WHERE len(list_filter({keys}, lambda {y}: {y} IS NOT NULL))              > len(list_distinct({keys}))",
+            q("repeated_rows"),
+            from(table)?
         ),
     })
 }

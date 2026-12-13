@@ -377,21 +377,34 @@ Rules:
 **Produces:**
 
 ```rust
-/// A query over named base relations. `{{name}}` in `text` stands for the relation `name`.
+/// A query over named base relations. `{{name}}` in `text` stands for the relation `name`;
+/// `{{}}` stands for a literal `{`, and a relation name holding a brace is refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Template { pub text: String }
 impl Template {
     pub fn tables(&self) -> Vec<String>;                              // the names it reads, sorted, deduplicated
     pub fn render(&self, relation: &dyn Fn(&str) -> String) -> String;
 }
-/// The child table of an extraction: a SELECT over the parent.
-pub fn extraction_sql(e: &Extraction, parent_key: &[String], path_types: &BTreeMap<String, NestedType>) -> Result<Template, String>;
+/// The column a map's or a struct's values land in when they do not spread.
+pub const VALUE_COLUMN: &str = "value";
+/// The child table of an extraction: a SELECT over the parent. Its pointer columns are each of
+/// `e.parent_key` named by `unpick::pointer_name`, or `parent_row` when `e.parent_key` is empty.
+/// An element column whose name is taken takes `_2`; one named in `e.key` or `e.targets` is an error.
+pub fn extraction_sql(e: &Extraction, path_types: &BTreeMap<String, NestedType>) -> Result<Template, String>;
 /// The parent after its decisions: every column kept as it is, except extracted paths removed
 /// (a struct losing fields is rebuilt with struct_pack over the rest; a struct left with no
-/// field is dropped) and simplified paths rewritten. Adds `parent_row` when `with_row` is set.
-pub fn parent_sql(table: &str, columns: &[(String, NestedType)], decisions: &[Decision], with_row: bool) -> Result<Template, String>;
-/// The expression that neatens one path in place.
+/// field is dropped) and simplified paths rewritten. With `with_row`, `parent_row` comes first,
+/// read from the relation `numbered_sql` made. `repack_keys` holds each RepackStruct path's keys.
+pub fn parent_sql(table: &str, columns: &[(String, NestedType)], decisions: &[Decision], with_row: bool, repack_keys: &BTreeMap<String, Vec<String>>) -> Result<Template, String>;
+/// The expression that neatens one path in place. RepackStruct fields are sorted by name.
 pub fn simplify_expr(path: &[String], ty: &NestedType, kind: SimplifyKind, keys: &[String]) -> Result<String, String>;
+/// `SELECT row_number() OVER () AS parent_row, *` over `table`; held once, read by parent and children.
+/// An error when `columns` already has `parent_row`. Stable only within one materialisation.
+pub fn numbered_sql(table: &str, columns: &[(String, NestedType)]) -> Result<Template, String>;
+/// The sorted distinct keys (as text) of the key-value list at `path`: RepackStruct's fields.
+pub fn repack_keys_sql(table: &str, path: &[String], ty: &NestedType) -> Result<Template, String>;
+/// One row, `repeated_rows`: rows whose key-value list at `path` repeats a key, for the full pass's warning.
+pub fn repack_duplicates_sql(table: &str, path: &[String], ty: &NestedType) -> Result<Template, String>;
 ```
 
 SQL per kind (the implementer writes the exact text; each must run on DuckDB 2.0.1):
@@ -407,7 +420,7 @@ SQL per kind (the implementer writes the exact text; each must run on DuckDB 2.0
 - [ ] **Step 1:** Write `tests/unpick_sql.rs`. Each test builds a small table in an in-memory DuckDB, renders the template with `|t| quote(t)`, runs it and compares rows with the hand-written equivalent using `EXCEPT` both ways (zero rows each way and equal counts): one per `ExtractKind` (except `Envelope`, Task 6) and per `SimplifyKind`; `parent_sql_drops_extracted_fields_and_keeps_the_rest` (a struct `bottle` losing `stable.files` keeps `stable.rebuild`); `identifiers_needing_quotes_survive` (table `"my orders"`, columns `"from"`, `"#text"`, `"a ""b"`, a key value `it's`); `a_composite_parent_key_is_carried`; `template_names_and_renders_its_tables`.
 - [ ] **Step 2:** `cargo test -p dovetail-core --no-default-features --test unpick_sql`. Expected: fails to compile.
 - [ ] **Step 3:** Implement.
-- [ ] **Step 4:** Same command. Expected: 16 passed.
+- [ ] **Step 4:** Same command. Expected: 21 passed.
 - [ ] **Step 5:** fmt, clippy, commit `Emit the SQL that unpicks or neatens a nested column`.
 
 ---
@@ -416,7 +429,7 @@ SQL per kind (the implementer writes the exact text; each must run on DuckDB 2.0
 
 **Files:** Create `crates/dovetail-core/src/unpick_run.rs`, `crates/dovetail-core/tests/unpick_run.rs`; modify `crates/dovetail-core/src/evidence.rs`, `roles.rs`, `lib.rs`.
 
-**Interfaces — Consumes:** Tasks 3 to 5; `evidence::Session`.
+**Interfaces — Consumes:** Tasks 3 to 5; `evidence::Session`. From Task 5: `unpick_sql::{Template, VALUE_COLUMN, extraction_sql, parent_sql, simplify_expr, numbered_sql, repack_keys_sql, repack_duplicates_sql}` with the signatures in Task 5's block. A keyless parent's numbering (`numbered_sql`) is materialised once, and both the parent and its children are rendered over that one relation; repacked struct fields come out sorted by name, so a comparison with `answer.sql`'s `orders.attributes` goes field by field.
 
 **Produces:**
 

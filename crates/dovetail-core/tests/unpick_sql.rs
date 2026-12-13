@@ -12,10 +12,11 @@ use dovetail_core::finetype_ext::TypingRequest;
 use dovetail_core::nested_evidence::{nested_evidence, table_keys};
 use dovetail_core::nested_type::{parse_type, NestedType};
 use dovetail_core::unpick::{
-    propose, Action, Decision, ExtractKind, Extraction, Scores, SimplifyKind, PARENT_ROW,
+    propose, Action, Decision, ExtractKind, Extraction, Scores, SimplifyKind, Target, PARENT_ROW,
 };
 use dovetail_core::unpick_sql::{
-    extraction_sql, numbered_sql, parent_sql, repack_keys_sql, simplify_expr, Template,
+    extraction_sql, numbered_sql, parent_sql, repack_duplicates_sql, repack_keys_sql,
+    simplify_expr, Template,
 };
 
 fn quote(ident: &str) -> String {
@@ -139,10 +140,13 @@ fn neatened(table: &str, path: &str, kind: SimplifyKind) -> Decision {
     d
 }
 
+/// The child `x` makes of a parent keyed by `parent_key`, rendered.
 fn child(conn: &Connection, x: &Extraction, parent_key: &[&str]) -> String {
+    let mut x = x.clone();
+    x.parent_key = strings(parent_key);
     let paths: Vec<&str> = x.paths.iter().map(String::as_str).collect();
     let types = path_types(conn, &x.parent, &paths);
-    rendered(&extraction_sql(x, &strings(parent_key), &types).unwrap())
+    rendered(&extraction_sql(&x, &types).unwrap_or_else(|e| panic!("{e}")))
 }
 
 fn parent(
@@ -184,13 +188,13 @@ fn list_of_keys_is_distinct_and_skips_null_and_empty_lists() {
     );
 
     // A JSON list maps each element to its string or its first key.
-    let mut j = extraction(ExtractKind::ListOfKeys, "f", &["deps"], &["name", "dep"]);
+    let mut j = extraction(ExtractKind::ListOfKeys, "f", &["deps"], &["f_name", "dep"]);
     j.item_column = Some("dep".into());
     assert_same(
         &conn,
         &child(&conn, &j, &["name"]),
         "VALUES ('a', 'x'), ('a', 'y')",
-        &["name", "dep"],
+        &["f_name", "dep"],
     );
 }
 
@@ -222,13 +226,13 @@ fn list_of_records_numbers_from_one_and_skips_null_and_empty_lists() {
         ExtractKind::ListOfRecords,
         "m",
         &["bags"],
-        &["id", "position"],
+        &["m_id", "position"],
     );
     assert_same(
         &conn,
         &child(&conn, &m, &["id"]),
         "VALUES (1, 1, MAP {'a': 1}), (1, 2, MAP {'b': 2})",
-        &["id", "position", "bag"],
+        &["m_id", "position", "bag"],
     );
 }
 
@@ -241,21 +245,21 @@ fn map_keys_spread_a_struct_value() {
             ('d', MAP {'arm64': {'url': 'u3', 'sha': NULL}}))
             v(name, files);
         CREATE TABLE g AS SELECT * FROM (VALUES (1, MAP {'en': 'hello', 'fr': 'bonjour'})) v(id, words);");
-    let mut x = extraction(ExtractKind::MapKeys, "f", &["files"], &["name", "key"]);
+    let mut x = extraction(ExtractKind::MapKeys, "f", &["files"], &["f_name", "key"]);
     x.item_column = Some("key".into());
     assert_same(
         &conn,
         &child(&conn, &x, &["name"]),
         "VALUES ('a', 'arm64', 'u1', 's1'), ('a', 'x86', 'u2', 's2'), ('d', 'arm64', 'u3', NULL)",
-        &["name", "key", "url", "sha"],
+        &["f_name", "key", "url", "sha"],
     );
-    let mut y = extraction(ExtractKind::MapKeys, "g", &["words"], &["id", "key"]);
+    let mut y = extraction(ExtractKind::MapKeys, "g", &["words"], &["g_id", "key"]);
     y.item_column = Some("key".into());
     assert_same(
         &conn,
         &child(&conn, &y, &["id"]),
         "VALUES (1, 'en', 'hello'), (1, 'fr', 'bonjour')",
-        &["id", "key", "value"],
+        &["g_id", "key", "value"],
     );
 }
 
@@ -270,14 +274,14 @@ fn homogeneous_struct_unpivots_its_field_names() {
         ExtractKind::HomogeneousStruct,
         "f",
         &["files"],
-        &["name", "key"],
+        &["f_name", "key"],
     );
     x.item_column = Some("key".into());
     assert_same(
         &conn,
         &child(&conn, &x, &["name"]),
         "VALUES ('a', 'arm64', 'u1', 's1'), ('a', 'x86', 'u2', 's2'), ('c', 'x86', 'u3', 's3')",
-        &["name", "key", "url", "sha"],
+        &["f_name", "key", "url", "sha"],
     );
 }
 
@@ -294,7 +298,7 @@ fn zipped_arrays_unnest_in_lockstep() {
         ExtractKind::ZippedArrays,
         "f",
         &["conflicts_with", "conflicts_with_reasons"],
-        &["name", "position"],
+        &["f_name", "position"],
     );
     // A row whose lists disagree keeps every element, the shorter padded.
     assert_same(
@@ -303,7 +307,7 @@ fn zipped_arrays_unnest_in_lockstep() {
         "VALUES ('a', 1, 'b', 'old'), ('a', 2, 'c', 'clash'), ('d', 1, 'e', 'why'),
                 ('d', 2, NULL, 'extra'), ('e', 1, NULL, 'only')",
         &[
-            "name",
+            "f_name",
             "position",
             "conflicts_with",
             "conflicts_with_reason",
@@ -326,7 +330,7 @@ fn combined_siblings_name_their_list() {
         ExtractKind::CombinedSiblings,
         "f",
         &["build_dependencies", "dependencies"],
-        &["name", "kind", "dependency"],
+        &["f_name", "kind", "dependency"],
     );
     x.item_column = Some("dependency".into());
     x.source_column = Some("kind".into());
@@ -336,7 +340,7 @@ fn combined_siblings_name_their_list() {
         "VALUES ('a', 'dependencies', 'x'), ('a', 'dependencies', 'y'),
                 ('a', 'build_dependencies', 'z'),
                 ('c', 'dependencies', 'x'), ('c', 'build_dependencies', 'x')",
-        &["name", "kind", "dependency"],
+        &["f_name", "kind", "dependency"],
     );
 
     // Lists of records combine with a position.
@@ -344,14 +348,14 @@ fn combined_siblings_name_their_list() {
         ExtractKind::CombinedSiblings,
         "s",
         &["vulnerabilities.open", "vulnerabilities.patched"],
-        &["id", "kind", "position"],
+        &["s_id", "kind", "position"],
     );
     r.source_column = Some("kind".into());
     assert_same(
         &conn,
         &child(&conn, &r, &["id"]),
         "VALUES (1, 'open', 1, 'v1', 3), (1, 'patched', 1, 'v2', 1), (1, 'patched', 2, 'v3', 2)",
-        &["id", "kind", "position", "id_2", "score"],
+        &["s_id", "kind", "position", "id", "score"],
     );
 }
 
@@ -367,14 +371,14 @@ fn subtype_array_carries_its_discriminator() {
         ExtractKind::SubtypeArray,
         "events",
         &["shot.freeze_frame"],
-        &["id", "position"],
+        &["event_id", "position"],
     );
     x.filter = Some("type".into());
     assert_same(
         &conn,
         &child(&conn, &x, &["id"]),
         "VALUES (1, 1, 'shot', 7, 1.5), (1, 2, 'shot', 9, 2.5)",
-        &["id", "position", "type", "player", "x"],
+        &["event_id", "position", "type", "player", "x"],
     );
 }
 
@@ -449,7 +453,7 @@ fn repack_struct_makes_a_field_per_key() {
         &parent(&conn, "f", &[d], &repack),
         "VALUES (1, {'colour': 'red', 'size': 'L'}),
                 (2, {'colour': 'blue', 'size': NULL}),
-                (3, {'colour': NULL, 'size': NULL}),
+                (3, NULL::STRUCT(colour VARCHAR, size VARCHAR)),
                 (4, NULL::STRUCT(colour VARCHAR, size VARCHAR))",
         &["id", "attributes"],
     );
@@ -462,7 +466,9 @@ fn repack_struct_makes_a_field_per_key() {
 }
 
 #[test]
-fn repack_map_keeps_the_first_value_of_a_key() {
+/// The proposer never repacks a list whose key repeats in a row of the
+/// sample; a repeat in a row it did not see keeps the first value.
+fn repack_map_keeps_the_first_value_of_a_key_the_sample_did_not_repeat() {
     let conn = db("CREATE TABLE f AS SELECT * FROM (VALUES
             (1, [{'name': 'a', 'value': '1'}, {'name': 'b', 'value': '2'}, {'name': 'a', 'value': '3'}, {'name': NULL, 'value': '4'}]),
             (2, []),
@@ -527,54 +533,226 @@ fn parent_sql_drops_extracted_fields_and_keeps_the_rest() {
 
 #[test]
 fn identifiers_needing_quotes_survive() {
-    let conn = db(r##"CREATE TABLE "my orders" AS SELECT * FROM (VALUES
-            ('it''s', [{'#text': 'one', 'group': 1}, {'#text': 'two', 'group': 2}],
-                      {'#text': 'note', 'lang': 'en'},
-                      [{'key': 'it''s', 'value': 'v1'}, {'key': '{{x}}', 'value': 'v2'}],
-                      ['k''1', 'k''1']),
-            ('plain', NULL, NULL, NULL, NULL))
-            v("from", "a ""b", "#text", "select", "{{x}}");"##);
+    let conn = db(r##"CREATE TABLE "my orders" (
+            "from" VARCHAR,
+            "a ""b" STRUCT("#text" VARCHAR, "group" INTEGER)[],
+            "#text" STRUCT("#text" VARCHAR, lang VARCHAR),
+            "select" STRUCT("key" VARCHAR, "value" VARCHAR)[],
+            "{{x}}" VARCHAR[],
+            "order" MAP(VARCHAR, VARCHAR),
+            "where" STRUCT("it's" VARCHAR, "a b" VARCHAR, "{x}" VARCHAR),
+            "left" INTEGER[],
+            "when's" VARCHAR[],
+            "it's" VARCHAR[],
+            "o'clock" VARCHAR[],
+            "case" STRUCT("name" VARCHAR, "value" VARCHAR)[],
+            "in" STRUCT("a ""q" VARCHAR),
+            "end" STRUCT(x INTEGER)[]);
+        INSERT INTO "my orders" VALUES (
+            'it''s',
+            [{'#text': 'one', 'group': 1}, {'#text': 'two', 'group': 2}],
+            {'#text': 'note', 'lang': 'en'},
+            [{'key': 'it''s', 'value': 'v1'}, {'key': '{{x}}', 'value': 'v2'}],
+            ['k''1', 'k''1'],
+            MAP {'it''s': 'm1', '{y}': 'm2'},
+            {'it''s': 'w1', 'a b': NULL, '{x}': 'w3'},
+            [1, 2],
+            ['a', 'b'],
+            ['p', 'q'],
+            ['q'],
+            [{'name': 'n''1', 'value': 'c1'}],
+            {'a "q': 'i1'},
+            [{'x': 5}]);
+        INSERT INTO "my orders" ("from") VALUES ('plain');"##);
+    let t = "my orders";
+    let from = &["from"];
+    let pointer = "my order_from";
+
     let records = extraction(
         ExtractKind::ListOfRecords,
-        "my orders",
+        t,
         &["a \"b"],
-        &["from", "position"],
+        &[pointer, "position"],
     );
     assert_same(
         &conn,
-        &child(&conn, &records, &["from"]),
+        &child(&conn, &records, from),
         "VALUES ('it''s', 1, 'one', 1), ('it''s', 2, 'two', 2)",
-        &["from", "position", "#text", "group"],
+        &[pointer, "position", "#text", "group"],
     );
-    let mut keys = extraction(
-        ExtractKind::ListOfKeys,
-        "my orders",
-        &["{{x}}"],
-        &["from", "{{x}}"],
-    );
+    let mut keys = extraction(ExtractKind::ListOfKeys, t, &["{{x}}"], &[pointer, "{{x}}"]);
     keys.item_column = Some("{{x}}".into());
     assert_same(
         &conn,
-        &child(&conn, &keys, &["from"]),
+        &child(&conn, &keys, from),
         "VALUES ('it''s', 'k''1')",
-        &["from", "{{x}}"],
+        &[pointer, "{{x}}"],
     );
-    let decisions = [
-        extracted(records, "a \"b"),
-        extracted(keys, "{{x}}"),
-        neatened("my orders", "#text", SimplifyKind::UnwrapText),
-        neatened("my orders", "select", SimplifyKind::RepackStruct),
+    let mut map = extraction(ExtractKind::MapKeys, t, &["order"], &[pointer, "key"]);
+    map.item_column = Some("key".into());
+    assert_same(
+        &conn,
+        &child(&conn, &map, from),
+        "VALUES ('it''s', 'it''s', 'm1'), ('it''s', '{y}', 'm2')",
+        &[pointer, "key", "value"],
+    );
+    let mut fields = extraction(
+        ExtractKind::HomogeneousStruct,
+        t,
+        &["where"],
+        &[pointer, "key"],
+    );
+    fields.item_column = Some("key".into());
+    assert_same(
+        &conn,
+        &child(&conn, &fields, from),
+        "VALUES ('it''s', 'it''s', 'w1'), ('it''s', '{x}', 'w3')",
+        &[pointer, "key", "value"],
+    );
+    let zip = extraction(
+        ExtractKind::ZippedArrays,
+        t,
+        &["left", "when's"],
+        &[pointer, "position"],
+    );
+    assert_same(
+        &conn,
+        &child(&conn, &zip, from),
+        "VALUES ('it''s', 1, 1, 'a'), ('it''s', 2, 2, 'b')",
+        &[pointer, "position", "left", "when'"],
+    );
+    let mut combined = extraction(
+        ExtractKind::CombinedSiblings,
+        t,
+        &["it's", "o'clock"],
+        &[pointer, "kind", "o'k"],
+    );
+    combined.item_column = Some("o'k".into());
+    combined.source_column = Some("kind".into());
+    assert_same(
+        &conn,
+        &child(&conn, &combined, from),
+        "VALUES ('it''s', 'it''s', 'p'), ('it''s', 'it''s', 'q'), ('it''s', 'o''clock', 'q')",
+        &[pointer, "kind", "o'k"],
+    );
+
+    let mut decisions = vec![
+        neatened(t, "#text", SimplifyKind::UnwrapText),
+        neatened(t, "select", SimplifyKind::RepackStruct),
+        neatened(t, "case", SimplifyKind::RepackMap),
+        neatened(t, "in", SimplifyKind::UnwrapStruct),
+        neatened(t, "end", SimplifyKind::CollapseSingleton),
     ];
+    for (x, path) in [
+        (records, "a \"b"),
+        (keys, "{{x}}"),
+        (map, "order"),
+        (fields, "where"),
+        (zip.clone(), "left"),
+        (zip, "when's"),
+        (combined.clone(), "it's"),
+        (combined, "o'clock"),
+    ] {
+        decisions.push(extracted(x, path));
+    }
     let repack = BTreeMap::from([("select".to_string(), strings(&["it's", "{{x}}"]))]);
     assert_same(
         &conn,
-        &parent(&conn, "my orders", &decisions, &repack),
+        &parent(&conn, t, &decisions, &repack),
         r##"SELECT * FROM (VALUES
-            ('it''s', 'note', {'it''s': 'v1', '{{x}}': 'v2'}),
-            ('plain', NULL, NULL::STRUCT("it's" VARCHAR, "{{x}}" VARCHAR)))
-            v("from", "#text", "select")"##,
-        &["from", "#text", "select"],
+            ('it''s', 'note', {'it''s': 'v1', '{{x}}': 'v2'}, MAP {'n''1': 'c1'}, 'i1', {'x': 5}),
+            ('plain', NULL, NULL::STRUCT("it's" VARCHAR, "{{x}}" VARCHAR),
+             NULL::MAP(VARCHAR, VARCHAR), NULL, NULL::STRUCT(x INTEGER)))
+            v("from", "#text", "select", "case", "in", "end")"##,
+        &["from", "#text", "select", "case", "in", "end"],
     );
+}
+
+#[test]
+fn the_pointer_is_named_for_the_parent_and_a_key_column_cannot_be_renamed() {
+    let conn = db("CREATE TABLE orders AS SELECT * FROM (VALUES
+            (1, [{'id': 10, 'sku': 'P1'}, {'id': 11, 'sku': 'P2'}]),
+            (2, [{'id': 12, 'sku': 'P1'}]))
+            v(id, line_items);
+        CREATE TABLE clashes AS SELECT * FROM (VALUES
+            (1, [{'clash_id': 7, 'position': 9}]))
+            v(id, line_items);");
+    // The element's own id keys the table; the pointer reads the parent's id
+    // under its own name.
+    let x = extraction(
+        ExtractKind::ListOfRecords,
+        "orders",
+        &["line_items"],
+        &["id"],
+    );
+    assert_same(
+        &conn,
+        &child(&conn, &x, &["id"]),
+        "VALUES (1, 1, 10, 'P1'), (1, 2, 11, 'P2'), (2, 1, 12, 'P1')",
+        &["order_id", "position", "id", "sku"],
+    );
+
+    // An element column named like a key or pointing column cannot move
+    // aside, so the clash is an error naming it.
+    let mut y = extraction(
+        ExtractKind::ListOfRecords,
+        "clashes",
+        &["line_items"],
+        &["clash_id", "position"],
+    );
+    y.parent_key = strings(&["id"]);
+    let types = path_types(&conn, "clashes", &["line_items"]);
+    let err = extraction_sql(&y, &types).unwrap_err();
+    assert!(err.contains("position"), "{err}");
+    let mut pointing = y.clone();
+    pointing.key = strings(&["clash_id", "seq"]);
+    pointing.targets = vec![Target {
+        column: "position".into(),
+        table: "other".into(),
+        key: "id".into(),
+    }];
+    assert!(extraction_sql(&pointing, &types).is_err());
+    // One in neither, even one named like the pointer, takes `_2`.
+    y.key = strings(&["clash_id", "seq"]);
+    assert_same(
+        &conn,
+        &rendered(&extraction_sql(&y, &types).unwrap()),
+        "VALUES (1, 1, 7, 9)",
+        &["clash_id", "position", "clash_id_2", "position_2"],
+    );
+}
+
+#[test]
+fn a_parent_row_column_cannot_be_added_twice() {
+    let conn = db("CREATE TABLE t AS SELECT 1 AS parent_row, [1] AS items;");
+    let cols = columns(&conn, "t");
+    assert!(numbered_sql("t", &cols).is_err());
+    let x = extraction(
+        ExtractKind::ListOfRecords,
+        "t",
+        &["items"],
+        &[PARENT_ROW, "position"],
+    );
+    assert!(parent_sql("t", &cols, &[extracted(x, "items")], true, &no_keys()).is_err());
+}
+
+#[test]
+fn repack_duplicates_counts_rows_whose_key_repeats() {
+    let conn = db("CREATE TABLE f AS SELECT * FROM (VALUES
+            (1, [{'name': 'a', 'value': '1'}, {'name': 'a', 'value': '2'}]),
+            (2, [{'name': 'a', 'value': '1'}, {'name': 'b', 'value': '2'}]),
+            (3, NULL),
+            (4, []),
+            (5, [{'name': NULL, 'value': '1'}, {'name': NULL, 'value': '2'}]),
+            (6, [{'name': 'c', 'value': '1'}, {'name': 'b', 'value': '2'}, {'name': 'c', 'value': '3'}]))
+            v(id, attrs);");
+    let ty = &path_types(&conn, "f", &["attrs"])["attrs"];
+    let sql = rendered(&repack_duplicates_sql("f", &strings(&["attrs"]), ty).unwrap());
+    assert_eq!(names(&conn, &sql), ["repeated_rows"]);
+    let repeated: i64 = conn.query_row(&sql, [], |r| r.get(0)).unwrap();
+    assert_eq!(repeated, 2);
+    let plain = parse_type("VARCHAR[]").unwrap();
+    assert!(repack_duplicates_sql("f", &strings(&["attrs"]), &plain).is_err());
 }
 
 #[test]
@@ -586,14 +764,14 @@ fn a_composite_parent_key_is_carried() {
         ExtractKind::ListOfKeys,
         "stores",
         &["staff"],
-        &["region", "id", "staff"],
+        &["store_region", "store_id", "staff"],
     );
     x.item_column = Some("staff".into());
     assert_same(
         &conn,
         &child(&conn, &x, &["region", "id"]),
         "VALUES ('north', 1, 'a'), ('north', 1, 'b'), ('south', 1, 'c')",
-        &["region", "id", "staff"],
+        &["store_region", "store_id", "staff"],
     );
 }
 
@@ -602,7 +780,7 @@ fn a_keyless_parent_and_its_children_share_one_numbering() {
     let conn = db("CREATE TABLE t AS SELECT * FROM (VALUES
             ('x', [{'a': 1}, {'a': 2}]), ('x', [{'a': 3}]), ('y', NULL)) v(label, items);");
     // The numbering is computed once and both queries read it.
-    let numbered = rendered(&numbered_sql("t").unwrap());
+    let numbered = rendered(&numbered_sql("t", &columns(&conn, "t")).unwrap());
     conn.execute_batch(&format!("CREATE TABLE t_numbered AS {numbered}"))
         .unwrap();
     let to_numbered = |name: &str| {
@@ -616,9 +794,7 @@ fn a_keyless_parent_and_its_children_share_one_numbering() {
         &[PARENT_ROW, "position"],
     );
     let types = path_types(&conn, "t", &["items"]);
-    let kid = extraction_sql(&x, &strings(&[PARENT_ROW]), &types)
-        .unwrap()
-        .render(&to_numbered);
+    let kid = extraction_sql(&x, &types).unwrap().render(&to_numbered);
     let cols = columns(&conn, "t");
     let par = parent_sql("t", &cols, &[extracted(x, "items")], true, &no_keys())
         .unwrap()
@@ -653,20 +829,21 @@ fn template_names_and_renders_its_tables() {
         ExtractKind::ListOfKeys,
         "my orders",
         &["skus"],
-        &["id", "sku"],
+        &["my order_id", "sku"],
     );
     x.item_column = Some("sku".into());
+    x.parent_key = strings(&["id"]);
     let types = path_types(&conn, "my orders", &["skus"]);
-    let made = extraction_sql(&x, &strings(&["id"]), &types).unwrap();
+    let made = extraction_sql(&x, &types).unwrap();
     assert_eq!(made.tables(), ["my orders"]);
     assert_eq!(count(&conn, &rendered(&made)), 1);
     // An envelope replaces its whole table and is not built here.
     let envelope = extraction(ExtractKind::Envelope, "my orders", &["skus"], &["id"]);
-    assert!(extraction_sql(&envelope, &strings(&["id"]), &types).is_err());
+    assert!(extraction_sql(&envelope, &types).is_err());
     // A relation name a placeholder cannot hold is refused.
     let mut braced = x.clone();
     braced.parent = "a}b".into();
-    assert!(extraction_sql(&braced, &strings(&["id"]), &types).is_err());
+    assert!(extraction_sql(&braced, &types).is_err());
 }
 
 // --- The committed fixture ---------------------------------------------------
@@ -756,7 +933,7 @@ fn the_orders_fixture_unpicks_into_its_answer() {
     let mut made = Vec::new();
     for d in decisions.iter().filter(|d| d.action == ExtractTable) {
         let x = d.extraction.as_ref().unwrap();
-        let sql = extraction_sql(x, &strings(&["order_id"]), &types).unwrap();
+        let sql = extraction_sql(x, &types).unwrap();
         made.push(format!(
             "CREATE TABLE got_{} AS {};",
             x.name,
