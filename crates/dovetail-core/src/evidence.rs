@@ -574,6 +574,27 @@ impl Session {
         self.derivations.shapes.get(name)
     }
 
+    /// Each pointer unpicking measured that relate takes as evidence, with
+    /// what it knew: a table's one parent pointer as [`relate::Unpicked::Parent`]
+    /// (a parent key of several columns is no single-column edge, so its
+    /// pointers are left to discovery), and each target as
+    /// [`relate::Unpicked::Target`]. Empty for a session it did not touch.
+    pub fn known_edges(&self) -> BTreeMap<(ColumnRef, ColumnRef), relate::Unpicked> {
+        let mut out = BTreeMap::new();
+        for shape in self.derivations.shapes.values() {
+            let parents = shape.pointers.iter().filter(|p| p.to_parent).count();
+            for p in &shape.pointers {
+                let kind = match (p.to_parent, parents) {
+                    (true, 1) => relate::Unpicked::Parent,
+                    (true, _) => continue,
+                    (false, _) => relate::Unpicked::Target,
+                };
+                out.insert((p.child.clone(), p.parent.clone()), kind);
+            }
+        }
+        out
+    }
+
     /// Every pointer unpicking measured, by table then column; empty for a
     /// session it did not touch.
     pub fn known_pointers(&self) -> Vec<&KnownPointer> {
@@ -1181,6 +1202,10 @@ pub struct EdgeEvidence {
     /// measures a source table, or a combination over its parts' full tables,
     /// on its full rows, so this is `parent_total`.
     pub parent_full_total: i64,
+    /// What unpicking knew of the pair, for a pointer it measured (see
+    /// [`KnownPointer`]); `None` otherwise. Not written to
+    /// `memory.edge_evidence`.
+    pub unpicked: Option<relate::Unpicked>,
 }
 
 /// Which run a set of edge evidence rows belongs to, kept apart in
@@ -1359,12 +1384,10 @@ pub fn edge_evidence_with(
                 .then(|| format!("{FULL_VIEW_PREFIX}{}", quote(&d.name))),
         }
     };
-    let known: BTreeSet<(&ColumnRef, &ColumnRef)> = s
-        .known_pointers()
-        .into_iter()
-        .map(|k| (&k.child, &k.parent))
-        .collect();
-    let known = |child: &ColumnRef, parent: &ColumnRef| known.contains(&(child, parent));
+    let known = s.known_edges();
+    let known = |child: &ColumnRef, parent: &ColumnRef| {
+        known.get(&(child.clone(), parent.clone())).copied()
+    };
     let mut edges = measure_edges(
         s.conn(),
         &relation_of(datasets),
@@ -1405,7 +1428,8 @@ pub fn edge_evidence_with(
 /// duplicated values, and which child values it holds), not in `relation`.
 ///
 /// A pair `known(child, parent)` names (a pointer unpicking measured, see
-/// [`KnownPointer`]) is a candidate whatever its names or typing, so long as
+/// [`KnownPointer`]) carries what unpicking knew of it into its evidence, and
+/// is a candidate whatever its names or typing, so long as
 /// its type families agree, since values of different families are not
 /// compared, and `skip` does not name it: in the combined pass `skip` names
 /// the pairs measured already. It is then measured and graded like any other.
@@ -1417,7 +1441,7 @@ pub(crate) fn measure_edges(
     cols: &[ColumnEvidence],
     tables: &[String],
     skip: &dyn Fn(&str, &str) -> bool,
-    known: &dyn Fn(&ColumnRef, &ColumnRef) -> bool,
+    known: &dyn Fn(&ColumnRef, &ColumnRef) -> Option<relate::Unpicked>,
 ) -> Result<Vec<EdgeEvidence>, EvidenceError> {
     let in_scope: Vec<&ColumnEvidence> =
         cols.iter().filter(|c| tables.contains(&c.table)).collect();
@@ -1440,7 +1464,8 @@ pub(crate) fn measure_edges(
                 continue;
             }
             let parent_ref = column_ref(parent);
-            let forced = known(&child_ref, &parent_ref);
+            let unpicked = known(&child_ref, &parent_ref);
+            let forced = unpicked.is_some();
             let name = relate::name_similarity(&child_ref, &parent_ref);
             let semantic = relate::semantic_similarity(
                 &child_ref,
@@ -1454,7 +1479,7 @@ pub(crate) fn measure_edges(
             if !forced && name.max(semantic) < 0.3 {
                 continue;
             }
-            candidates.push((*parent, parent_ref, name, semantic));
+            candidates.push((*parent, parent_ref, name, semantic, unpicked));
         }
         if candidates.is_empty() {
             continue;
@@ -1473,7 +1498,7 @@ pub(crate) fn measure_edges(
         let counts = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<duckdb::Result<Vec<_>>>()?;
-        for ((parent, parent_ref, name, semantic), (overlap, orphans)) in
+        for ((parent, parent_ref, name, semantic, unpicked), (overlap, orphans)) in
             candidates.into_iter().zip(counts)
         {
             let key = (parent.table.clone(), parent.column.clone());
@@ -1506,6 +1531,7 @@ pub(crate) fn measure_edges(
                 parent_key_shaped: false,
                 parent_duplicates: counts.duplicates,
                 parent_full_total: counts.full_total,
+                unpicked,
             };
             // One SELECT, and only for a pair the cheaper conditions leave
             // undecided.

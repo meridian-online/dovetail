@@ -15,7 +15,7 @@ use dovetail_core::finetype_ext::{nested_support, TypingRequest, TypingSource};
 use dovetail_core::nested_key::load_nested_key;
 use dovetail_core::nested_type::{parse_type, NestedType};
 use dovetail_core::packages::SourceTable;
-use dovetail_core::relate::EdgeStatus;
+use dovetail_core::relate::{EdgeStatus, Unpicked};
 use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::{run_path_with, run_session};
 use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
@@ -245,31 +245,28 @@ fn the_orders_fixture_unpicks_into_its_answer() {
     for (table, t) in &nested.tables {
         for p in &t.points_at {
             let e = edge(table, &p.column, &p.table, &nested.tables[&p.table].key[0]);
-            // relate grades related_sku -> products.sku on its own evidence:
-            // the names share nothing, the floor types neither column, and
-            // a parent column named sku earns little key credit, so full
-            // overlap reaches 0.26. Unpicking measured it, so it is a
-            // candidate and a pointer for roles, graded as relate grades it.
-            let expected = if p.column == "related_sku" {
-                EdgeStatus::Rejected
-            } else {
-                EdgeStatus::Accepted
-            };
-            assert_eq!(e.status, expected, "{table}.{}: {}", p.column, e.reason);
+            assert_eq!(
+                e.status,
+                EdgeStatus::Accepted,
+                "{table}.{}: {}",
+                p.column,
+                e.reason
+            );
         }
     }
-    let related = model
-        .tables
-        .iter()
-        .find(|t| t.table == "orders_related_skus")
-        .unwrap();
-    assert!(
-        related.evidence.iter().any(|e| e.starts_with(
-            "related_sku points at products.sku, as unpicking measured it; relate rejected"
-        )),
-        "{:?}",
-        related.evidence
-    );
+    // What unpicking knew carries each derived table's pointers: the parent
+    // pointer by construction, the target by its own term.
+    let parent = edge("orders_related_skus", "order_id", "orders", "order_id");
+    assert_eq!(parent.evidence.unpicked, Some(Unpicked::Parent));
+    assert_eq!(parent.confidence, 1.0);
+    let target = edge("orders_related_skus", "related_sku", "products", "sku");
+    assert_eq!(target.evidence.unpicked, Some(Unpicked::Target));
+    assert!(target
+        .reason
+        .ends_with("unpicked from a list of products.sku values"));
+    // An edge between the explorer's own tables carries nothing of it.
+    let own = edge("orders", "customer_id", "customers", "customer_id");
+    assert_eq!(own.evidence.unpicked, None);
     // Kept and neatened columns have their text leaves typed by the floor.
     assert_eq!(run.typing, "floor");
     let emails = run

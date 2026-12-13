@@ -1118,6 +1118,7 @@ mod tests {
                 parent_total,
                 parent_duplicates: 0,
                 parent_full_total: parent_total,
+                unpicked: None,
             },
             verification: Verification {
                 orphan_count: 0,

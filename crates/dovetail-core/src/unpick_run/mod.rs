@@ -100,7 +100,9 @@ pub struct UnpickRun {
     /// types none in place.
     pub typing: String,
     /// Why `memory.nested_evidence` was not written, when it was not; the
-    /// rewrite stands either way.
+    /// rewrite stands either way. Nothing renders a run yet: every caller
+    /// that renders or summarises one must print this when it is set, so a
+    /// missing record is never reported as success.
     pub evidence_not_written: Option<String>,
 }
 
@@ -199,6 +201,12 @@ fn rounds(
     run.derived = made.derived.into_values().collect();
     run.decisions
         .sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
+    debug_assert!(
+        run.decisions
+            .windows(2)
+            .all(|w| (&w[0].table, &w[0].column_path) != (&w[1].table, &w[1].column_path)),
+        "a path decided twice"
+    );
     run.nested_types = type_leaves(s, &run.decisions, &all)?;
     // No package carries a nested leaf's label, and the pinned FineType
     // types none, so every leaf label is the floor's.
@@ -262,6 +270,7 @@ fn one_round(
     // round: a table unpicking made with one row is a child like any other.
     let mut decisions = Vec::new();
     let mut envelopes: BTreeMap<String, Template> = BTreeMap::new();
+    let mut unwrapped_failed: BTreeMap<(String, String), String> = BTreeMap::new();
     let found = match first_round {
         true => envelope_paths(evidence, &rejected),
         false => Vec::new(),
@@ -276,18 +285,14 @@ fn one_round(
         let Ok((sql, x, header)) = envelope(&table, cols, row) else {
             continue;
         };
-        let mut found = envelope_decisions(&table, row, x, header, evidence);
+        // An envelope that does not bind is none: the table is decided as
+        // any other, and the decision for its path says why.
         if let Err(e) = binds(s, &sql, &|_| None) {
-            for d in &mut found {
-                if d.action != Action::KeepNested {
-                    let shape = shape_of_row(evidence, d);
-                    fail(d, shape, &e);
-                }
-            }
-            decisions.extend(found);
+            let first = e.lines().next().unwrap_or(&e).to_string();
+            unwrapped_failed.insert((table, row.column_path.clone()), first);
             continue;
         }
-        decisions.extend(found);
+        decisions.extend(envelope_decisions(&table, row, x, header, evidence));
         if header {
             made.headers.insert(table.clone());
         }
@@ -311,6 +316,13 @@ fn one_round(
         .collect();
     let first = decisions.len();
     decisions.extend(propose(&rest, &keys, &opts.rejected));
+    for d in decisions.iter_mut().skip(first) {
+        if let Some(e) = unwrapped_failed.get(&(d.table.clone(), d.column_path.clone())) {
+            d.evidence.push(format!(
+                "not unwrapped as an envelope: its rewrite failed ({e})"
+            ));
+        }
+    }
 
     let types: BTreeMap<(String, String), NestedType> = evidence
         .iter()
@@ -622,22 +634,27 @@ fn one_round(
 }
 
 /// What `x`, built with the columns `built`, hands on: its checked key, and
-/// each pointer it measured whose column the table holds. A pointer by
-/// [`PARENT_ROW`] points at no column of its parent and is left out.
+/// each pointer it measured whose column the table holds: to its parent's
+/// key, or to its [`PARENT_ROW`] when the parent has none, and to each
+/// target.
 fn shape(x: &Extraction, built: &BTreeSet<String>) -> DerivedShape {
     let column = |table: &str, column: &str| ColumnRef {
         table: table.to_string(),
         column: column.to_string(),
     };
     let mut pointers: Vec<KnownPointer> = Vec::new();
-    if !x.parent_key.is_empty() {
-        for (child, key) in x.pointer_columns().iter().zip(&x.parent_key) {
-            pointers.push(KnownPointer {
-                child: column(&x.name, child),
-                parent: column(&x.parent, key),
-                to_parent: true,
-            });
-        }
+    // A keyless parent's children point by its row number, which its
+    // rewritten view carries under the same name.
+    let parent_key = match x.parent_key.is_empty() {
+        true => vec![PARENT_ROW.to_string()],
+        false => x.parent_key.clone(),
+    };
+    for (child, key) in x.pointer_columns().iter().zip(&parent_key) {
+        pointers.push(KnownPointer {
+            child: column(&x.name, child),
+            parent: column(&x.parent, key),
+            to_parent: true,
+        });
     }
     for t in &x.targets {
         pointers.push(KnownPointer {
@@ -709,14 +726,6 @@ fn fail(d: &mut Decision, shape: Shape, error: &str) {
 
 /// The guard on a decision whose rewrite failed.
 pub const FAILED: &str = "failed";
-
-/// The shape of `d`'s path among `evidence`.
-fn shape_of_row(evidence: &[NestedColumnEvidence], d: &Decision) -> Shape {
-    evidence
-        .iter()
-        .find(|r| r.table == d.table && r.column_path == d.column_path)
-        .map_or(Shape::Struct, |r| r.shape)
-}
 
 /// Whether `sql` binds over the session's relations as they are now, each
 /// name rendered as `inline` gives (a subquery), else as the `src` relation
@@ -988,6 +997,60 @@ mod tests {
         // Its own derived view it may replace.
         s.rewrite(|s| s.define_derived("u", &select)).unwrap();
         assert!(s.is_derived("u"));
+    }
+
+    #[test]
+    fn an_envelope_that_does_not_bind_is_decided_as_any_other_table() {
+        use crate::finetype_ext::TypingRequest;
+        let mut s = Session::from_sql(
+            "CREATE TABLE t AS SELECT 'v1' AS version,
+                 list_transform(range(40), lambda i: {'id': i, 'name': 'n' || i, 'k': i % 3})
+                     AS results;",
+            TypingRequest::Floor,
+        )
+        .unwrap();
+        let keys = table_keys(&s).unwrap();
+        let mut evidence = measure_nested(&s, &keys, None).unwrap();
+        // Evidence that names a field the column does not have: the
+        // envelope's SQL cannot bind.
+        for r in &mut evidence {
+            if r.column_path == "results" {
+                r.duckdb_type = "STRUCT(id BIGINT, nope VARCHAR)[]".into();
+            }
+        }
+        let mut made = Made::default();
+        s.rewrite(|s| {
+            one_round(
+                s,
+                &UnpickOptions::default(),
+                &keys,
+                &evidence,
+                true,
+                &mut made,
+            )
+        })
+        .unwrap();
+        let decisions = &made.run.decisions;
+        let results: Vec<&Decision> = decisions
+            .iter()
+            .filter(|d| d.column_path == "results")
+            .collect();
+        assert_eq!(results.len(), 1, "{decisions:#?}");
+        assert!(results[0]
+            .extraction
+            .as_ref()
+            .is_none_or(|x| x.kind != ExtractKind::Envelope));
+        assert!(
+            results[0]
+                .evidence
+                .iter()
+                .any(|e| e.starts_with("not unwrapped as an envelope: its rewrite failed")),
+            "{:?}",
+            results[0].evidence
+        );
+        assert!(decisions
+            .iter()
+            .all(|d| !d.evidence.iter().any(|e| e.contains("folded into"))));
     }
 
     #[test]

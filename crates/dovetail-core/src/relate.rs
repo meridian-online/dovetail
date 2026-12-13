@@ -66,6 +66,29 @@ pub struct Evidence {
     /// The parent's non-null key rows on the full data, which a sampled
     /// session's `parent_total` already is.
     pub parent_full_total: i64,
+    /// What unpicking knew of this edge, for an edge out of a table it
+    /// proposed; `None` for every other edge.
+    pub unpicked: Option<Unpicked>,
+}
+
+/// What unpicking knew of an edge out of a table it proposed: evidence the
+/// data alone does not give relate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unpicked {
+    /// The child's pointer to the table it was unpicked from: its rows were
+    /// made from that table's rows, so the join holds by construction.
+    Parent,
+    /// A column unpicked from a list of the parent key's values.
+    Target,
+}
+
+impl Unpicked {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Unpicked::Parent => "parent",
+            Unpicked::Target => "target",
+        }
+    }
 }
 
 /// Verification of referential integrity against the full data.
@@ -127,6 +150,14 @@ pub struct Edge {
 pub const CONF_HIGH: f64 = 0.6;
 /// Orphan rate at or below which integrity "nearly holds" (dirty-data tolerance).
 pub const ORPHAN_TOLERANCE: f64 = 0.05;
+
+/// The confidence a column unpicked from a list of a key's values
+/// ([`Unpicked::Target`]) adds, times its value overlap. Equal to
+/// [`CONF_HIGH`], so full overlap reaches the accept threshold on that
+/// evidence alone, and lower overlap adds proportionately less, so it is
+/// graded down on relate's own scale; orphans still hold an edge back from
+/// acceptance as for any other.
+pub const UNPICKED_TARGET: f64 = CONF_HIGH;
 
 /// Floor a column's key-likeness signal takes when finetype resolves it to an
 /// allowlisted identifier leaf — parity with the `*_id` naming convention.
@@ -306,7 +337,7 @@ pub fn discover_with_types(conn: &Connection, types: &SemanticTypes) -> duckdb::
         &cols,
         &tables,
         &|_, _| false,
-        &|_, _| false,
+        &|_, _| None,
     )
     .map_err(into_duckdb)?;
     Ok(measured.iter().map(edge_from_evidence).collect())
@@ -697,7 +728,14 @@ pub fn edge_from_evidence(e: &EdgeEvidence) -> Edge {
     // term takes the STRONGER of spelling and shared typing, so neither signal
     // can drag the other down and no new weight is introduced.
     let pair_similarity = name_similarity.max(semantic_similarity);
-    let confidence = (0.5 * pair_similarity + 0.5 * value_overlap) * parent_key_likeness;
+    let measured = (0.5 * pair_similarity + 0.5 * value_overlap) * parent_key_likeness;
+    // What unpicking knew: a parent pointer holds by construction, and a
+    // target adds its own term.
+    let confidence = match e.unpicked {
+        Some(Unpicked::Parent) => 1.0,
+        Some(Unpicked::Target) => (measured + UNPICKED_TARGET * value_overlap).min(1.0),
+        None => measured,
+    };
 
     let semantic_mismatch = semantic_mismatch(child_leaf, parent_leaf);
     let evidence = Evidence {
@@ -713,6 +751,7 @@ pub fn edge_from_evidence(e: &EdgeEvidence) -> Edge {
         parent_total,
         parent_duplicates: e.parent_duplicates,
         parent_full_total: e.parent_full_total,
+        unpicked: e.unpicked,
     };
     let verification = Verification {
         orphan_count,
@@ -720,8 +759,27 @@ pub fn edge_from_evidence(e: &EdgeEvidence) -> Edge {
         parent_unique,
     };
 
-    let (status, reason) = assign_status(&verification, confidence);
-    let (status, reason) = demote_on_mismatch(status, reason, &evidence);
+    let (status, reason) = match e.unpicked {
+        Some(Unpicked::Parent) => (
+            EdgeStatus::Accepted,
+            format!(
+                "unpicked from {}: each of its rows was made from a row there, confidence 1.00",
+                parent.table
+            ),
+        ),
+        Some(Unpicked::Target) => {
+            let (status, reason) = assign_status(&verification, confidence);
+            let reason = format!(
+                "{reason}; unpicked from a list of {} values",
+                parent.qualified()
+            );
+            demote_on_mismatch(status, reason, &evidence)
+        }
+        None => {
+            let (status, reason) = assign_status(&verification, confidence);
+            demote_on_mismatch(status, reason, &evidence)
+        }
+    };
 
     Edge {
         child: e.child.clone(),
@@ -939,7 +997,25 @@ use crate::datapackage::{ForeignKey, ForeignKeyReference};
 impl Edge {
     /// Build the Frictionless foreignKey entry for this edge, carrying status,
     /// confidence and evidence as custom properties.
+    /// An edge out of a table unpicking proposed also carries `unpicked`
+    /// (`parent` or `target`); no other edge has the key.
     pub fn to_foreign_key(&self) -> ForeignKey {
+        let mut evidence = serde_json::json!({
+            "nameSimilarity": round2(self.evidence.name_similarity),
+            "semanticSimilarity": round2(self.evidence.semantic_similarity),
+            "valueOverlap": round2(self.evidence.value_overlap),
+            "parentKeyLikeness": round2(self.evidence.parent_key_likeness),
+            "childSemanticType": self.evidence.child_semantic_type,
+            "parentSemanticType": self.evidence.parent_semantic_type,
+            "semanticMismatch": self.evidence.semantic_mismatch,
+            "identifierAllowlistVersion": identifiers::ALLOWLIST_VERSION,
+            "parentUnique": self.verification.parent_unique,
+            "orphanCount": self.verification.orphan_count,
+            "reason": self.reason,
+        });
+        if let Some(u) = self.evidence.unpicked {
+            evidence["unpicked"] = serde_json::Value::from(u.as_str());
+        }
         ForeignKey {
             fields: vec![self.child.column.clone()],
             reference: ForeignKeyReference {
@@ -948,19 +1024,7 @@ impl Edge {
             },
             status: self.status.as_str().to_string(),
             confidence: round2(self.confidence),
-            evidence: serde_json::json!({
-                "nameSimilarity": round2(self.evidence.name_similarity),
-                "semanticSimilarity": round2(self.evidence.semantic_similarity),
-                "valueOverlap": round2(self.evidence.value_overlap),
-                "parentKeyLikeness": round2(self.evidence.parent_key_likeness),
-                "childSemanticType": self.evidence.child_semantic_type,
-                "parentSemanticType": self.evidence.parent_semantic_type,
-                "semanticMismatch": self.evidence.semantic_mismatch,
-                "identifierAllowlistVersion": identifiers::ALLOWLIST_VERSION,
-                "parentUnique": self.verification.parent_unique,
-                "orphanCount": self.verification.orphan_count,
-                "reason": self.reason,
-            }),
+            evidence,
         }
     }
 
