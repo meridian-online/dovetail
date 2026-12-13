@@ -32,7 +32,10 @@ brightfield (insight — interactive visualisation).
   thing split across files. Columns are typed first by FineType's DuckDB
   extension from the pinned release, or by the model-free floor when it is
   unavailable. The design, its rulings and the role corpus are in
-  `docs/table-roles.md`.
+  `docs/table-roles.md`. Where a table has nested columns, relate first
+  proposes which hide tables of their own, which to neaten in place and which
+  to keep, reports each decision, and prints a view for each proposed table
+  ahead of the constraints; `--no-unpick` measures the tables as they are.
 - `dovetail model --db <duckdb> --pass sample|full --out <file>` — write one
   Apache Ossie model across a DuckDB's tables: datasets, keys, typed fields,
   and relationships, with each table's role and each join's grade and evidence
@@ -53,7 +56,7 @@ brightfield (insight — interactive visualisation).
   how lake metadata is read or scored.
 - DuckDB extension — `LOAD dovetail`, then `dovetail_columns`,
   `dovetail_relate`, `dovetail_roles`, `dovetail_folds`,
-  `dovetail_combinations` and `dovetail_enrich`, over a DuckDB file's path
+  `dovetail_combinations`, `dovetail_unpick` and `dovetail_enrich`, over a DuckDB file's path
   (and lake path/URL for `dovetail_enrich`), return what `relate` and `enrich`
   measure and decide as rows, from the same code. Built by
   `scripts/build-extension.sh`; read `docs/duckdb-extension.md` before
