@@ -6,7 +6,9 @@
 //! `dovetail survey <paths...>` discovers how to load each file: it detects the
 //! format and row-level structure, reports which fallback-ladder rung it chose
 //! and why, and prints the emitted standalone load. Under-confident
-//! detections route to suggest-and-confirm rather than emit blind.
+//! detections route to suggest-and-confirm rather than emit blind. A nested
+//! or wrapped file is landed through DuckDB first, and the report prints the
+//! landing's steps.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -91,8 +93,18 @@ structure, emits a standalone .sql load plus a datapackage.json descriptor, and
 reports which fallback-ladder rung it chose and why. Under-confident detections
 are surfaced for confirmation rather than emitted blind.
 
+A JSON, NDJSON, GeoJSON or Parquet file with a nested column or a wrapper is
+landed through DuckDB first: a bounded probe (at most 10,000 rows, nothing
+installed) reads it, unwraps an envelope's list into rows with the rest in a
+header struct, re-reads an exploded struct with map_inference_threshold = 1,
+and reads a discriminated payload as JSON cast to VARIANT. The report prints one
+line per step, and the emitted .sql names dovetail's and DuckDB's versions and
+each step. Flat files load as before. XML is held for confirmation: it needs
+DuckDB's community webbed extension, which no release pins.
+
 ARGS:
-    <paths...>                One or more input files (csv, tsv, parquet, ndjson, json).
+    <paths...>                One or more input files (csv, tsv, parquet, ndjson,
+                              json, geojson; xml is held).
 
 OPTIONS:
     --nominations <file>       A declaration file naming a column's type by file

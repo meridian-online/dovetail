@@ -139,7 +139,7 @@ fn column_value_samples(
     let head = input.head_str();
 
     match det.format {
-        Format::Json => {
+        Format::Json | Format::GeoJson => {
             if let Ok(value) = serde_json::from_str::<serde_json::Value>(head.trim()) {
                 let rows: Vec<&serde_json::Value> = match (&det.structure, &value) {
                     (Structure::RecordsArray, serde_json::Value::Array(items)) => {
@@ -187,7 +187,7 @@ fn column_value_samples(
                 }
             }
         }
-        Format::Parquet => {}
+        Format::Parquet | Format::Xml => {}
     }
     out
 }

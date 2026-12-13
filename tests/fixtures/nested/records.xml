@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<records>
+  <record id="1"><name>First</name><amount currency="AUD">12.50</amount></record>
+  <record id="2"><name>Second</name><amount currency="AUD">7.25</amount></record>
+</records>

@@ -31,6 +31,21 @@ impl Detector for ShapeHeuristicDetector {
             Format::Ndjson => ndjson(input),
             Format::Json => json(input),
             Format::Parquet => parquet(&input.path),
+            // GeoJSON is JSON to the shape read; survey lands it through
+            // DuckDB before the detector is asked.
+            Format::GeoJson => Detection {
+                format: Format::GeoJson,
+                ..json(input)
+            },
+            // The shape read has no rule for XML: zero confidence routes it to
+            // suggest-and-confirm.
+            Format::Xml => Detection {
+                format: Format::Xml,
+                structure: Structure::SingleObject,
+                columns: Vec::new(),
+                confidence: 0.0,
+                duplicate_columns: Vec::new(),
+            },
         }
     }
 }

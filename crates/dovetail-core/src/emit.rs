@@ -25,9 +25,9 @@ fn sql_str(s: &str) -> String {
 }
 
 /// Build the `read_*` table function call for a detection, with the parameters
-/// the detector resolved.
-fn read_call(det: &Detection, source: &str) -> String {
-    match det.format {
+/// the detector resolved. XML has none: survey holds it.
+fn read_call(det: &Detection, source: &str) -> Option<String> {
+    Some(match det.format {
         Format::Csv => format!("read_csv({}, header = true, delim = ',')", sql_str(source)),
         Format::Tsv => format!(
             "read_csv({}, header = true, delim = '\\t')",
@@ -47,7 +47,9 @@ fn read_call(det: &Detection, source: &str) -> String {
             Structure::SingleObject => format!("read_json({}, format = 'auto')", sql_str(source)),
             Structure::FlatTable => format!("read_json({}, format = 'auto')", sql_str(source)),
         },
-    }
+        Format::GeoJson => format!("read_json({}, geojson = true)", sql_str(source)),
+        Format::Xml => return None,
+    })
 }
 
 /// Emit a standalone `.sql` that loads `source` into `table_name`, given the
@@ -73,7 +75,10 @@ pub fn emit_sql(
     }
     sql.push('\n');
 
-    let read = read_call(det, source);
+    let Some(read) = read_call(det, source) else {
+        sql.push_str("-- XML is held for confirmation: no load is emitted\n");
+        return sql;
+    };
     let table = quote_ident(table_name);
 
     // The duplicate-rename policy projects the read with disambiguated names so

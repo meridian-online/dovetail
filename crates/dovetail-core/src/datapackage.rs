@@ -143,6 +143,8 @@ impl Format {
             Format::Parquet => "application/vnd.apache.parquet",
             Format::Ndjson => "application/x-ndjson",
             Format::Json => "application/json",
+            Format::GeoJson => "application/geo+json",
+            Format::Xml => "application/xml",
         }
     }
 
@@ -153,6 +155,8 @@ impl Format {
             Format::Parquet => "parquet",
             Format::Ndjson => "ndjson",
             Format::Json => "json",
+            Format::GeoJson => "geojson",
+            Format::Xml => "xml",
         }
     }
 }
@@ -234,10 +238,6 @@ pub fn assemble(
     created: Option<String>,
     nominations: Option<&Nominations>,
 ) -> Result<DataPackage, DataPackageError> {
-    let bytes_data = std::fs::read(source_path)?;
-    let bytes = bytes_data.len() as u64;
-    let hash = sha256_hex(&bytes_data);
-
     let stem = nomination_stem(source_path);
     let fields = det
         .columns
@@ -247,6 +247,98 @@ pub fn assemble(
             field_of(c, nomination)
         })
         .collect::<Result<Vec<_>, _>>()?;
+    package(
+        det.format,
+        fields,
+        source_path,
+        resource_name,
+        sql_recipe_ref,
+        created,
+    )
+}
+
+/// Assemble the descriptor of a file survey landed through DuckDB, from the
+/// landed table's columns and their DuckDB types. A struct, map, JSON or
+/// variant column is a Frictionless `object`, a list or array an `array`, and
+/// a `GEOMETRY` a `geojson`; a nomination wins as it does in [`assemble`].
+pub fn assemble_landed(
+    format: Format,
+    columns: &[(String, String)],
+    source_path: &Path,
+    resource_name: &str,
+    sql_recipe_ref: Option<&str>,
+    created: Option<String>,
+    nominations: Option<&Nominations>,
+) -> Result<DataPackage, DataPackageError> {
+    let stem = nomination_stem(source_path);
+    let fields = columns
+        .iter()
+        .map(|(name, duckdb_type)| {
+            if let Some(nomination) = nominations.and_then(|n| n.get(&stem, name)) {
+                return field_of(&Column::untyped(name.clone()), Some(nomination));
+            }
+            Ok(Field {
+                name: name.clone(),
+                ty: frictionless_of_duckdb(duckdb_type).to_string(),
+                format: None,
+                constraints: None,
+                semantic_type: None,
+                nominated: None,
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    package(
+        format,
+        fields,
+        source_path,
+        resource_name,
+        sql_recipe_ref,
+        created,
+    )
+}
+
+/// The Frictionless type of a DuckDB type.
+fn frictionless_of_duckdb(duckdb_type: &str) -> &'static str {
+    use crate::nested_type::{parse_type, NestedType};
+    match parse_type(duckdb_type) {
+        Ok(NestedType::Struct(_) | NestedType::Map(..) | NestedType::Union(_))
+        | Ok(NestedType::Json | NestedType::Variant) => "object",
+        Ok(NestedType::List(_) | NestedType::Array(..)) => "array",
+        Ok(NestedType::Scalar(text)) => {
+            let base = text
+                .split(['(', ' '])
+                .next()
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            match base.as_str() {
+                "BOOLEAN" => "boolean",
+                "TINYINT" | "SMALLINT" | "INTEGER" | "BIGINT" | "HUGEINT" | "UTINYINT"
+                | "USMALLINT" | "UINTEGER" | "UBIGINT" | "UHUGEINT" => "integer",
+                "FLOAT" | "DOUBLE" | "DECIMAL" => "number",
+                "DATE" => "date",
+                "TIME" => "time",
+                "TIMESTAMP" | "TIMESTAMP_S" | "TIMESTAMP_MS" | "TIMESTAMP_NS" => "datetime",
+                "GEOMETRY" => "geojson",
+                "\"NULL\"" => "any",
+                _ => "string",
+            }
+        }
+        Err(_) => "string",
+    }
+}
+
+/// The single-resource package around a schema's fields.
+fn package(
+    format: Format,
+    fields: Vec<Field>,
+    source_path: &Path,
+    resource_name: &str,
+    sql_recipe_ref: Option<&str>,
+    created: Option<String>,
+) -> Result<DataPackage, DataPackageError> {
+    let bytes_data = std::fs::read(source_path)?;
+    let bytes = bytes_data.len() as u64;
+    let hash = sha256_hex(&bytes_data);
 
     let schema = TableSchema {
         fields,
@@ -256,8 +348,8 @@ pub fn assemble(
     let resource = Resource {
         name: resource_name.to_string(),
         path: resource_path(source_path),
-        format: det.format.token().to_string(),
-        mediatype: det.format.mediatype().to_string(),
+        format: format.token().to_string(),
+        mediatype: format.mediatype().to_string(),
         bytes,
         hash: format!("sha256:{hash}"),
         created,

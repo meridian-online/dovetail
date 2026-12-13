@@ -1,0 +1,935 @@
+//! Stage 1: landing a wrapped or nested file as rows.
+//!
+//! survey's detector reads a file's head and emits a plain load. A file whose
+//! rows sit inside an envelope, whose objects explode into hundreds of struct
+//! fields, or whose payload changes shape with an event's kind needs DuckDB to
+//! look at it first. [`land`] runs a bounded probe in an in-memory DuckDB, in
+//! this order:
+//!
+//! 1. **Reader.** `read_parquet` for Parquet, `read_json` with
+//!    `format = 'newline_delimited'` for NDJSON, and `read_json` for JSON. A
+//!    GeoJSON `FeatureCollection` is read with `geojson = true` under either
+//!    name, so a `.json` and a `.geojson` copy land the same rows.
+//! 2. **Envelope.** When the file reads as one row holding a list of objects,
+//!    the rows are that list's elements, and the envelope's other fields fold
+//!    onto every row as one `header` struct.
+//! 3. **Explosion re-probe.** When a struct has [`EXPLOSION_MIN_FIELDS`] or
+//!    more fields, the file is read again with `map_inference_threshold = 1`;
+//!    that load is kept when it shrinks those columns' type text by
+//!    [`COLLAPSE_MIN_RATIO`] or more.
+//! 4. **Discriminated union.** A struct column whose fields are mostly NULL,
+//!    and whose populated fields a low-cardinality text column predicts, is
+//!    read as `JSON` and cast to `VARIANT`, so each row keeps its own keys.
+//!    Several mostly NULL struct columns that such a column predicts are
+//!    tagged with it and landed as they are.
+//!
+//! The probe reads at most [`PROBE_ROWS`] rows, and every JSON reader it emits
+//! pins `sample_size` to the same number, so the types the probe saw are the
+//! types that land. It never installs or autoloads an extension. XML is held:
+//! [`land`] refuses it without touching the engine.
+
+use std::fmt;
+use std::path::Path;
+
+use duckdb::Connection;
+
+use crate::nested_type::{parse_type, path_sql, path_text, NestedType};
+use crate::relate::quote;
+
+/// Rows the probe reads.
+pub const PROBE_ROWS: u64 = 10_000;
+/// A struct with this many fields or more triggers the explosion re-probe.
+pub const EXPLOSION_MIN_FIELDS: usize = 20;
+/// Type-text length before over after for the re-probe's load to be kept.
+pub const COLLAPSE_MIN_RATIO: f64 = 4.0;
+/// The share of a struct's fields that must be sparse (over
+/// [`SPARSE_NULL_SHARE`] NULL) for it to be read as a union.
+pub const UNION_MIN_SPARSE_SHARE: f64 = 0.8;
+/// The share of a union's populated values that must fall in the one kind
+/// each field (or column) is most populated in.
+pub const UNION_MIN_EXPLAINED: f64 = 0.9;
+/// A field, or a whole struct column, is sparse when more than this share of
+/// rows leave it NULL.
+pub const SPARSE_NULL_SHARE: f64 = 0.8;
+/// The most distinct values a discriminator may take on the probe. It must
+/// also take fewer than half as many values as the probe has rows.
+pub const UNION_MAX_KINDS: usize = 64;
+
+/// Why survey does not land XML.
+pub const XML_HELD: &str = "XML needs DuckDB's community webbed extension, which no release pins; load it yourself with read_xml and run dovetail relate over the result";
+
+/// One decision the probe made, in the order it made them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LandingStep {
+    /// The table function the load reads with.
+    Reader { call: String },
+    /// The rows are the elements of the list at `path`; the envelope's other
+    /// top-level fields are folded onto every row in a `header` struct.
+    Unwrapped { path: String, header: Vec<String> },
+    /// `map_inference_threshold = 1` collapsed these columns into maps.
+    MapInference { columns: Vec<String> },
+    /// `column` is read as JSON and cast to VARIANT; `discriminator` tells
+    /// its shapes apart.
+    Variant {
+        column: String,
+        discriminator: String,
+    },
+    /// Mutually exclusive struct columns, landed as they are and tagged with
+    /// the column that tells them apart.
+    TaggedUnion {
+        columns: Vec<String>,
+        discriminator: String,
+    },
+    /// A GeoJSON `FeatureCollection`: one row per feature, its geometry as
+    /// DuckDB's core `GEOMETRY`.
+    GeoJsonFeatures,
+}
+
+impl fmt::Display for LandingStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LandingStep::Reader { call } => write!(f, "reader: {call}"),
+            LandingStep::Unwrapped { path, header } if header.is_empty() => {
+                write!(f, "unwrapped: one row per element of {path}")
+            }
+            LandingStep::Unwrapped { path, header } => write!(
+                f,
+                "unwrapped: one row per element of {path}; header holds {}",
+                header.join(", ")
+            ),
+            LandingStep::MapInference { columns } => write!(
+                f,
+                "map inference: map_inference_threshold = 1 collapses {}",
+                columns.join(", ")
+            ),
+            LandingStep::Variant {
+                column,
+                discriminator,
+            } => write!(
+                f,
+                "variant: {column} is read as JSON and cast to VARIANT; {discriminator} tells its shapes apart"
+            ),
+            LandingStep::TaggedUnion {
+                columns,
+                discriminator,
+            } => write!(
+                f,
+                "tagged union: {} hold one kind each, told apart by {discriminator}; landed as they are",
+                columns.join(", ")
+            ),
+            LandingStep::GeoJsonFeatures => {
+                write!(f, "geojson: one row per feature, geometry as GEOMETRY")
+            }
+        }
+    }
+}
+
+/// A landed file: the load SQL, the table it makes and how the probe got there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Landing {
+    /// The whole `.sql`: a provenance header, then `CREATE OR REPLACE TABLE`.
+    pub sql: String,
+    /// The landed table's (name, DuckDB type), in order.
+    pub columns: Vec<(String, String)>,
+    pub steps: Vec<LandingStep>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum LandingError {
+    #[error("DuckDB: {0}")]
+    Duckdb(#[from] duckdb::Error),
+    #[error("{0}")]
+    Held(String),
+}
+
+/// The file extensions survey hands to [`land`] before its detector.
+pub fn lands_extension(path: &Path) -> bool {
+    matches!(
+        extension(path).as_deref(),
+        Some("json" | "jsonl" | "ndjson" | "geojson" | "parquet" | "xml")
+    )
+}
+
+fn extension(path: &Path) -> Option<String> {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+}
+
+/// Whether survey lands `path` through DuckDB: .geojson and .xml always,
+/// .json/.jsonl/.ndjson/.parquet when the probe finds a nested column or a
+/// wrapper. `None` leaves the file to survey's detector. `table` names the
+/// table the SQL creates.
+pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
+    let kind = match extension(path).as_deref() {
+        Some("xml") => return Err(LandingError::Held(XML_HELD.to_string())),
+        Some("parquet") => Kind::Parquet,
+        Some("ndjson" | "jsonl") => Kind::Json("newline_delimited"),
+        Some("geojson") => Kind::GeoJson,
+        Some("json") => Kind::Json(if first_byte(path) == Some(b'[') {
+            "array"
+        } else {
+            "auto"
+        }),
+        _ => return Ok(None),
+    };
+    let source = path.to_string_lossy().into_owned();
+    let probe = Probe::open()?;
+
+    let mut steps = Vec::new();
+    let mut plan = Plan::new(kind, &source);
+
+    // 1. Reader, with a .json FeatureCollection read as GeoJSON.
+    if matches!(kind, Kind::Json("auto")) && probe.is_feature_collection(&plan)? {
+        plan.read.kind = Kind::GeoJson;
+    }
+    if plan.read.kind == Kind::GeoJson {
+        steps.push(LandingStep::GeoJsonFeatures);
+    }
+
+    // 2. Envelope.
+    let mut columns = probe.describe(&plan)?;
+    if plan.read.kind.is_json() {
+        if let Some(unwrap) = probe.envelope(&columns)? {
+            plan.unwrap = Some(unwrap);
+            columns = probe.describe(&plan)?;
+        }
+    }
+
+    // 3. Explosion re-probe.
+    let mut map_inference = None;
+    if plan.read.kind.is_json() {
+        if let Some((better, collapsed)) = probe.reprobe(&plan, &columns)? {
+            plan = better;
+            columns = probe.describe(&plan)?;
+            map_inference = Some(collapsed);
+        }
+    }
+
+    // 4. Discriminated unions, on a read that was not unwrapped.
+    let mut unions = Vec::new();
+    if plan.read.kind.is_json() && plan.unwrap.is_none() {
+        let (variants, tagged) = probe.unions(&columns)?;
+        if !variants.is_empty() {
+            let mut typed = plan.clone();
+            typed.read.columns = Some(
+                probe
+                    .describe_text(&plan)?
+                    .into_iter()
+                    .map(|(name, ty)| {
+                        let pinned = if variants.iter().any(|(v, _)| *v == name) {
+                            "JSON".to_string()
+                        } else {
+                            ty
+                        };
+                        (name, pinned)
+                    })
+                    .collect(),
+            );
+            typed.variants = variants.iter().map(|(c, _)| c.clone()).collect();
+            // An explicit column list turns off the reader's own date and
+            // time detection; if the pinned types do not read the probe's
+            // rows, the struct lands as it is.
+            if probe.describe(&typed).is_ok() {
+                plan = typed;
+                for (column, discriminator) in variants {
+                    unions.push(LandingStep::Variant {
+                        column,
+                        discriminator,
+                    });
+                }
+            }
+        }
+        if let Some((tagged, discriminator)) = tagged {
+            unions.push(LandingStep::TaggedUnion {
+                columns: tagged,
+                discriminator,
+            });
+        }
+    }
+
+    let landed = probe.describe_text(&plan)?;
+    let nested = landed
+        .iter()
+        .any(|(_, ty)| parse_type(ty).map(|t| t.is_nested()).unwrap_or(false));
+    if plan.read.kind != Kind::GeoJson && plan.unwrap.is_none() && !nested {
+        return Ok(None);
+    }
+
+    let mut all = vec![LandingStep::Reader {
+        call: plan.read.call(),
+    }];
+    all.extend(steps);
+    if let Some(unwrap) = &plan.unwrap {
+        all.push(LandingStep::Unwrapped {
+            path: path_text(&unwrap.path),
+            header: unwrap.header.iter().map(|(n, _)| n.clone()).collect(),
+        });
+    }
+    if let Some(columns) = map_inference {
+        all.push(LandingStep::MapInference { columns });
+    }
+    all.extend(unions);
+
+    let sql = render_sql(&probe.version()?, &source, table, &plan, &all);
+    Ok(Some(Landing {
+        sql,
+        columns: landed,
+        steps: all,
+    }))
+}
+
+fn first_byte(path: &Path) -> Option<u8> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = [0u8; 4096];
+    let n = file.read(&mut buf).ok()?;
+    // Skip a UTF-8 byte-order mark and leading whitespace.
+    let bytes = buf[..n].strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf[..n]);
+    bytes.iter().copied().find(|b| !b.is_ascii_whitespace())
+}
+
+/// The table function family a file is read with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Parquet,
+    /// `read_json` with this `format`.
+    Json(&'static str),
+    GeoJson,
+}
+
+impl Kind {
+    fn is_json(self) -> bool {
+        !matches!(self, Kind::Parquet)
+    }
+}
+
+/// The reader call, as the emitted SQL writes it.
+#[derive(Debug, Clone)]
+struct Read {
+    kind: Kind,
+    source: String,
+    map_threshold_one: bool,
+    /// Every column with its type, when the reader is told them.
+    columns: Option<Vec<(String, String)>>,
+}
+
+impl Read {
+    fn call(&self) -> String {
+        let path = literal(&self.source);
+        let mut args = vec![path];
+        match self.kind {
+            Kind::Parquet => return format!("read_parquet({})", args[0]),
+            Kind::Json(format) => args.push(format!("format = '{format}'")),
+            Kind::GeoJson => args.push("geojson = true".to_string()),
+        }
+        args.push(format!("sample_size = {PROBE_ROWS}"));
+        if self.map_threshold_one {
+            args.push("map_inference_threshold = 1".to_string());
+        }
+        if let Some(columns) = &self.columns {
+            let pairs: Vec<String> = columns
+                .iter()
+                .map(|(name, ty)| format!("{}: {}", literal(name), literal(ty)))
+                .collect();
+            args.push(format!("columns = {{{}}}", pairs.join(", ")));
+        }
+        format!("read_json({})", args.join(", "))
+    }
+}
+
+/// Rows from a list inside a single-row envelope.
+#[derive(Debug, Clone)]
+struct Unwrap {
+    /// The list's path from a top-level column, through structs.
+    path: Vec<String>,
+    /// The header struct's fields: (name, SQL expression).
+    header: Vec<(String, String)>,
+    /// The header column's name: `header`, or with a suffix when an element
+    /// already has a field of that name.
+    header_name: String,
+}
+
+/// The landing's query, built up step by step.
+#[derive(Debug, Clone)]
+struct Plan {
+    read: Read,
+    unwrap: Option<Unwrap>,
+    /// Columns read as JSON and cast to VARIANT.
+    variants: Vec<String>,
+}
+
+impl Plan {
+    fn new(kind: Kind, source: &str) -> Self {
+        Plan {
+            read: Read {
+                kind,
+                source: source.to_string(),
+                map_threshold_one: false,
+                columns: None,
+            },
+            unwrap: None,
+            variants: Vec::new(),
+        }
+    }
+
+    /// The `SELECT` that produces the landed rows.
+    fn select(&self) -> String {
+        let call = self.read.call();
+        if let Some(unwrap) = &self.unwrap {
+            let list = path_sql(&unwrap.path);
+            if unwrap.header.is_empty() {
+                return format!(
+                    "SELECT unnest(\"row\")\nFROM (SELECT unnest({list}) AS \"row\" FROM {call})"
+                );
+            }
+            let header = struct_pack(&unwrap.header);
+            let name = quote(&unwrap.header_name);
+            return format!(
+                "SELECT unnest(\"row\"), {name}\nFROM (SELECT unnest({list}) AS \"row\", {header} AS {name} FROM {call})"
+            );
+        }
+        if self.variants.is_empty() {
+            return format!("SELECT *\nFROM {call}");
+        }
+        let casts: Vec<String> = self
+            .variants
+            .iter()
+            .map(|c| format!("CAST({} AS VARIANT) AS {}", quote(c), quote(c)))
+            .collect();
+        format!("SELECT * REPLACE ({})\nFROM {call}", casts.join(", "))
+    }
+}
+
+fn struct_pack(fields: &[(String, String)]) -> String {
+    let parts: Vec<String> = fields
+        .iter()
+        .map(|(name, expr)| format!("{} := {expr}", quote(name)))
+        .collect();
+    format!("struct_pack({})", parts.join(", "))
+}
+
+/// A single-quoted SQL string literal.
+fn literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// An in-memory, single-threaded DuckDB that cannot install or autoload an
+/// extension.
+struct Probe {
+    conn: Connection,
+}
+
+impl Probe {
+    fn open() -> Result<Self, duckdb::Error> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "SET threads = 1;
+             SET autoinstall_known_extensions = false;
+             SET autoload_known_extensions = false;",
+        )?;
+        Ok(Probe { conn })
+    }
+
+    /// DuckDB's version and source id, as `pragma_version()` gives them.
+    fn version(&self) -> Result<(String, String), duckdb::Error> {
+        self.conn.query_row(
+            "SELECT library_version, source_id FROM pragma_version()",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+    }
+
+    /// Materialise at most [`PROBE_ROWS`] of the plan's rows as `probe`, and
+    /// return their columns' type text.
+    fn describe_text(&self, plan: &Plan) -> Result<Vec<(String, String)>, duckdb::Error> {
+        self.conn.execute_batch(&format!(
+            "CREATE OR REPLACE TEMP TABLE probe AS SELECT * FROM ({}) LIMIT {PROBE_ROWS};",
+            plan.select()
+        ))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT column_name, data_type FROM information_schema.columns \
+             WHERE table_name = 'probe' AND table_schema = 'main' AND table_catalog = 'temp' \
+             ORDER BY ordinal_position",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// As [`Probe::describe_text`], each type parsed.
+    fn describe(&self, plan: &Plan) -> Result<Vec<(String, NestedType)>, duckdb::Error> {
+        self.describe_text(plan)?
+            .into_iter()
+            .map(|(name, ty)| {
+                let parsed = parse_type(&ty).unwrap_or(NestedType::Scalar(ty));
+                Ok((name, parsed))
+            })
+            .collect()
+    }
+
+    fn count(&self, sql: &str) -> Result<i64, duckdb::Error> {
+        self.conn.query_row(sql, [], |r| r.get(0))
+    }
+
+    /// Whether a `.json` file is one GeoJSON `FeatureCollection`.
+    fn is_feature_collection(&self, plan: &Plan) -> Result<bool, duckdb::Error> {
+        let columns = self.describe(plan)?;
+        let has = |name: &str, list: bool| {
+            columns.iter().any(|(n, ty)| {
+                n == name
+                    && if list {
+                        matches!(ty, NestedType::List(_))
+                    } else {
+                        matches!(ty, NestedType::Scalar(t) if t == "VARCHAR")
+                    }
+            })
+        };
+        if !(has("type", false) && has("features", true)) {
+            return Ok(false);
+        }
+        self.conn.query_row(
+            "SELECT count(*) = 1 AND count(*) FILTER (WHERE \"type\" = 'FeatureCollection') = 1 FROM probe",
+            [],
+            |r| r.get(0),
+        )
+    }
+
+    /// Step 2: a single-row read holding a list of structs is an envelope.
+    /// The list with the most elements holds the rows.
+    fn envelope(&self, columns: &[(String, NestedType)]) -> Result<Option<Unwrap>, duckdb::Error> {
+        if self.count("SELECT count(*) FROM probe")? != 1 {
+            return Ok(None);
+        }
+        let mut lists = Vec::new();
+        for (name, ty) in columns {
+            struct_lists(&mut vec![name.clone()], ty, &mut lists);
+        }
+        let mut best: Option<(i64, Vec<String>)> = None;
+        for path in lists {
+            let n = self.count(&format!(
+                "SELECT coalesce(sum(len({})), 0) FROM probe",
+                path_sql(&path)
+            ))?;
+            if n >= 2 && best.as_ref().is_none_or(|(m, _)| n > *m) {
+                best = Some((n, path));
+            }
+        }
+        let Some((_, path)) = best else {
+            return Ok(None);
+        };
+
+        let element_fields = element_fields(columns, &path);
+        let mut header_name = "header".to_string();
+        let mut k = 2;
+        while element_fields.contains(&header_name) {
+            header_name = format!("header_{k}");
+            k += 1;
+        }
+        let header = header_fields(columns, &path, &[]);
+        Ok(Some(Unwrap {
+            path,
+            header,
+            header_name,
+        }))
+    }
+
+    /// Step 3: when a struct has [`EXPLOSION_MIN_FIELDS`] fields or more,
+    /// read again with `map_inference_threshold = 1` and keep that read when
+    /// it shrinks the exploded columns' type text by [`COLLAPSE_MIN_RATIO`].
+    /// Returns the new plan and the columns whose type changed.
+    fn reprobe(
+        &self,
+        plan: &Plan,
+        columns: &[(String, NestedType)],
+    ) -> Result<Option<(Plan, Vec<String>)>, duckdb::Error> {
+        let exploded: Vec<&String> = columns
+            .iter()
+            .filter(|(_, ty)| widest_struct(ty) >= EXPLOSION_MIN_FIELDS)
+            .map(|(n, _)| n)
+            .collect();
+        if exploded.is_empty() {
+            return Ok(None);
+        }
+
+        let mut again = plan.clone();
+        again.read.map_threshold_one = true;
+        again.unwrap = None;
+        let mut after = self.describe(&again)?;
+        if plan.unwrap.is_some() {
+            match self.envelope(&after)? {
+                Some(unwrap) => {
+                    again.unwrap = Some(unwrap);
+                    after = self.describe(&again)?;
+                }
+                None => return Ok(None),
+            }
+        }
+
+        let text = |cols: &[(String, NestedType)]| -> Option<usize> {
+            exploded
+                .iter()
+                .map(|name| {
+                    cols.iter()
+                        .find(|(n, _)| n == *name)
+                        .map(|(_, ty)| ty.to_sql().len())
+                })
+                .sum()
+        };
+        let (Some(before_len), Some(after_len)) = (text(columns), text(&after)) else {
+            return Ok(None);
+        };
+        if (before_len as f64) < COLLAPSE_MIN_RATIO * after_len.max(1) as f64 {
+            return Ok(None);
+        }
+        let changed = after
+            .iter()
+            .filter(|(name, ty)| {
+                columns.iter().find(|(n, _)| n == name).map(|(_, t)| t) != Some(ty)
+            })
+            .map(|(n, _)| n.clone())
+            .collect();
+        Ok(Some((again, changed)))
+    }
+
+    /// Step 4: which struct columns are discriminated unions. Returns each
+    /// column to read as VARIANT with its discriminator, and the struct
+    /// columns to tag with a shared discriminator.
+    #[allow(clippy::type_complexity)]
+    fn unions(
+        &self,
+        columns: &[(String, NestedType)],
+    ) -> Result<(Vec<(String, String)>, Option<(Vec<String>, String)>), duckdb::Error> {
+        let rows = self.count("SELECT count(*) FROM probe")?;
+        let discriminators: Vec<&String> = columns
+            .iter()
+            .filter(|(_, ty)| matches!(ty, NestedType::Scalar(t) if t == "VARCHAR"))
+            .map(|(n, _)| n)
+            .collect();
+        if rows == 0 || discriminators.is_empty() {
+            return Ok((Vec::new(), None));
+        }
+
+        let mut variants = Vec::new();
+        for (name, ty) in columns {
+            let NestedType::Struct(fields) = ty else {
+                continue;
+            };
+            if fields.len() < 2 {
+                continue;
+            }
+            let exprs: Vec<String> = fields
+                .iter()
+                .map(|(f, _)| format!("struct_extract({}, {})", quote(name), literal(f)))
+                .collect();
+            if let Some(d) = self.best_discriminator(&discriminators, &exprs, rows, true)? {
+                variants.push((name.clone(), d));
+            }
+        }
+
+        let sparse: Vec<&String> = columns
+            .iter()
+            .filter(|(n, ty)| {
+                matches!(ty, NestedType::Struct(_)) && !variants.iter().any(|(v, _)| v == n)
+            })
+            .map(|(n, _)| n)
+            .collect();
+        let mut tagged = None;
+        if sparse.len() >= 2 {
+            let exprs: Vec<String> = sparse.iter().map(|n| quote(n)).collect();
+            let shares = self.null_shares(&exprs, rows)?;
+            let kept: Vec<(&String, String)> = sparse
+                .iter()
+                .zip(exprs)
+                .zip(shares)
+                .filter(|(_, share)| *share > SPARSE_NULL_SHARE)
+                .map(|((n, e), _)| (*n, e))
+                .collect();
+            if kept.len() >= 2 {
+                let exprs: Vec<String> = kept.iter().map(|(_, e)| e.clone()).collect();
+                if let Some(d) = self.best_discriminator(&discriminators, &exprs, rows, false)? {
+                    tagged = Some((kept.iter().map(|(n, _)| (*n).clone()).collect(), d));
+                }
+            }
+        }
+        Ok((variants, tagged))
+    }
+
+    fn null_shares(&self, exprs: &[String], rows: i64) -> Result<Vec<f64>, duckdb::Error> {
+        let counts: Vec<String> = exprs.iter().map(|e| format!("count({e})")).collect();
+        let sql = format!("SELECT {} FROM probe", counts.join(", "));
+        let filled: Vec<i64> = self.conn.query_row(&sql, [], |r| {
+            (0..exprs.len()).map(|i| r.get::<_, i64>(i)).collect()
+        })?;
+        Ok(filled
+            .iter()
+            .map(|&n| 1.0 - n as f64 / rows as f64)
+            .collect())
+    }
+
+    /// The discriminator that best explains which of `exprs` are populated:
+    /// for each expression, the share of its populated values that fall in
+    /// the one kind it is most populated in, pooled over the expressions.
+    /// Those kinds must be at least two: what is all populated in one kind is
+    /// one shape.
+    /// With `need_sparse`, at least [`UNION_MIN_SPARSE_SHARE`] of the
+    /// expressions must be over [`SPARSE_NULL_SHARE`] NULL. Ties go to the
+    /// earlier column.
+    fn best_discriminator(
+        &self,
+        discriminators: &[&String],
+        exprs: &[String],
+        rows: i64,
+        need_sparse: bool,
+    ) -> Result<Option<String>, duckdb::Error> {
+        if need_sparse {
+            let shares = self.null_shares(exprs, rows)?;
+            let sparse = shares.iter().filter(|s| **s > SPARSE_NULL_SHARE).count();
+            if (sparse as f64) < UNION_MIN_SPARSE_SHARE * exprs.len() as f64 {
+                return Ok(None);
+            }
+        }
+        let counts: Vec<String> = exprs.iter().map(|e| format!("count({e})")).collect();
+        let mut best: Option<(f64, String)> = None;
+        for d in discriminators {
+            let sql = format!(
+                "SELECT {} FROM probe GROUP BY {} ORDER BY {} NULLS LAST",
+                counts.join(", "),
+                quote(d),
+                quote(d)
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let groups: Vec<Vec<i64>> = stmt
+                .query_map([], |r| {
+                    (0..exprs.len()).map(|i| r.get::<_, i64>(i)).collect()
+                })?
+                .collect::<Result<_, _>>()?;
+            let kinds = groups.len();
+            if !(2..=UNION_MAX_KINDS).contains(&kinds) || (kinds as i64) * 2 >= rows {
+                continue;
+            }
+            let mut populated = 0i64;
+            let mut explained = 0i64;
+            let mut owners = std::collections::BTreeSet::new();
+            for i in 0..exprs.len() {
+                let filled = groups.iter().map(|g| g[i]).sum::<i64>();
+                let Some((owner, most)) = groups
+                    .iter()
+                    .enumerate()
+                    .map(|(k, g)| (k, g[i]))
+                    .max_by_key(|&(k, n)| (n, std::cmp::Reverse(k)))
+                else {
+                    continue;
+                };
+                populated += filled;
+                explained += most;
+                if filled > 0 {
+                    owners.insert(owner);
+                }
+            }
+            // Everything populated in one kind is one shape, not a union.
+            if populated == 0 || owners.len() < 2 {
+                continue;
+            }
+            let share = explained as f64 / populated as f64;
+            if share >= UNION_MIN_EXPLAINED && best.as_ref().is_none_or(|(b, _)| share > *b) {
+                best = Some((share, (*d).clone()));
+            }
+        }
+        Ok(best.map(|(_, d)| d))
+    }
+}
+
+/// Every path to a list of structs reachable from `ty` down a wrapper chain:
+/// a struct is walked into only when exactly one of its fields is nested, so
+/// `{data: {items: [...], cursor}}` reaches `data.items` but a struct of many
+/// sibling objects is not a wrapper.
+fn struct_lists(prefix: &mut Vec<String>, ty: &NestedType, out: &mut Vec<Vec<String>>) {
+    match ty {
+        NestedType::List(inner) if matches!(**inner, NestedType::Struct(_)) => {
+            out.push(prefix.clone())
+        }
+        NestedType::Struct(fields) => {
+            let nested: Vec<&(String, NestedType)> =
+                fields.iter().filter(|(_, t)| t.is_nested()).collect();
+            if let [(name, field)] = nested.as_slice() {
+                prefix.push(name.clone());
+                struct_lists(prefix, field, out);
+                prefix.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The field names of the list's elements at `path`.
+fn element_fields(columns: &[(String, NestedType)], path: &[String]) -> Vec<String> {
+    let mut ty = columns.iter().find(|(n, _)| *n == path[0]).map(|(_, t)| t);
+    for part in &path[1..] {
+        ty = match ty {
+            Some(NestedType::Struct(fields)) => {
+                fields.iter().find(|(n, _)| n == part).map(|(_, t)| t)
+            }
+            _ => None,
+        };
+    }
+    match ty {
+        Some(NestedType::List(inner)) => match &**inner {
+            NestedType::Struct(fields) => fields.iter().map(|(n, _)| n.clone()).collect(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// The header struct's fields: everything in the envelope but the list at
+/// `path`. A struct on the way to the list keeps its other fields; one with
+/// none left is dropped.
+fn header_fields(
+    fields: &[(String, NestedType)],
+    path: &[String],
+    prefix: &[String],
+) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (name, ty) in fields {
+        let mut here = prefix.to_vec();
+        here.push(name.clone());
+        if *name != path[0] {
+            out.push((name.clone(), path_sql(&here)));
+            continue;
+        }
+        if path.len() > 1 {
+            if let NestedType::Struct(inner) = ty {
+                let rest = header_fields(inner, &path[1..], &here);
+                if !rest.is_empty() {
+                    out.push((name.clone(), struct_pack(&rest)));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The most fields any struct in `ty` has.
+fn widest_struct(ty: &NestedType) -> usize {
+    match ty {
+        NestedType::Struct(fields) | NestedType::Union(fields) => fields
+            .iter()
+            .map(|(_, t)| widest_struct(t))
+            .max()
+            .unwrap_or(0)
+            .max(if matches!(ty, NestedType::Struct(_)) {
+                fields.len()
+            } else {
+                0
+            }),
+        NestedType::List(inner) | NestedType::Array(inner, _) => widest_struct(inner),
+        NestedType::Map(key, value) => widest_struct(key).max(widest_struct(value)),
+        NestedType::Scalar(_) | NestedType::Json | NestedType::Variant => 0,
+    }
+}
+
+/// The emitted `.sql`: a provenance header naming what produced it, then the
+/// load.
+fn render_sql(
+    version: &(String, String),
+    source: &str,
+    table: &str,
+    plan: &Plan,
+    steps: &[LandingStep],
+) -> String {
+    let one_line = |s: &str| s.replace('\r', "\\r").replace('\n', "\\n");
+    let mut sql = String::new();
+    sql.push_str("-- Generated by dovetail survey: landed through DuckDB\n");
+    sql.push_str(&format!("-- dovetail {}\n", env!("CARGO_PKG_VERSION")));
+    sql.push_str(&format!(
+        "-- duckdb {} (source id {})\n",
+        version.0, version.1
+    ));
+    sql.push_str(&format!("-- source: {}\n", one_line(source)));
+    sql.push_str("-- rung: sql\n");
+    for step in steps {
+        sql.push_str(&format!("-- step: {}\n", one_line(&step.to_string())));
+    }
+    sql.push('\n');
+    sql.push_str(&format!(
+        "CREATE OR REPLACE TABLE {} AS\n{};\n",
+        quote(table),
+        plan.select()
+    ));
+    sql
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ty(text: &str) -> NestedType {
+        parse_type(text).unwrap()
+    }
+
+    #[test]
+    fn widest_struct_finds_the_widest_level() {
+        assert_eq!(widest_struct(&ty("VARCHAR")), 0);
+        assert_eq!(
+            widest_struct(&ty(
+                "STRUCT(a INTEGER, b STRUCT(c INTEGER, d INTEGER, e INTEGER))[]"
+            )),
+            3
+        );
+        assert_eq!(widest_struct(&ty("MAP(VARCHAR, STRUCT(a INTEGER))")), 1);
+    }
+
+    #[test]
+    fn lists_of_structs_are_found_through_structs_only() {
+        let mut out = Vec::new();
+        let t = ty("STRUCT(cursor VARCHAR, inner STRUCT(n INTEGER, items STRUCT(x INTEGER)[]))");
+        struct_lists(&mut vec!["data".into()], &t, &mut out);
+        assert_eq!(
+            out,
+            vec![["data", "inner", "items"].map(String::from).to_vec()]
+        );
+
+        // A struct with several nested fields is not a wrapper.
+        let mut out = Vec::new();
+        let t = ty("STRUCT(a STRUCT(x INTEGER)[], b STRUCT(y INTEGER)[])");
+        struct_lists(&mut vec!["facts".into()], &t, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_header_keeps_what_the_list_leaves() {
+        let columns = vec![
+            ("meta".to_string(), ty("STRUCT(total BIGINT)")),
+            (
+                "data".to_string(),
+                ty("STRUCT(items STRUCT(x INTEGER)[], cursor VARCHAR)"),
+            ),
+            ("only".to_string(), ty("STRUCT(rows STRUCT(x INTEGER)[])")),
+        ];
+        let header = header_fields(&columns, &["data".into(), "items".into()], &[]);
+        assert_eq!(
+            header,
+            vec![
+                ("meta".to_string(), "\"meta\"".to_string()),
+                (
+                    "data".to_string(),
+                    "struct_pack(\"cursor\" := \"data\".\"cursor\")".to_string()
+                ),
+                ("only".to_string(), "\"only\"".to_string()),
+            ]
+        );
+        let header = header_fields(&columns, &["only".into(), "rows".into()], &[]);
+        assert_eq!(header.len(), 2, "a struct holding only the list is dropped");
+    }
+
+    #[test]
+    fn a_reader_call_quotes_its_path_and_pins_its_sample() {
+        let mut plan = Plan::new(Kind::Json("auto"), "it's.json");
+        assert_eq!(
+            plan.read.call(),
+            "read_json('it''s.json', format = 'auto', sample_size = 10000)"
+        );
+        plan.read.kind = Kind::Parquet;
+        assert_eq!(plan.read.call(), "read_parquet('it''s.json')");
+    }
+}

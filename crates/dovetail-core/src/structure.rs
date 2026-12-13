@@ -3,8 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The on-disk format of an input. The SQL-native set for the survey MVP; jaq /
-/// calcard / calamine formats are out of scope here.
+/// The on-disk format of an input. The SQL-native set for the survey MVP, plus
+/// GeoJSON, which landing reads through DuckDB, and XML, which survey holds;
+/// jaq / calcard / calamine formats are out of scope here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {
@@ -13,6 +14,8 @@ pub enum Format {
     Parquet,
     Ndjson,
     Json,
+    GeoJson,
+    Xml,
 }
 
 impl Format {
@@ -25,6 +28,8 @@ impl Format {
             "parquet" => Some(Format::Parquet),
             "ndjson" | "jsonl" => Some(Format::Ndjson),
             "json" => Some(Format::Json),
+            "geojson" => Some(Format::GeoJson),
+            "xml" => Some(Format::Xml),
             _ => None,
         }
     }
