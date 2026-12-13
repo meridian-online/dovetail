@@ -22,7 +22,7 @@ use crate::finetype_ext::TypingRequest;
 use crate::identifiers;
 
 /// A column reference (table + column).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ColumnRef {
     pub table: String,
     pub column: String,
@@ -299,9 +299,16 @@ pub fn discover_with_types(conn: &Connection, types: &SemanticTypes) -> duckdb::
     // Fully qualified, so no analyst table is shadowed by the query's own CTE.
     let catalog = current_database(conn)?;
     let relation = |table: &str| format!("{}.main.{}", quote(&catalog), quote(table));
-    let measured =
-        evidence::measure_edges(conn, &relation, &|_| None, &cols, &tables, &|_, _| false)
-            .map_err(into_duckdb)?;
+    let measured = evidence::measure_edges(
+        conn,
+        &relation,
+        &|_| None,
+        &cols,
+        &tables,
+        &|_, _| false,
+        &|_, _| false,
+    )
+    .map_err(into_duckdb)?;
     Ok(measured.iter().map(edge_from_evidence).collect())
 }
 

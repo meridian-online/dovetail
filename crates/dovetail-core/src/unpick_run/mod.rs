@@ -27,14 +27,16 @@ mod leaves;
 use envelope::{envelope, envelope_decisions, envelope_paths};
 use leaves::type_leaves;
 
-use crate::evidence::{list_columns, EvidenceError, Session, SESSION_PREFIX};
+use crate::evidence::{
+    list_columns, DerivedShape, EvidenceError, KnownPointer, Session, SESSION_PREFIX,
+};
 use crate::finetype_ext::{nested_support, TypingSource};
 use crate::nested_evidence::{
     measure_nested, table_keys, write_nested, NestedColumnEvidence, Shape, TableKey,
 };
 use crate::nested_key::KeptAs;
 use crate::nested_type::{parse_type, NestedType};
-use crate::relate::quote;
+use crate::relate::{quote, ColumnRef};
 use crate::unpick::{
     propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW, POSITION,
 };
@@ -487,6 +489,13 @@ fn one_round(
             decisions[j].extraction = Some(p.x.clone());
         }
         made.keys.insert(p.x.name.clone(), p.x.key.clone());
+        let built: BTreeSet<String> = table_columns(s)?
+            .remove(&p.x.name)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(c, _)| c)
+            .collect();
+        s.record_shape(&p.x.name, shape(&p.x, &built));
         made.derived.insert(
             p.x.name.clone(),
             DerivedTable {
@@ -499,6 +508,40 @@ fn one_round(
     }
     made.run.decisions.extend(decisions);
     Ok(created)
+}
+
+/// What `x`, built with the columns `built`, hands on: its checked key, and
+/// each pointer it measured whose column the table holds. A pointer by
+/// [`PARENT_ROW`] points at no column of its parent and is left out.
+fn shape(x: &Extraction, built: &BTreeSet<String>) -> DerivedShape {
+    let column = |table: &str, column: &str| ColumnRef {
+        table: table.to_string(),
+        column: column.to_string(),
+    };
+    let mut pointers: Vec<KnownPointer> = Vec::new();
+    if !x.parent_key.is_empty() {
+        for (child, key) in x.pointer_columns().iter().zip(&x.parent_key) {
+            pointers.push(KnownPointer {
+                child: column(&x.name, child),
+                parent: column(&x.parent, key),
+                to_parent: true,
+            });
+        }
+    }
+    for t in &x.targets {
+        pointers.push(KnownPointer {
+            child: column(&x.name, &t.column),
+            parent: column(&t.table, &t.key),
+            to_parent: false,
+        });
+    }
+    pointers.retain(|p| built.contains(&p.child.column));
+    pointers.sort();
+    pointers.dedup();
+    DerivedShape {
+        key: x.key.clone(),
+        pointers,
+    }
 }
 
 /// Point `x`, whose parent unpicking made with the checked key `key` of

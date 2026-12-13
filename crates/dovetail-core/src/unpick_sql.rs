@@ -361,9 +361,12 @@ impl<'a> Child<'a> {
 /// [`Extraction::position_column`]. `path_types` holds the type of each path
 /// the extraction consumes, by its dotted `column_path`.
 ///
-/// An element column whose name another column already has takes `_2`, `_3`
-/// and so on; one named in the extraction's `key` or `targets` cannot move,
-/// and a clash on it is an error.
+/// The columns the table adds (pointers, position, item, source and key
+/// columns) take their names first. A `key` entry naming one of them is that
+/// column, and an element column of the same name takes `_2`, `_3` and so
+/// on, as does any other element column whose name is taken. Only a `key` or
+/// `targets` entry naming an element column cannot move, and a clash on it
+/// is an error.
 pub fn extraction_sql(
     e: &Extraction,
     path_types: &BTreeMap<String, NestedType>,

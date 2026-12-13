@@ -168,6 +168,30 @@ struct Derivations {
     derived: BTreeSet<String>,
     /// The query behind each derived relation's view over the full data.
     full_sources: BTreeMap<String, String>,
+    /// What unpicking found of each table it proposed, by name.
+    shapes: BTreeMap<String, DerivedShape>,
+}
+
+/// What unpicking found of a table it proposed: its key, checked on its rows,
+/// and the pointers it measured.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DerivedShape {
+    /// The key, checked on the table's rows; empty when none held.
+    pub key: Vec<String>,
+    /// Each pointer, sorted by column: to the parent first, then each target.
+    pub pointers: Vec<KnownPointer>,
+}
+
+/// A pointer unpicking measured from a table it proposed: a parent pointer
+/// to its parent's key, or a target to the key of the table its values lie
+/// in. Relationship discovery measures every one as a candidate, whatever its
+/// names, and grades it like any other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KnownPointer {
+    pub child: ColumnRef,
+    pub parent: ColumnRef,
+    /// Whether it points at the table it was unpicked from.
+    pub to_parent: bool,
 }
 
 /// An in-memory DuckDB with the analyst's database attached as `src`.
@@ -430,6 +454,28 @@ impl Session {
     /// it proposed or a parent it rewrote (see [`crate::unpick_run::apply`]).
     pub fn is_derived(&self, name: &str) -> bool {
         self.derivations.derived.contains(name)
+    }
+
+    /// What unpicking found of the table `name` it proposed; `None` for any
+    /// other table, a parent it rewrote included.
+    pub fn derived_shape(&self, name: &str) -> Option<&DerivedShape> {
+        self.derivations.shapes.get(name)
+    }
+
+    /// Every pointer unpicking measured, by table then column; empty for a
+    /// session it did not touch.
+    pub fn known_pointers(&self) -> Vec<&KnownPointer> {
+        self.derivations
+            .shapes
+            .values()
+            .flat_map(|d| &d.pointers)
+            .collect()
+    }
+
+    /// Record what unpicking found of the table `name` it proposed. Part of
+    /// the rewrite, so a failed one forgets it.
+    pub(crate) fn record_shape(&mut self, name: &str, shape: DerivedShape) {
+        self.derivations.shapes.insert(name.to_string(), shape);
     }
 
     fn refuse_file(&self) -> Result<(), EvidenceError> {
@@ -1169,7 +1215,21 @@ pub fn edge_evidence_with(
                 .then(|| format!("{FULL_VIEW_PREFIX}{}", quote(&d.name))),
         }
     };
-    let mut edges = measure_edges(s.conn(), &relation_of(datasets), &full, cols, &tables, skip)?;
+    let known: BTreeSet<(&ColumnRef, &ColumnRef)> = s
+        .known_pointers()
+        .into_iter()
+        .map(|k| (&k.child, &k.parent))
+        .collect();
+    let known = |child: &ColumnRef, parent: &ColumnRef| known.contains(&(child, parent));
+    let mut edges = measure_edges(
+        s.conn(),
+        &relation_of(datasets),
+        &full,
+        cols,
+        &tables,
+        skip,
+        &known,
+    )?;
     if !reused.is_empty() {
         let position: std::collections::BTreeMap<(&str, &str), usize> = cols
             .iter()
@@ -1199,6 +1259,13 @@ pub fn edge_evidence_with(
 /// is the relation holding the whole of a table the rows were sampled from; a
 /// parent it names is measured there (its non-null rows, distinct values and
 /// duplicated values, and which child values it holds), not in `relation`.
+///
+/// A pair `known(child, parent)` names (a pointer unpicking measured, see
+/// [`KnownPointer`]) is a candidate whatever its names or typing, so long as
+/// its type families agree, since values of different families are not
+/// compared, and `skip` does not name it: in the combined pass `skip` names
+/// the pairs measured already. It is then measured and graded like any other.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_edges(
     conn: &Connection,
     relation: &dyn Fn(&str) -> String,
@@ -1206,6 +1273,7 @@ pub(crate) fn measure_edges(
     cols: &[ColumnEvidence],
     tables: &[String],
     skip: &dyn Fn(&str, &str) -> bool,
+    known: &dyn Fn(&ColumnRef, &ColumnRef) -> bool,
 ) -> Result<Vec<EdgeEvidence>, EvidenceError> {
     let in_scope: Vec<&ColumnEvidence> =
         cols.iter().filter(|c| tables.contains(&c.table)).collect();
@@ -1228,6 +1296,7 @@ pub(crate) fn measure_edges(
                 continue;
             }
             let parent_ref = column_ref(parent);
+            let forced = known(&child_ref, &parent_ref);
             let name = relate::name_similarity(&child_ref, &parent_ref);
             let semantic = relate::semantic_similarity(
                 &child_ref,
@@ -1238,7 +1307,7 @@ pub(crate) fn measure_edges(
             // Shared identifier typing is a second way past spelling, so a pair
             // whose names share nothing and whose types share everything is
             // still measured.
-            if name.max(semantic) < 0.3 {
+            if !forced && name.max(semantic) < 0.3 {
                 continue;
             }
             candidates.push((*parent, parent_ref, name, semantic));

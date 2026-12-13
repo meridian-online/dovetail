@@ -22,7 +22,8 @@ use std::path::Path;
 
 use crate::combine::{run_combined_with, Combination};
 use crate::evidence::{
-    column_evidence, is_audit_name, is_lifecycle_name, ColumnEvidence, EvidenceError, Session,
+    column_evidence, is_audit_name, is_lifecycle_name, ColumnEvidence, DerivedShape, EvidenceError,
+    KnownPointer, Session,
 };
 use crate::finetype_ext::{TypingRequest, TypingSource};
 use crate::relate::{self, singularise, ColumnRef, Edge, EdgeStatus, RelateRun};
@@ -323,6 +324,59 @@ pub fn score_table(
     carried: &[CarriedKey],
     typing: &TypingSource,
 ) -> RoleCall {
+    score_table_with(t, edges, carried, typing, None)
+}
+
+/// The column of a table unpicking proposed that stands for the item's place
+/// in its list, when the table relates its parent to something else.
+///
+/// That is the one column of `key` beyond the parent pointers (`position`,
+/// or an item or inner id), when at least one pointer reaches a table other
+/// than the parent. Each row then pairs a parent with the thing it points
+/// at, and the place only tells the pairs apart, so for the bridge score it
+/// counts as a pointer: towards the pointer share and the pointer tuple. A
+/// table with no pointer beyond its parent has none, and is scored as any
+/// other table.
+pub fn place_stands_in<'a>(key: &'a [String], pointers: &[KnownPointer]) -> Option<&'a str> {
+    let parents: Vec<&KnownPointer> = pointers.iter().filter(|p| p.to_parent).collect();
+    let parent_table = parents.first()?.parent.table.as_str();
+    let beyond = pointers
+        .iter()
+        .any(|p| !p.to_parent && p.parent.table != parent_table);
+    let rest: Vec<&String> = key
+        .iter()
+        .filter(|k| !parents.iter().any(|p| &p.child.column == *k))
+        .collect();
+    match rest.as_slice() {
+        [place] if beyond && key.len() == parents.len() + 1 => Some(place.as_str()),
+        _ => None,
+    }
+}
+
+/// [`score_table`], for a table unpicking proposed when `derived` is given:
+/// its key is the one unpicking checked on its rows, each pointer it
+/// measured counts as a pointer whatever relate graded it, and
+/// [`place_stands_in`] decides whether its place counts towards a bridge.
+pub fn score_table_with(
+    t: &TableEvidence,
+    edges: &[Edge],
+    carried: &[CarriedKey],
+    typing: &TypingSource,
+    derived: Option<&DerivedShape>,
+) -> RoleCall {
+    let keyed;
+    let t = match derived {
+        Some(d) => {
+            let mut k = t.clone();
+            if k.key != d.key {
+                k.key = d.key.clone();
+                k.key_distinct = Vec::new();
+            }
+            keyed = k;
+            &keyed
+        }
+        None => t,
+    };
     let typing_str = match typing {
         TypingSource::Profiled { .. } => "profiled".to_string(),
         TypingSource::Floor { reason } => format!("floor: {reason}"),
@@ -369,7 +423,11 @@ pub fn score_table(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    let pointers = pointers_out(t, edges, carried);
+    let mut pointers = pointers_out(t, edges, carried);
+    if let Some(d) = derived {
+        add_known_pointers(&mut pointers, t, d, edges);
+    }
+    let place = derived.and_then(|d| place_stands_in(&t.key, &d.pointers));
     // The tables carrying this snapshot's key: use, though not a pointer.
     let carried_by: Vec<String> = carried
         .iter()
@@ -548,9 +606,14 @@ pub fn score_table(
     } else {
         0.0
     };
+    // A derived table's place counts as a pointer here only.
+    let mut bridge_columns = pointer_columns.clone();
+    if let Some(place) = place {
+        bridge_columns.insert(place);
+    }
     let bridge = if pointer_columns.len() >= 2 {
-        let share = pointer_columns.len() as f64 / t.columns.len().max(1) as f64;
-        let tuple = t.key.len() >= 2 && t.key.iter().all(|k| pointer_columns.contains(k.as_str()));
+        let share = bridge_columns.len() as f64 / t.columns.len().max(1) as f64;
+        let tuple = t.key.len() >= 2 && t.key.iter().all(|k| bridge_columns.contains(k.as_str()));
         BRIDGE_POINTERS
             + credit(
                 share + EPS >= BRIDGE_MIN_POINTER_SHARE,
@@ -705,6 +768,41 @@ fn pointers_out(t: &TableEvidence, edges: &[Edge], carried: &[CarriedKey]) -> Ve
     out.into_iter().map(|(_, _, p)| p).collect()
 }
 
+/// Add each pointer `d` measured whose column is not a pointer already, with
+/// what relate made of it: a pointer unpicking measured holds whatever relate
+/// graded it, and its sentence says so.
+fn add_known_pointers(
+    pointers: &mut Vec<Pointer>,
+    t: &TableEvidence,
+    d: &DerivedShape,
+    edges: &[Edge],
+) {
+    for k in d.pointers.iter().filter(|k| k.child.table == t.name) {
+        if pointers.iter().any(|p| p.column == k.child.column) {
+            continue;
+        }
+        let edge = edges
+            .iter()
+            .find(|e| e.child == k.child && e.parent == k.parent);
+        let graded = match edge {
+            Some(e) => format!("relate {}", e.reason),
+            None => "relate measured no join".to_string(),
+        };
+        let repeats = edge.is_some_and(|e| e.evidence.child_distinct < e.verification.child_total);
+        pointers.push(Pointer {
+            column: k.child.column.clone(),
+            repeats,
+            parent_rows: edge.map(|e| e.evidence.parent_full_total),
+            sentence: format!(
+                "{} points at {}, as unpicking measured it; {graded}",
+                k.child.column,
+                k.parent.qualified()
+            ),
+        });
+    }
+    pointers.sort_by(|a, b| a.column.cmp(&b.column));
+}
+
 /// The snapshot signals: a pair key holding a date of few distinct values
 /// (the other part repeats, or it would be the key alone), or a key that is a
 /// unique pointer with a constant as-of date.
@@ -809,7 +907,10 @@ pub fn run_roles(s: &Session, parts: PartsRun) -> Result<RoleModel, EvidenceErro
     let mut tables: Vec<RoleCall> = combined
         .tables
         .iter()
-        .map(|t| score_table(t, &combined.edges, &combined.carried, &s.typing))
+        .map(|t| {
+            let derived = s.derived_shape(&t.name);
+            score_table_with(t, &combined.edges, &combined.carried, &s.typing, derived)
+        })
         .collect();
     tables.sort_by(|a, b| a.table.cmp(&b.table));
     let folds = propose_folds(&tables, &combined.edges);
@@ -1099,6 +1200,172 @@ mod tests {
             !call.evidence.iter().any(|e| e.contains("across 400 rows")),
             "{:#?}",
             call.evidence
+        );
+    }
+
+    fn known(child: (&str, &str), parent: (&str, &str), to_parent: bool) -> KnownPointer {
+        KnownPointer {
+            child: ColumnRef {
+                table: child.0.into(),
+                column: child.1.into(),
+            },
+            parent: ColumnRef {
+                table: parent.0.into(),
+                column: parent.1.into(),
+            },
+            to_parent,
+        }
+    }
+
+    fn shape(key: &[&str], pointers: Vec<KnownPointer>) -> DerivedShape {
+        DerivedShape {
+            key: strings(key),
+            pointers,
+        }
+    }
+
+    fn line_items() -> (TableEvidence, Vec<Edge>, DerivedShape) {
+        let mut t = table(
+            "orders_line_items",
+            626,
+            &["order_id", "position", "sku", "qty", "unit_price"],
+            &["order_id", "position"],
+        );
+        t.attribute_columns = strings(&["qty", "unit_price"]);
+        let edges = vec![
+            edge(
+                ("orders_line_items", "order_id"),
+                ("orders", "order_id"),
+                EdgeStatus::Accepted,
+                true,
+                200,
+                626,
+                200,
+            ),
+            edge(
+                ("orders_line_items", "sku"),
+                ("products", "sku"),
+                EdgeStatus::Accepted,
+                true,
+                25,
+                626,
+                25,
+            ),
+        ];
+        let d = shape(
+            &["order_id", "position"],
+            vec![
+                known(
+                    ("orders_line_items", "order_id"),
+                    ("orders", "order_id"),
+                    true,
+                ),
+                known(("orders_line_items", "sku"), ("products", "sku"), false),
+            ],
+        );
+        (t, edges, d)
+    }
+
+    #[test]
+    fn line_items_pointing_at_products_are_a_bridge() {
+        let (t, edges, d) = line_items();
+        assert_eq!(place_stands_in(&d.key, &d.pointers), Some("position"));
+        let call = score_table_with(&t, &edges, &[], &profiled(), Some(&d));
+        expect(&call, Role::Bridge);
+        // Without what unpicking knows, the same table is an entity.
+        expect(&score_table(&t, &edges, &[], &profiled()), Role::Entity);
+    }
+
+    #[test]
+    fn a_list_of_keys_is_a_bridge_whatever_relate_graded_its_target() {
+        let t = table(
+            "orders_related_skus",
+            301,
+            &["order_id", "related_sku"],
+            &["order_id", "related_sku"],
+        );
+        let mut rejected = edge(
+            ("orders_related_skus", "related_sku"),
+            ("products", "sku"),
+            EdgeStatus::Rejected,
+            true,
+            25,
+            301,
+            25,
+        );
+        rejected.reason = "rejected: confidence 0.26 below 0.60 (coincidental overlap)".into();
+        let edges = vec![
+            edge(
+                ("orders_related_skus", "order_id"),
+                ("orders", "order_id"),
+                EdgeStatus::Accepted,
+                true,
+                153,
+                301,
+                200,
+            ),
+            rejected,
+        ];
+        let d = shape(
+            &["order_id", "related_sku"],
+            vec![
+                known(
+                    ("orders_related_skus", "order_id"),
+                    ("orders", "order_id"),
+                    true,
+                ),
+                known(
+                    ("orders_related_skus", "related_sku"),
+                    ("products", "sku"),
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(place_stands_in(&d.key, &d.pointers), Some("related_sku"));
+        let call = score_table_with(&t, &edges, &[], &profiled(), Some(&d));
+        expect(&call, Role::Bridge);
+        assert!(
+            call.evidence.iter().any(|e| e
+                == "related_sku points at products.sku, as unpicking measured it; \
+                    relate rejected: confidence 0.26 below 0.60 (coincidental overlap)"),
+            "{:#?}",
+            call.evidence
+        );
+    }
+
+    #[test]
+    fn a_list_of_records_with_no_target_is_no_bridge() {
+        let (mut t, mut edges, mut d) = line_items();
+        t.columns = strings(&["order_id", "position", "note", "qty", "unit_price"]);
+        edges.truncate(1);
+        d.pointers.truncate(1);
+        assert_eq!(place_stands_in(&d.key, &d.pointers), None);
+        let call = score_table_with(&t, &edges, &[], &profiled(), Some(&d));
+        assert_eq!(score(&call, Role::Bridge), 0.0);
+        assert_eq!(call, score_table(&t, &edges, &[], &profiled()));
+    }
+
+    #[test]
+    fn a_flat_table_scores_as_before() {
+        let (t, edges) = customers_with_inbound();
+        assert_eq!(
+            score_table_with(&t, &edges, &[], &profiled(), None),
+            score_table(&t, &edges, &[], &profiled())
+        );
+        // A pointer to the parent alone never stands a place in.
+        let only_parent = [known(("c", "o_id"), ("o", "id"), true)];
+        assert_eq!(
+            place_stands_in(&strings(&["o_id", "position"]), &only_parent),
+            None
+        );
+        // Nor does a target on the parent itself.
+        let back = [
+            known(("c", "o_id"), ("o", "id"), true),
+            known(("c", "other_o"), ("o", "id"), false),
+        ];
+        assert_eq!(
+            place_stands_in(&strings(&["o_id", "position"]), &back),
+            None
         );
     }
 

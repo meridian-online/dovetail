@@ -1109,6 +1109,33 @@ fn a_list_of_keys_named_as_its_pointer_keeps_its_key_and_target() {
 }
 
 #[test]
+fn zipped_lists_one_named_as_its_pointer_keep_the_plural_column() {
+    let build = "CREATE TABLE customers AS SELECT * FROM (VALUES
+            (1, [2, 3], [0.5, 0.25]), (2, [1, 3, 3], [1.0, 2.0, 3.0]),
+            (3, [1, 2], [0.75, 0.5]), (4, [1, 2, 3], [1.5, 2.5, 3.5]))
+            v(id, customer_ids, weights);";
+    let (conn, x) = proposed(build, "customers");
+    assert_eq!(x.kind, ExtractKind::ZippedArrays, "{x:#?}");
+    // The singular of customer_ids is the pointer's name, so the list keeps
+    // its own; the other list takes its singular.
+    let got = built(&conn, &x);
+    assert_eq!(got, ["customer_id", "position", "customer_ids", "weight"]);
+    assert!(
+        x.targets.iter().all(|t| got.contains(&t.column)),
+        "{got:?} {:?}",
+        x.targets
+    );
+    assert_same(
+        &conn,
+        "SELECT customer_id, customer_ids, weight FROM got",
+        "SELECT * FROM (VALUES (1, 2, 0.5), (1, 3, 0.25), (2, 1, 1.0), (2, 3, 2.0),
+                (2, 3, 3.0), (3, 1, 0.75), (3, 2, 0.5), (4, 1, 1.5), (4, 2, 2.5), (4, 3, 3.5))
+                v(customer_id, customer_ids, weight)",
+        &["customer_id", "customer_ids", "weight"],
+    );
+}
+
+#[test]
 fn a_record_field_named_position_is_renamed() {
     let build = "CREATE TABLE shots AS SELECT * FROM (VALUES
             (1, [{'position': 'GK', 'teammate': true, 'x': 1.5},

@@ -12,10 +12,11 @@ use duckdb::Connection;
 
 use dovetail_core::evidence::{Session, SessionTyping};
 use dovetail_core::finetype_ext::{nested_support, TypingRequest, TypingSource};
+use dovetail_core::nested_key::load_nested_key;
 use dovetail_core::nested_type::{parse_type, NestedType};
 use dovetail_core::packages::SourceTable;
 use dovetail_core::relate::EdgeStatus;
-use dovetail_core::role_key::Role;
+use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::{run_path_with, run_session};
 use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
 use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, HEADER_COLUMN};
@@ -216,51 +217,59 @@ fn the_orders_fixture_unpicks_into_its_answer() {
         &format!("{flat} answer.main.orders"),
     );
 
-    // Roles and joins run over the result unchanged.
-    // Roles run over the result unchanged. The answer key calls both tables
-    // bridges; the existing scorer calls them entities: a table keyed by its
-    // pointer and a position, with attributes, scores as an entity, and relate
-    // does not join related_sku to products.sku (their names are too far
-    // apart and the floor types neither). Pinned, with each table's key, so a
-    // change to either stage shows here.
-    for (table, key, role) in [
-        ("orders_line_items", ["order_id", "position"], Role::Entity),
-        (
-            "orders_related_skus",
-            ["order_id", "related_sku"],
-            Role::Entity,
-        ),
-    ] {
+    // Roles and joins over the result, against the answer key: each derived
+    // table's role and primary key, and every pointer it names measured.
+    let key_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/role-fixtures/nested-orders/answer-key.json");
+    let roles = load_answer_key(&key_path).unwrap();
+    let nested = load_nested_key(&key_path).unwrap();
+    for (table, expected) in &roles.tables {
         let call = model
             .tables
             .iter()
-            .find(|t| t.table == table)
+            .find(|t| &t.table == table)
             .unwrap_or_else(|| panic!("no role for {table}"));
-        assert_eq!(call.primary_key, key, "{table}");
-        assert_eq!(call.role, role, "{table}: {:?}", call.evidence);
+        assert_eq!(call.role, expected.role, "{table}: {:?}", call.evidence);
+        assert_eq!(call.primary_key, nested.tables[table].key, "{table}");
     }
-    let accepted: BTreeSet<(String, String, String, String)> = model
-        .edges
+    let edge = |ct: &str, cc: &str, pt: &str, pc: &str| {
+        model
+            .edges
+            .iter()
+            .find(|e| {
+                (e.child.table.as_str(), e.child.column.as_str()) == (ct, cc)
+                    && (e.parent.table.as_str(), e.parent.column.as_str()) == (pt, pc)
+            })
+            .unwrap_or_else(|| panic!("{ct}.{cc} -> {pt}.{pc} was not measured"))
+    };
+    for (table, t) in &nested.tables {
+        for p in &t.points_at {
+            let e = edge(table, &p.column, &p.table, &nested.tables[&p.table].key[0]);
+            // relate grades related_sku -> products.sku on its own evidence:
+            // the names share nothing, the floor types neither column, and
+            // a parent column named sku earns little key credit, so full
+            // overlap reaches 0.26. Unpicking measured it, so it is a
+            // candidate and a pointer for roles, graded as relate grades it.
+            let expected = if p.column == "related_sku" {
+                EdgeStatus::Rejected
+            } else {
+                EdgeStatus::Accepted
+            };
+            assert_eq!(e.status, expected, "{table}.{}: {}", p.column, e.reason);
+        }
+    }
+    let related = model
+        .tables
         .iter()
-        .filter(|e| e.status == EdgeStatus::Accepted)
-        .map(|e| {
-            (
-                e.child.table.clone(),
-                e.child.column.clone(),
-                e.parent.table.clone(),
-                e.parent.column.clone(),
-            )
-        })
-        .collect();
-    for (ct, cc, pt, pc) in [
-        ("orders_line_items", "sku", "products", "sku"),
-        ("orders_line_items", "order_id", "orders", "order_id"),
-    ] {
-        assert!(
-            accepted.contains(&(ct.into(), cc.into(), pt.into(), pc.into())),
-            "{ct}.{cc} -> {pt}.{pc} not accepted among {accepted:?}"
-        );
-    }
+        .find(|t| t.table == "orders_related_skus")
+        .unwrap();
+    assert!(
+        related.evidence.iter().any(|e| e.starts_with(
+            "related_sku points at products.sku, as unpicking measured it; relate rejected"
+        )),
+        "{:?}",
+        related.evidence
+    );
     // Kept and neatened columns have their text leaves typed by the floor.
     assert_eq!(run.typing, "floor");
     let emails = run
