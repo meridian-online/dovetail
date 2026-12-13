@@ -874,7 +874,7 @@ pub(crate) fn semantic_similarity(
 /// Whether the two sides carry finetype types that disagree, with at least one
 /// of them an allowlisted identifier. Two untyped columns never mismatch, and
 /// two columns typed the same never mismatch.
-fn semantic_mismatch(child_leaf: Option<&str>, parent_leaf: Option<&str>) -> bool {
+pub(crate) fn semantic_mismatch(child_leaf: Option<&str>, parent_leaf: Option<&str>) -> bool {
     match (child_leaf, parent_leaf) {
         (Some(c), Some(p)) => {
             c != p && (identifiers::is_identifier_leaf(c) || identifiers::is_identifier_leaf(p))

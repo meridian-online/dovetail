@@ -629,7 +629,7 @@ pub(crate) fn profile_labels(
 /// Run `body` with `SET threads = 1`, so the sample FineType's profile takes
 /// does not depend on how DuckDB split the scan, and restore the thread count
 /// afterwards whether or not `body` succeeded.
-fn with_one_thread<T>(
+pub(crate) fn with_one_thread<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, EvidenceError>,
 ) -> Result<T, EvidenceError> {

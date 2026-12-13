@@ -1,0 +1,336 @@
+//! Nested evidence: every nested column of a session's database measured in
+//! DuckDB, one summary row per nested path, written to
+//! `memory.nested_evidence`.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use dovetail_core::evidence::Session;
+use dovetail_core::finetype_ext::TypingRequest;
+use dovetail_core::nested_evidence::{
+    nested_evidence, table_keys, NestedColumnEvidence, Shape, ELEMENT_SAMPLE, NESTED_MAX_FIELDS,
+};
+
+fn fixture(name: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/role-fixtures")
+        .join(name)
+        .join("build.sql");
+    std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn session(sql: &str) -> Session {
+    Session::from_sql(sql, TypingRequest::Floor).expect("the build SQL runs")
+}
+
+fn measure(s: &Session) -> Vec<NestedColumnEvidence> {
+    let keys = table_keys(s).expect("table keys");
+    nested_evidence(s, &keys).expect("nested evidence")
+}
+
+fn run(sql: &str) -> Vec<NestedColumnEvidence> {
+    measure(&session(sql))
+}
+
+/// Rows keyed `table.column_path`.
+fn by_path(rows: &[NestedColumnEvidence]) -> BTreeMap<String, NestedColumnEvidence> {
+    rows.iter()
+        .map(|r| (format!("{}.{}", r.table, r.column_path), r.clone()))
+        .collect()
+}
+
+#[test]
+fn orders_fixture_measures_as_expected() {
+    let ev = by_path(&run(&fixture("nested-orders")));
+    let li = &ev["orders.line_items"];
+    assert_eq!(li.shape, Shape::ListStruct);
+    let lengths = li.lengths.as_ref().unwrap();
+    assert_eq!((lengths.min, lengths.max), (1, 5));
+    assert!(
+        li.inner_ids.iter().any(|i| i.field == "sku"
+            && i.points_at
+                .as_ref()
+                .is_some_and(|k| k.table == "products" && k.overlap == 1.0)),
+        "{:#?}",
+        li.inner_ids
+    );
+    let rs = &ev["orders.related_skus"];
+    assert_eq!(rs.shape, Shape::ListScalar);
+    assert_eq!(rs.key_overlaps[0].table, "products");
+    assert_eq!(rs.key_overlaps[0].column, "sku");
+    assert_eq!(rs.key_overlaps[0].overlap, 1.0);
+    assert!(rs.key_overlaps[0].types_agree);
+    assert!(ev["orders.tags"]
+        .key_overlaps
+        .iter()
+        .all(|k| k.overlap < 0.5));
+    assert_eq!(
+        ev["orders.billing_contacts"]
+            .lengths
+            .as_ref()
+            .unwrap()
+            .fixed,
+        Some(1)
+    );
+    let kv = ev["orders.attributes"].key_value.as_ref().unwrap();
+    assert_eq!(
+        (kv.key_field.as_str(), kv.value_field.as_str()),
+        ("key", "value")
+    );
+    assert_eq!((kv.distinct_keys, kv.max_duplicate_keys_per_row), (6, 1));
+    assert!(kv.key_reuse > 0.9);
+    assert_eq!(ev["orders.note"].shape, Shape::TextStruct);
+    assert_eq!(ev["orders.shipping_address"].shape, Shape::Struct);
+    assert!(!ev["orders.shipping_address"].field_names_look_like_values);
+    assert_eq!(ev["orders.shipping_address"].non_null_rows, 200);
+    assert_eq!(ev["orders.shipping_address"].rows, 200);
+    // Only nested columns are measured, sorted by table then path.
+    let paths: Vec<&String> = ev.keys().collect();
+    assert_eq!(
+        paths,
+        [
+            "orders.attributes",
+            "orders.billing_contacts",
+            "orders.line_items",
+            "orders.note",
+            "orders.related_skus",
+            "orders.shipping_address",
+            "orders.tags",
+        ]
+    );
+}
+
+#[test]
+fn struct_fields_that_are_values_and_maps() {
+    let ev = by_path(&run("CREATE TABLE t AS SELECT
+             {'arm64': {'url': 'a' || i}, 'x86': {'url': 'b' || i}, 'linux': {'url': 'c' || i}} AS bottle,
+             {'stable': '1.0', 'head': 'main', 'bottle': i % 2 = 0} AS versions,
+             MAP {'a': 'x', 'b': 'y' || i} AS m
+         FROM range(3) r(i);"));
+    let bottle = &ev["t.bottle"];
+    assert_eq!(bottle.shape, Shape::Struct);
+    assert!(bottle.all_fields_same_type && bottle.field_names_look_like_values);
+    assert_eq!(bottle.fields.len(), 3);
+    assert!(ev.contains_key("t.bottle.arm64"));
+    let versions = &ev["t.versions"];
+    assert!(!versions.all_fields_same_type && !versions.field_names_look_like_values);
+    let m = &ev["t.m"];
+    assert_eq!(m.shape, Shape::Map);
+    assert_eq!(m.key_type.as_deref(), Some("VARCHAR"));
+    assert_eq!(m.element_type.as_deref(), Some("VARCHAR"));
+    assert!(m.field_names_look_like_values);
+    let lengths = m.lengths.as_ref().unwrap();
+    assert_eq!(
+        (lengths.fixed, lengths.distinct_elements),
+        (Some(2), Some(2))
+    );
+}
+
+#[test]
+fn parallel_and_sibling_lists() {
+    let ev = by_path(&run("CREATE TABLE t AS SELECT
+             'f' || i AS name,
+             list_transform(range(i % 3), lambda k: 'n' || k) AS names,
+             list_transform(range(i % 3), lambda k: 'why' || k) AS reasons,
+             list_transform(range((i + 1) % 4), lambda k: 'o' || k) AS others,
+             list_transform(range(i % 2 + 1), lambda k: 'f' || ((i + k) % 20)) AS deps,
+             list_transform(range(i % 3 + 1), lambda k: 'f' || ((i * 7 + k) % 20)) AS build_deps
+         FROM range(20) r(i);"));
+    let pair = ["names", "reasons"];
+    assert_eq!(ev["t.names"].parallel_group, pair);
+    assert_eq!(ev["t.reasons"].parallel_group, pair);
+    assert!(ev["t.others"].parallel_group.is_empty());
+    assert!(ev["t.deps"].parallel_group.is_empty());
+    let deps = &ev["t.deps"];
+    assert_eq!(
+        (
+            deps.key_overlaps[0].table.as_str(),
+            deps.key_overlaps[0].column.as_str()
+        ),
+        ("t", "name")
+    );
+    assert_eq!(deps.sibling_group, ["build_deps", "deps"]);
+    assert_eq!(ev["t.build_deps"].sibling_group, ["build_deps", "deps"]);
+    assert!(!ev["t.names"].sibling_group.contains(&"deps".to_string()));
+}
+
+#[test]
+fn a_discriminator_explains_a_sparse_struct() {
+    let ev = by_path(&run("CREATE TABLE e AS SELECT
+             i AS id,
+             CASE WHEN i % 2 = 0 THEN 'a' ELSE 'b' END AS kind,
+             CASE WHEN i % 2 = 0 THEN {'x': i, 'y': i * 2} END AS shot,
+             {'x': i} AS always
+         FROM range(40) r(i);"));
+    let d = ev["e.shot"]
+        .discriminator
+        .as_ref()
+        .expect("a discriminator");
+    assert_eq!(d.column, "kind");
+    assert_eq!(d.explained, 1.0);
+    // A path that is filled on every row has nothing to explain.
+    assert!(ev["e.always"].discriminator.is_none());
+}
+
+#[test]
+fn all_null_and_empty_columns_measure_without_error() {
+    let ev = by_path(&run("CREATE TABLE z AS SELECT
+             i AS id,
+             CAST(NULL AS STRUCT(a INTEGER)) AS s,
+             CAST([] AS INTEGER[]) AS l
+         FROM range(5) r(i);
+         CREATE TABLE empty (s STRUCT(a INTEGER), l VARCHAR[]);"));
+    for path in ["z.s", "z.l", "empty.s", "empty.l"] {
+        let row = &ev[path];
+        assert_eq!(row.non_null_rows, 0, "{path}");
+        assert!(row.lengths.as_ref().is_none_or(|l| l.total_elements == 0));
+        assert!(row.discriminator.is_none(), "{path}");
+        assert!(
+            row.key_overlaps.is_empty() && row.inner_ids.is_empty(),
+            "{path}"
+        );
+    }
+    assert_eq!(ev["z.s"].rows, 5);
+    assert_eq!(ev["empty.l"].rows, 0);
+}
+
+#[test]
+fn a_wide_struct_is_bounded() {
+    let fields: Vec<String> = (0..=NESTED_MAX_FIELDS)
+        .map(|i| {
+            if i == 0 {
+                "f0 := {'a': r.i}".to_string()
+            } else {
+                format!("f{i} := r.i")
+            }
+        })
+        .collect();
+    let sql = format!(
+        "CREATE TABLE w AS SELECT struct_pack({}) AS wide FROM range(2) r(i);",
+        fields.join(", ")
+    );
+    let rows = run(&sql);
+    assert_eq!(rows.len(), 1, "no per-field rows");
+    assert_eq!(rows[0].column_path, "wide");
+    assert_eq!(rows[0].fields.len(), NESTED_MAX_FIELDS + 1);
+    assert!(rows[0].bounded.is_some());
+}
+
+#[test]
+fn a_long_list_is_sampled() {
+    let n = ELEMENT_SAMPLE + 5;
+    let rows = run(&format!(
+        "CREATE TABLE big AS SELECT range({n}) AS l, 1 AS id;"
+    ));
+    let row = &rows[0];
+    assert!(row.bounded.is_some());
+    let lengths = row.lengths.as_ref().unwrap();
+    assert_eq!(lengths.total_elements, n as i64);
+    assert_eq!(lengths.distinct_elements, Some(ELEMENT_SAMPLE as i64));
+}
+
+#[test]
+fn awkward_names_measure() {
+    let ev = by_path(&run(r#"CREATE TABLE "my ""t""" AS SELECT
+             i AS "from",
+             {'#text': 'x' || i, 'a"b': ['p', 'q'], 'it''s': {'from': i}} AS "a b"
+         FROM range(4) r(i);"#));
+    assert_eq!(ev["my \"t\".a b"].shape, Shape::TextStruct);
+    assert_eq!(ev["my \"t\".a b"].non_null_rows, 4);
+    let list = &ev["my \"t\".a b.a\"b"];
+    assert_eq!(list.shape, Shape::ListScalar);
+    assert_eq!(list.lengths.as_ref().unwrap().fixed, Some(2));
+    assert_eq!(list.parallel_group, Vec::<String>::new());
+    assert_eq!(ev["my \"t\".a b.it's"].non_null_rows, 4);
+}
+
+#[test]
+fn a_flat_database_measures_nothing() {
+    let s = session(&fixture("retail"));
+    assert!(measure(&s).is_empty());
+    let written: i64 = s
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM memory.main.nested_evidence",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(written, 0);
+}
+
+#[test]
+fn evidence_is_written_to_duckdb() {
+    let s = session(&fixture("nested-orders"));
+    let rows = measure(&s);
+    let written: i64 = s
+        .conn()
+        .query_row(
+            "SELECT count(*) FROM memory.main.nested_evidence",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(written, rows.len() as i64);
+    let mut stmt = s
+        .conn()
+        .prepare(
+            "SELECT column_name FROM information_schema.columns
+             WHERE table_catalog = 'memory' AND table_name = 'nested_evidence'
+             ORDER BY ordinal_position",
+        )
+        .unwrap();
+    let names: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        names,
+        [
+            "table",
+            "column_path",
+            "duckdb_type",
+            "shape",
+            "rows",
+            "non_null_rows",
+            "lengths",
+            "element_type",
+            "key_type",
+            "fields",
+            "all_fields_same_type",
+            "field_names_look_like_values",
+            "key_overlaps",
+            "inner_ids",
+            "parallel_group",
+            "sibling_group",
+            "key_value",
+            "discriminator",
+            "bounded",
+        ]
+    );
+    let (shape, overlap): (String, f64) = s
+        .conn()
+        .query_row(
+            "SELECT shape, key_overlaps[1].overlap FROM memory.main.nested_evidence
+             WHERE column_path = 'related_skus'",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((shape.as_str(), overlap), ("list_scalar", 1.0));
+}
+
+#[test]
+fn table_keys_are_filled_and_distinct_scalars() {
+    let s = session(&fixture("nested-orders"));
+    let keys = table_keys(&s).unwrap();
+    let named: Vec<String> = keys
+        .iter()
+        .map(|k| format!("{}.{}", k.table, k.column))
+        .collect();
+    assert!(named.contains(&"products.sku".to_string()));
+    assert!(named.contains(&"orders.order_id".to_string()));
+    assert!(!named.contains(&"orders.customer_id".to_string()));
+    assert!(!named.iter().any(|n| n == "orders.line_items"));
+}
