@@ -3,7 +3,7 @@
 //! DuckDB describes a column's type as text, such as
 //! `STRUCT(sku VARCHAR, qty INTEGER)[]`. Unpicking needs to know which parts
 //! are structs, lists, maps and the rest, so this module parses that text into
-//! a [`NestedType`] and prints it back unchanged. It is pure: it reads no
+//! a [`NestedType`] and prints it back as SQL that parses to the same tree. It is pure: it reads no
 //! database and runs no SQL.
 
 use crate::relate::quote;

@@ -75,7 +75,7 @@ pub enum NestedType {
 pub fn parse_type(duckdb_type: &str) -> Result<NestedType, String>;
 impl NestedType {
     pub fn is_nested(&self) -> bool;      // everything but Scalar
-    pub fn to_sql(&self) -> String;       // round-trips parse_type's input
+    pub fn to_sql(&self) -> String;       // valid DuckDB SQL that parses back to the same tree; field names always quoted
 }
 /// One nested place in a column: the column itself, and each nested member reached through
 /// STRUCT fields only (never through a list or map), to `max_depth` struct levels.
@@ -106,7 +106,7 @@ fn parses_what_duckdb_describes() {
     assert!(parse_type("STRUCT(a VARCHAR").is_err());
 }
 #[test]
-fn round_trips() { /* for each string above that parses: parse_type(s).unwrap().to_sql() == s */ }
+fn round_trips() { /* for each string above that parses: parse_type(&parse_type(s).unwrap().to_sql()) == parse_type(s) */ }
 #[test]
 fn paths_stop_at_lists_and_maps() {
     let ty = parse_type("STRUCT(stable STRUCT(files STRUCT(a VARCHAR, b VARCHAR), rebuild INTEGER), tags VARCHAR[])").unwrap();
