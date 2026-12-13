@@ -337,3 +337,49 @@ fn a_failed_unpicking_relates_the_tables_as_they_landed() {
     assert!(out.contains(flat.render_summary().trim_end()), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A nested column holds no key, so it is never a join candidate: with
+/// unpicking off, an integer column of another table is not compared with the
+/// integers inside `orders.line_items`, a comparison DuckDB refuses.
+#[test]
+fn a_nested_column_is_never_a_join_candidate() {
+    let dir = tmp_dir("nested-candidate");
+    let db = common::nested_orders_db(&dir);
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE shipments AS SELECT CAST(i AS INTEGER) AS order_id,
+                 'carrier ' || (i % 3) AS carrier
+             FROM range(1, 201) r(i);",
+        )
+        .unwrap();
+    let descriptor = dir.join("datapackage.json");
+    let o = relate(&[
+        db.as_os_str(),
+        "--out".as_ref(),
+        descriptor.as_os_str(),
+        "--no-unpick".as_ref(),
+    ]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    let out = stdout(&o);
+    assert!(
+        out.contains("shipments.order_id -> orders.order_id"),
+        "{out}"
+    );
+    let nested = [
+        "line_items",
+        "shipping_address",
+        "tags",
+        "attributes",
+        "billing_contacts",
+        "related_skus",
+        "orders.note",
+    ];
+    for line in out.lines().filter(|l| l.contains(" -> ")) {
+        assert!(
+            !nested.iter().any(|n| line.contains(n)),
+            "a nested column is a candidate: {line}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

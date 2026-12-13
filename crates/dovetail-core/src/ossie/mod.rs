@@ -25,7 +25,7 @@ pub use meridian::{
     SkippedSource, Typing, Verified,
 };
 pub use project::{project, Provenance};
-pub use run::{run_model, ModelError, ModelRequest};
+pub use run::{run_model, run_model_with, ModelError, ModelRequest};
 pub use verify::verify_full;
 pub use wire::{read, write};
 

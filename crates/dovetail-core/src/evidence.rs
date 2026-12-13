@@ -584,6 +584,16 @@ impl Session {
         self.derivations.derived.contains(name)
     }
 
+    /// Where the session holds the rows of its table `name` as they were before
+    /// unpicking rewrote it: the relation moved aside, or the `src` relation.
+    pub(crate) fn held_relation(&self, name: &str) -> String {
+        self.derivations
+            .bases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{SESSION_PREFIX}{}", quote(name)))
+    }
+
     /// Whether the `src` relation `name` is the rows of a table of the
     /// attached file, or a sample of them, so [`Numbering::Rowid`] numbers it
     /// by that table's `rowid`, reproducibly and with no copy of the file.

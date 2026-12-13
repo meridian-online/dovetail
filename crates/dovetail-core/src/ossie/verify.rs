@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use super::project::cardinality;
-use super::run::over_file;
+use super::run::{bind, create_view, Binding};
 use super::{Dataset, DecidedBy, Grade, Model, Relationship, SimplifiedColumn, Verified};
 use crate::evidence::{
     self, edge_evidence_known, is_audit_name, ColumnEvidence, EdgeEvidence, EvidenceError, Pass,
@@ -168,12 +168,11 @@ fn unquote(quoted: &str) -> String {
 /// database's tables as the database does. Returns the view's relation, or why it
 /// could not be made.
 fn source_view(session: &Session, name: &str, source: &str) -> Result<String, String> {
-    let sql = over_file(session, source).map_err(|e| format!("its source cannot be read: {e}"))?;
+    let bound = bind(session, source, Binding::File)
+        .map_err(|e| format!("its source cannot be read: {e}"))?;
     let view = format!("{VIEW_PREFIX}{}", quote(name));
-    session
-        .conn()
-        .execute_batch(&format!("CREATE OR REPLACE VIEW {view} AS {sql}"))
-        .map_err(|e| format!("its source does not run: {e}"))?;
+    create_view(session, &view, &bound.sql)
+        .map_err(|e| format!("its source does not run as one query: {e}"))?;
     Ok(view)
 }
 
@@ -357,10 +356,8 @@ fn combined_view(
         sql = sql.replace(&format!("FROM {relation}"), &format!("FROM {held}"));
     }
     let view = format!("{VIEW_PREFIX}{}", quote(name));
-    session
-        .conn()
-        .execute_batch(&format!("CREATE OR REPLACE VIEW {view} AS {sql}"))
-        .map_err(|e| format!("its source does not run: {e}"))?;
+    create_view(session, &view, &sql)
+        .map_err(|e| format!("its source does not run as one query: {e}"))?;
     Ok(view)
 }
 

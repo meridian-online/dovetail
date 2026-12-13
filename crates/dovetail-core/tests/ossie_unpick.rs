@@ -690,3 +690,353 @@ fn no_unpick_models_the_tables_as_they_are() {
         assert!(!yaml.contains(key), "{key} in {yaml}");
     }
 }
+
+/// The `n` first rows by `key` of `table` that the sample pass leaves out: the same
+/// reservoir at the same seed on one thread, over a table of the same rows in the
+/// same order.
+fn left_out(db: &Path, table: &str, key: &str, n: usize) -> Vec<i64> {
+    let conn = duckdb::Connection::open(db).unwrap();
+    conn.execute_batch("SET threads = 1").unwrap();
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT {key} FROM {table} EXCEPT
+             SELECT {key} FROM (SELECT rowid, * FROM {table}
+                 USING SAMPLE reservoir({} ROWS) REPEATABLE (42))
+             ORDER BY {key} LIMIT {n}",
+            dovetail_core::evidence::SAMPLE_ROWS
+        ))
+        .unwrap();
+    let ids: Vec<i64> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(ids.len(), n);
+    ids
+}
+
+/// An explorer's dataset as [`orders_tags`], reading `source`.
+fn orders_tags_from(source: &str) -> Dataset {
+    Dataset {
+        source: source.to_string(),
+        ..orders_tags()
+    }
+}
+
+/// A source that closes the wrapper dovetail puts round it and adds a statement
+/// writing `target`.
+fn copy_to(target: &Path) -> String {
+    format!(
+        "SELECT order_id, unnest(tags) AS tag FROM orders) AS x; \
+         COPY (SELECT 1 AS one) TO '{}'; SELECT * FROM (SELECT 1",
+        target.display()
+    )
+}
+
+/// The full pass says, in the dataset `name`, that its source was refused.
+fn assert_refused(m: &Model, name: &str) {
+    let d = dataset(m, name);
+    assert!(
+        d.meta.role_evidence.iter().any(|e| e
+            .starts_with("not checked on the full data: its source does not run as one query: ")
+            && e.contains("Expected a single SELECT statement")),
+        "{name}: {:?}",
+        d.meta.role_evidence
+    );
+}
+
+#[test]
+fn a_source_holding_a_second_statement_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let target = dir.path().join("written.csv");
+    let base = base_with(Vec::new(), vec![orders_tags_from(&copy_to(&target))]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    for pass in [Verified::Sample, Verified::Full] {
+        let (m, warnings) = run(&ModelRequest {
+            base: Some(base_path.clone()),
+            ..request(&db, pass)
+        });
+        assert!(
+            warnings.iter().any(|w| w
+                .starts_with("the explorer's dataset orders_tags is not measured: ")
+                && w.contains("Expected a single SELECT statement")),
+            "{pass:?}: {warnings:?}"
+        );
+        assert!(!target.exists(), "{pass:?}: the source wrote a file");
+        // The explorer's dataset is still carried, as written.
+        assert_eq!(dataset(&m, "orders_tags").source, copy_to(&target));
+    }
+
+    // In a proposal the full pass verifies: a dataset unpicking made.
+    let (mut sample, _) = run(&request(&db, Verified::Sample));
+    let items = sample
+        .datasets
+        .iter_mut()
+        .find(|d| d.name == "orders_line_items")
+        .unwrap();
+    items.source = format!(
+        "{}) AS x; COPY (SELECT 1 AS one) TO '{}'; SELECT * FROM (SELECT 1",
+        items.source,
+        target.display()
+    );
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    let (full, _) = run(&ModelRequest {
+        verify: Some(proposal),
+        ..request(&db, Verified::Full)
+    });
+    assert_refused(&full, "orders_line_items");
+    assert!(!target.exists(), "the proposal's source wrote a file");
+}
+
+#[test]
+fn a_combinations_source_holding_a_second_statement_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = build_raw_retail_db(dir.path());
+    let target = dir.path().join("written.csv");
+    let mut req = request(&db, Verified::Sample);
+    req.name = "retail".to_string();
+    let (mut sample, _) = run(&req);
+    let combined = sample
+        .datasets
+        .iter_mut()
+        .find(|d| d.meta.combination.is_some())
+        .expect("retail combines a table");
+    let name = combined.name.clone();
+    combined.source = format!(
+        "{}; COPY (SELECT 1 AS one) TO '{}'",
+        combined.source,
+        target.display()
+    );
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    let (full, _) = run(&ModelRequest {
+        verify: Some(proposal),
+        ..request(&db, Verified::Full)
+    });
+    assert_refused(&full, &name);
+    assert!(!target.exists(), "the combination's source wrote a file");
+}
+
+#[test]
+fn a_model_cannot_read_a_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let secret = dir.path().join("secret.csv");
+    std::fs::write(&secret, "order_id,tag\n1,x\n").unwrap();
+    let source = format!("SELECT * FROM read_csv('{}')", secret.display());
+    let base = base_with(Vec::new(), vec![orders_tags_from(&source)]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    for pass in [Verified::Sample, Verified::Full] {
+        let (_, warnings) = run(&ModelRequest {
+            base: Some(base_path.clone()),
+            ..request(&db, pass)
+        });
+        assert!(
+            warnings.iter().any(|w| w
+                .starts_with("the explorer's dataset orders_tags is not measured: ")
+                && w.contains("disabled by configuration")),
+            "{pass:?}: {warnings:?}"
+        );
+    }
+}
+
+#[test]
+fn a_source_ending_in_a_line_comment_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let source = "SELECT order_id, unnest(tags) AS tag FROM orders -- one row a tag";
+    let base = base_with(Vec::new(), vec![orders_tags_from(source)]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    for pass in [Verified::Sample, Verified::Full] {
+        let (m, warnings) = run(&ModelRequest {
+            base: Some(base_path.clone()),
+            ..request(&db, pass)
+        });
+        assert!(warnings.is_empty(), "{pass:?}: {warnings:?}");
+        assert!(
+            m.relationships
+                .iter()
+                .any(|r| r.from == "orders_tags" && r.to == "orders"),
+            "{pass:?}: {:?}",
+            m.relationships
+        );
+    }
+}
+
+/// Orders with a list of tags, `n` of them, so the sample is smaller than the table.
+fn tagged_orders(dir: &Path, n: i64) -> PathBuf {
+    file_db(
+        dir,
+        "tagged.duckdb",
+        &format!(
+            "CREATE TABLE orders AS SELECT CAST(i AS BIGINT) AS order_id,
+                 'c' || (i % 50) AS customer,
+                 list_transform(range(1 + i % 3), lambda j: 'tag' || ((i + j) % 9)) AS tags
+             FROM range({n}) r(i) ORDER BY i;"
+        ),
+    )
+}
+
+#[test]
+fn the_sample_pass_measures_an_explorers_dataset_on_the_sampled_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = tagged_orders(dir.path(), 60_000);
+    let base = base_with(Vec::new(), vec![orders_tags()]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    let (m, warnings) = run(&ModelRequest {
+        base: Some(base_path.clone()),
+        name: "tagged".to_string(),
+        ..request(&db, Verified::Sample)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let join = m
+        .relationships
+        .iter()
+        .find(|r| r.from == "orders_tags" && r.to == "orders")
+        .unwrap_or_else(|| panic!("no join from orders_tags: {:?}", m.relationships));
+    assert_eq!(join.meta.evidence.orphans, 0, "{:?}", join.meta.evidence);
+    assert!(
+        join.meta.evidence.child_rows < 3 * 50_000,
+        "{:?}",
+        join.meta
+    );
+
+    // A source reading rowid is read on every row, and the run says so.
+    let by_row =
+        orders_tags_from("SELECT rowid AS order_row, order_id, unnest(tags) AS tag FROM orders");
+    let base_path = save(
+        dir.path(),
+        "rowid.ossie.yaml",
+        &base_with(Vec::new(), vec![by_row]),
+    );
+    let (_, warnings) = run(&ModelRequest {
+        base: Some(base_path),
+        name: "tagged".to_string(),
+        ..request(&db, Verified::Sample)
+    });
+    assert_eq!(
+        warnings,
+        vec![
+            "the explorer's dataset orders_tags reads rowid, so the sample pass reads it on every row of the database"
+                .to_string()
+        ]
+    );
+}
+
+#[test]
+fn the_full_pass_drops_an_extracted_key_that_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = |item_of: &str| {
+        format!(
+            "CREATE OR REPLACE TABLE orders AS SELECT CAST(i AS BIGINT) AS order_id,
+                 'c' || (i % 50) AS customer,
+                 CAST(list_transform(range(1 + i % 3),
+                     lambda j: {{'item_id': {item_of} + j, 'sku': 's' || (j % 4), 'qty': 1 + j}})
+                     AS STRUCT(item_id BIGINT, sku VARCHAR, qty BIGINT)[]) AS items
+             FROM range(60000) r(i) ORDER BY i;"
+        )
+    };
+    let db = file_db(dir.path(), "items.duckdb", &build("i * 10"));
+    // Two orders the sample leaves out share an item id.
+    let ids = left_out(&db, "orders", "order_id", 2);
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(&build(&format!(
+            "CASE WHEN i = {} THEN {} ELSE i END * 10",
+            ids[1], ids[0]
+        )))
+        .unwrap();
+
+    let req = ModelRequest {
+        name: "items".to_string(),
+        ..request(&db, Verified::Sample)
+    };
+    let (sample, _) = run(&req);
+    assert_eq!(
+        dataset(&sample, "orders_items").primary_key,
+        vec!["item_id"]
+    );
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    let (full, _) = run(&ModelRequest {
+        verify: Some(proposal),
+        pass: Verified::Full,
+        ..req
+    });
+    let items = dataset(&full, "orders_items");
+    assert!(items.primary_key.is_empty(), "{:?}", items.primary_key);
+    assert!(
+        items
+            .meta
+            .warnings
+            .iter()
+            .any(|w| w
+                .starts_with("its key (item_id) does not hold on the full data, so it has none: ")),
+        "{:?}",
+        items.meta.warnings
+    );
+}
+
+/// A one-row table holding a list of records with no key, each holding a list of its
+/// own: the second round unpicks a table that is no table of the file.
+const KEYLESS_ENVELOPE: &str = "CREATE TABLE t AS SELECT
+         CAST({'total': 60} AS STRUCT(total INTEGER)) AS meta,
+         list_transform(range(60), lambda i: {'name': 'n' || (i % 7), 'size': i % 4,
+             'parts': list_transform(range(1 + i % 3),
+                 lambda j: {'label': 'p' || (j % 2), 'weight': j % 3, 'note': 'x' || (i % 5)})})
+             AS results;";
+
+#[test]
+fn a_child_of_a_keyless_derived_table_is_numbered_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = file_db(dir.path(), "envelope.duckdb", KEYLESS_ENVELOPE);
+    let (m, warnings) = run(&request(&db, Verified::Sample));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let afresh = "parent_row is numbered afresh each time this source runs, so it matches \
+                  the rows dovetail measured only while the rows it numbers keep their order";
+    let parts = dataset(&m, "t_parts");
+    assert_eq!(
+        parts
+            .meta
+            .extracted_from
+            .as_ref()
+            .map(|x| x.dataset.as_str()),
+        Some("t")
+    );
+    assert!(parts.primary_key.contains(&"parent_row".to_string()));
+    assert_eq!(parts.meta.warnings, vec![afresh.to_string()]);
+}
+
+#[test]
+fn a_failed_unpicking_models_the_tables_as_they_landed() {
+    use dovetail_core::ossie::run_model_with;
+    use dovetail_core::unpick_run::{Fault, UnpickOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let base = base_with(vec![rejection("orders", "line_items")], vec![orders_tags()]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    let req = ModelRequest {
+        base: Some(base_path),
+        ..request(&db, Verified::Sample)
+    };
+    let fail = UnpickOptions {
+        fault: Some(Fault::Fail),
+        ..UnpickOptions::default()
+    };
+    let (m, warnings) = run_model_with(&req, &fail).unwrap_or_else(|e| panic!("{e}"));
+    let failed: Vec<&String> = warnings
+        .iter()
+        .filter(|w| w.starts_with("unpicking failed, so the tables are related as they landed: "))
+        .collect();
+    assert_eq!(failed.len(), 1, "{warnings:?}");
+    // The tables as they landed, and the explorer's decisions carried untouched.
+    let (flat, _) = run(&ModelRequest {
+        unpick: false,
+        ..req.clone()
+    });
+    assert_eq!(names(&m), names(&flat));
+    assert_eq!(dataset(&m, "orders_tags"), &orders_tags());
+    assert_eq!(
+        m.meta.rejected_extractions,
+        vec![rejection("orders", "line_items")]
+    );
+}

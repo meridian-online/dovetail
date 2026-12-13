@@ -16,7 +16,7 @@ use crate::finetype_ext::{TypingRequest, TypingSource};
 use crate::packages::{all_tables, read_packages, PackagesError, SourceTable};
 use crate::relate::quote;
 use crate::roles::run_session;
-use crate::unpick_run::{apply, UnpickOptions};
+use crate::unpick_run::{apply, UnpickOptions, UnpickRun};
 
 /// What one run of `dovetail model` is asked to do.
 #[derive(Debug, Clone)]
@@ -72,11 +72,31 @@ pub enum ModelError {
 /// discovers afresh on every row. Either pass then carries the decisions of the model at
 /// `base` through.
 ///
+/// When unpicking errors outright, the tables are modelled as they landed and the
+/// reason is among the warnings, as `dovetail relate` does.
+///
+/// Every session is sealed once its database is attached and its typing loaded: it
+/// cannot read, write or load a file beyond what it has attached, so the text of a
+/// model (`--base`, `--verify`) never reaches the file system.
+///
 /// # Errors
 ///
 /// When the pass is neither sample nor full, `base` cannot be read, the packages cannot be read, or the database cannot be
 /// measured.
 pub fn run_model(req: &ModelRequest) -> Result<(Model, Vec<String>), ModelError> {
+    run_model_with(req, &UnpickOptions::default())
+}
+
+/// [`run_model`], unpicking with `opts`, to which `base`'s rejected extractions are
+/// added.
+///
+/// # Errors
+///
+/// As [`run_model`].
+pub fn run_model_with(
+    req: &ModelRequest,
+    opts: &UnpickOptions,
+) -> Result<(Model, Vec<String>), ModelError> {
     let base = req.base.as_deref().map(read_model).transpose()?;
     let (tables, mut warnings) = match &req.packages {
         Some(dir) => {
@@ -100,24 +120,29 @@ pub fn run_model(req: &ModelRequest) -> Result<(Model, Vec<String>), ModelError>
                 Some(Ok(proposal)) => {
                     // The proposal's own typing stands: the full pass types nothing,
                     // so its session loads no typing.
-                    let session = Session::over(&req.db, &tables, None, SessionTyping::Packages)?;
+                    let session = sealed(Session::over(
+                        &req.db,
+                        &tables,
+                        None,
+                        SessionTyping::Packages,
+                    )?)?;
                     verify_full(proposal, &session)
                 }
                 Some(Err(why)) => {
                     warnings.push(format!("discovering afresh on the full data: {why}"));
-                    discover(req, &tables, typing, None, base.as_ref(), &mut warnings)?
+                    let at = Scope::new(&tables, typing, None, base.as_ref());
+                    discover(req, opts, &at, &mut warnings)?
                 }
-                None => discover(req, &tables, typing, None, base.as_ref(), &mut warnings)?,
+                None => {
+                    let at = Scope::new(&tables, typing, None, base.as_ref());
+                    discover(req, opts, &at, &mut warnings)?
+                }
             }
         }
-        Verified::Sample => discover(
-            req,
-            &tables,
-            typing,
-            Some(SAMPLE_ROWS),
-            base.as_ref(),
-            &mut warnings,
-        )?,
+        Verified::Sample => {
+            let at = Scope::new(&tables, typing, Some(SAMPLE_ROWS), base.as_ref());
+            discover(req, opts, &at, &mut warnings)?
+        }
         Verified::Unmeasured => return Err(ModelError::Pass(req.pass)),
     };
     Ok((
@@ -149,13 +174,20 @@ fn read_model(path: &Path) -> Result<Model, ModelError> {
 /// so roles and joins are found with it present.
 fn discover(
     req: &ModelRequest,
-    tables: &[SourceTable],
-    typing: SessionTyping,
-    sample: Option<u64>,
-    base: Option<&Model>,
+    opts: &UnpickOptions,
+    at: &Scope<'_>,
     warnings: &mut Vec<String>,
 ) -> Result<Model, ModelError> {
-    let mut session = Session::over(&req.db, tables, sample, typing)?;
+    let Scope {
+        tables,
+        typing,
+        sample,
+        base,
+    } = *at;
+    let open = || -> Result<Session, EvidenceError> {
+        sealed(Session::over(&req.db, tables, sample, typing)?)
+    };
+    let mut session = open()?;
     if let (SessionTyping::Request(TypingRequest::Best), TypingSource::Floor { reason }) =
         (typing, &session.typing)
     {
@@ -163,18 +195,28 @@ fn discover(
     }
     let unpicked = match req.unpick {
         true => {
-            let rejected = base
-                .map_or(&[][..], |b| b.meta.rejected_extractions.as_slice())
-                .iter()
-                .map(|r| (r.dataset.clone(), r.column_path.clone()))
-                .collect();
-            let run = apply(
-                &mut session,
-                &UnpickOptions {
-                    rejected,
-                    ..UnpickOptions::default()
-                },
-            )?;
+            let mut rejected = opts.rejected.clone();
+            rejected.extend(
+                base.map_or(&[][..], |b| b.meta.rejected_extractions.as_slice())
+                    .iter()
+                    .map(|r| (r.dataset.clone(), r.column_path.clone())),
+            );
+            let opts = UnpickOptions {
+                rejected,
+                ..opts.clone()
+            };
+            let run = match apply(&mut session, &opts) {
+                Ok(run) => run,
+                // As relate does: a database that modelled before unpicking existed
+                // still models, as it landed, saying why.
+                Err(e) => {
+                    session = open()?;
+                    UnpickRun {
+                        abandoned: Some(e.to_string()),
+                        ..UnpickRun::default()
+                    }
+                }
+            };
             warnings.extend(run.warnings());
             run
         }
@@ -182,11 +224,17 @@ fn discover(
     };
     for d in base.map_or(&[][..], |b| b.datasets.as_slice()) {
         if d.meta.decided_by == DecidedBy::Analyst && d.meta.extracted_from.is_some() {
-            if let Err(why) = define_explorers(&session, tables, d) {
-                warnings.push(format!(
+            match define_explorers(&session, tables, d) {
+                Ok(true) => warnings.push(format!(
+                    "the explorer's dataset {} reads rowid, so the sample pass reads it \
+                     on every row of the database",
+                    d.name
+                )),
+                Ok(false) => {}
+                Err(why) => warnings.push(format!(
                     "the explorer's dataset {} is not measured: {why}",
                     d.name
-                ));
+                )),
             }
         }
     }
@@ -204,29 +252,115 @@ fn discover(
     Ok(project(&roles, tables, &session, &req.name, &provenance)?)
 }
 
+/// What one discovery pass runs over.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    tables: &'a [SourceTable],
+    typing: SessionTyping,
+    sample: Option<u64>,
+    base: Option<&'a Model>,
+}
+
+impl<'a> Scope<'a> {
+    fn new(
+        tables: &'a [SourceTable],
+        typing: SessionTyping,
+        sample: Option<u64>,
+        base: Option<&'a Model>,
+    ) -> Self {
+        Scope {
+            tables,
+            typing,
+            sample,
+            base,
+        }
+    }
+}
+
+/// `s`, its database attached and its typing loaded, refused any further access to
+/// files: no file can be read, written, attached or loaded from here on, whatever SQL
+/// it runs. DuckDB does not let a running database turn that access back on. What it
+/// has attached stays readable.
+fn sealed(s: Session) -> Result<Session, EvidenceError> {
+    s.conn()
+        .execute_batch("SET enable_external_access = false")?;
+    Ok(s)
+}
+
+/// Create the view `view` over `select`, a query carrying text from a model, once
+/// DuckDB's `query()` has parsed it as one `SELECT` and nothing else, so the text
+/// can neither add a statement of its own nor be one that is not a query. A
+/// prepared statement is no guard here: the `duckdb` crate runs every statement
+/// before the last when it prepares several.
+pub(super) fn create_view(s: &Session, view: &str, select: &str) -> Result<(), String> {
+    let literal = select.replace('\'', "''");
+    s.conn()
+        .execute(&format!("SELECT * FROM query('{literal}') LIMIT 0"), [])
+        .map_err(|e| e.to_string())?;
+    s.conn()
+        .execute(&format!("CREATE OR REPLACE VIEW {view} AS {select}"), [])
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Make the analyst's dataset `d` in the session's `src`, as a view of its `source`
-/// with the names in it read as the analyst's database names its tables ([`over_file`]).
-/// It replaces a table unpicking proposed under its name, but never a source table.
-fn define_explorers(s: &Session, tables: &[SourceTable], d: &Dataset) -> Result<(), String> {
+/// with the names in it read as the analyst's database names its tables ([`bind`]):
+/// in a sampled session, over the session's own rows of each table, so it is
+/// measured on the rows of the tables it points at. It replaces a table unpicking
+/// proposed under its name, but never a source table. Returns whether it reads the
+/// database's tables in full though the session is sampled (its source reads rowid).
+fn define_explorers(s: &Session, tables: &[SourceTable], d: &Dataset) -> Result<bool, String> {
     if tables.iter().any(|t| t.name.eq_ignore_ascii_case(&d.name)) {
         return Err("a table of the database has its name".to_string());
     }
-    let sql = over_file(s, &d.source).map_err(|e| e.to_string())?;
-    s.conn()
-        .execute_batch(&format!(
-            "CREATE OR REPLACE VIEW {SESSION_PREFIX}{} AS {sql}",
-            quote(&d.name)
-        ))
-        .map_err(|e| format!("its source does not run: {e}"))
+    let binding = match s.sampled() {
+        Some(_) => Binding::Session(tables),
+        None => Binding::File,
+    };
+    let bound = bind(s, &d.source, binding).map_err(|e| e.to_string())?;
+    create_view(
+        s,
+        &format!("{SESSION_PREFIX}{}", quote(&d.name)),
+        &bound.sql,
+    )
+    .map_err(|e| format!("its source does not run as one query: {e}"))?;
+    Ok(bound.unsampled)
+}
+
+/// Where [`bind`] binds the names of a source.
+#[derive(Clone, Copy)]
+pub(super) enum Binding<'a> {
+    /// Each name to the database's table of that name, every row of it.
+    File,
+    /// Each name of one of these tables to the session's rows of it, as they were
+    /// before unpicking rewrote it; any other name to the database's table.
+    Session(&'a [SourceTable]),
+}
+
+/// A source made runnable in the session.
+pub(super) struct Bound {
+    pub sql: String,
+    /// Whether a name [`Binding::Session`] asked for was bound to the database's
+    /// table in full, because the source reads `rowid`, which the session's rows
+    /// do not number as the database does.
+    pub unsampled: bool,
 }
 
 /// `source`, a query naming tables as the analyst's database names them, as a query
 /// the session can run: each table of the attached database the text may name is
-/// bound to that table by a common table expression of its own name, without its
-/// lineage columns, so the query reads the database whatever the session's own
-/// relations are called. A view binds its names where it is created, so `USE` cannot
-/// do this for one. A table's `rowid` is carried as a column when the query reads one.
-pub(super) fn over_file(s: &Session, source: &str) -> Result<String, EvidenceError> {
+/// bound, as `binding` says, by a common table expression of its own name, without
+/// its lineage columns, so the query runs whatever the session's own relations are
+/// called. A view binds its names where it is created, so `USE` cannot do this for
+/// one. A table's `rowid` is carried as a column when the query reads one.
+///
+/// The source is wrapped as a subquery with a line break before its closing
+/// parenthesis, so a source ending in a `--` comment still closes; one that opens
+/// a comment it does not close, or holds a second statement, does not run.
+pub(super) fn bind(
+    s: &Session,
+    source: &str,
+    binding: Binding<'_>,
+) -> Result<Bound, EvidenceError> {
     let text = source.to_lowercase();
     let wants_rowid = text.contains("rowid");
     let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -234,34 +368,51 @@ pub(super) fn over_file(s: &Session, source: &str) -> Result<String, EvidenceErr
         tables.entry(c.table).or_default().push(c.column);
     }
     let mut ctes = Vec::new();
+    let mut unsampled = false;
     for (table, columns) in tables {
         if !text.contains(&table.to_lowercase()) {
             continue;
         }
-        let lineage: Vec<String> = columns
+        let own: Vec<String> = columns
             .iter()
-            .filter(|c| LINEAGE.contains(&c.as_str()))
+            .filter(|c| !LINEAGE.contains(&c.as_str()))
             .map(|c| quote(c))
             .collect();
-        let exclude = match lineage.is_empty() {
-            true => String::new(),
-            false => format!(" EXCLUDE ({})", lineage.join(", ")),
+        let in_session = match binding {
+            Binding::Session(run) => run.iter().find(|t| t.relation == table),
+            Binding::File => None,
         };
-        let rowid = match wants_rowid && has_file_rowid(s.conn(), &table)? {
-            true => "rowid, ",
-            false => "",
+        let body = match in_session {
+            Some(t) if !wants_rowid => {
+                format!(
+                    "SELECT {} FROM {}",
+                    own.join(", "),
+                    s.held_relation(&t.name)
+                )
+            }
+            _ => {
+                unsampled |= in_session.is_some();
+                let rowid = match wants_rowid && has_file_rowid(s.conn(), &table)? {
+                    true => "rowid, ",
+                    false => "",
+                };
+                format!(
+                    "SELECT {rowid}{} FROM {FULL_PREFIX}{}",
+                    own.join(", "),
+                    quote(&table)
+                )
+            }
         };
-        ctes.push(format!(
-            "{} AS NOT MATERIALIZED (SELECT {rowid}*{exclude} FROM {FULL_PREFIX}{})",
-            quote(&table),
-            quote(&table)
-        ));
+        ctes.push(format!("{} AS NOT MATERIALIZED ({body})", quote(&table)));
     }
     let body = source.trim().trim_end_matches(';').trim_end();
-    let select = format!("SELECT * FROM ({body}) AS {}", quote("dovetail_source"));
-    Ok(match ctes.is_empty() {
-        true => select,
-        false => format!("WITH {} {select}", ctes.join(", ")),
+    let select = format!("SELECT * FROM (\n{body}\n) AS {}", quote("dovetail_source"));
+    Ok(Bound {
+        sql: match ctes.is_empty() {
+            true => select,
+            false => format!("WITH {} {select}", ctes.join(", ")),
+        },
+        unsampled,
     })
 }
 
