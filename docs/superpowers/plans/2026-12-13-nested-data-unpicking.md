@@ -427,9 +427,9 @@ SQL per kind (the implementer writes the exact text; each must run on DuckDB 2.0
 
 ### Task 6: Apply unpicking to a session
 
-**Files:** Create `crates/dovetail-core/src/unpick_run.rs`, `crates/dovetail-core/tests/unpick_run.rs`; modify `crates/dovetail-core/src/evidence.rs`, `roles.rs`, `lib.rs`.
+**Files:** Create `crates/dovetail-core/src/unpick_run/` (`mod.rs`, `envelope.rs`, `leaves.rs`), `crates/dovetail-core/tests/unpick_run.rs`; modify `crates/dovetail-core/src/evidence.rs`, `roles.rs`, `relate.rs`, `lib.rs`, and the earlier stages as listed under "Additions to earlier stages".
 
-**Interfaces — Consumes:** Tasks 3 to 5; `evidence::Session`. From Task 5: `unpick_sql::{Template, VALUE_COLUMN, extraction_sql, parent_sql, simplify_expr, numbered_sql, repack_keys_sql, repack_duplicates_sql}` with the signatures in Task 5's block. A keyless parent's numbering (`numbered_sql`) is materialised once, and both the parent and its children are rendered over that one relation; repacked struct fields come out sorted by name, so a comparison with `answer.sql`'s `orders.attributes` goes field by field.
+**Interfaces — Consumes:** Tasks 3 to 5; `evidence::Session`. From Task 5: `unpick_sql::{Template, VALUE_COLUMN, extraction_sql, parent_sql, simplify_expr, numbered_sql, repack_keys_sql, repack_duplicates_sql}` with the signatures in Task 5's block. A keyless parent that is a table of the attached file is numbered by its `rowid` in a view (`rowid_numbered_sql`), with no copy, reproducibly; any other keyless parent's numbering (`numbered_sql`) is materialised once, and both the parent and its children are rendered over that one relation; repacked struct fields come out sorted by name, so a comparison with `answer.sql`'s `orders.attributes` goes field by field.
 
 **Produces:**
 
@@ -445,9 +445,24 @@ impl Session {
     /// attached file.
     pub(crate) fn define_derived(&mut self, name: &str, sql: &Template) -> Result<(), EvidenceError>;
     pub fn is_derived(&self, name: &str) -> bool;
+    /// One transaction over `src`; on error it is rolled back and the session's records restored.
+    pub(crate) fn rewrite<T>(&mut self, body: impl FnOnce(&mut Session) -> Result<T, EvidenceError>) -> Result<T, EvidenceError>;
+    pub(crate) fn move_to_base(&mut self, name: &str, numbered: Option<Numbering>) -> Result<(), EvidenceError>;
+    pub(crate) fn numbers_by_rowid(&self, name: &str) -> bool;
+    pub(crate) fn record_shape(&mut self, name: &str, shape: DerivedShape);
+    pub fn derived_shape(&self, name: &str) -> Option<&DerivedShape>;
+    pub fn known_pointers(&self) -> Vec<&KnownPointer>;
 }
+pub struct DerivedShape { pub key: Vec<String>, pub pointers: Vec<KnownPointer> }
+pub struct KnownPointer { pub child: ColumnRef, pub parent: ColumnRef, pub to_parent: bool }
 // unpick_run.rs
 pub const UNPICK_ROUNDS: usize = 2;
+pub const ENVELOPE_MAX_ROWS: i64 = 1;
+pub const ENVELOPE_MIN_RATIO: i64 = 20;
+pub const HEADER_COLUMN: &str = "header";
+pub const LEAF_SAMPLE: usize = 1000;
+pub const NESTED_LEAVES_MAX: usize = 200;
+pub const FAILED: &str = "failed";          // the guard on a decision whose rewrite failed
 #[derive(Debug, Clone, PartialEq)]
 pub struct DerivedTable {
     pub name: String,
@@ -459,7 +474,8 @@ pub struct UnpickRun {
     pub decisions: Vec<Decision>,
     pub derived: Vec<DerivedTable>,       // rewritten parents and new tables, sorted by name
     pub nested_types: BTreeMap<(String, String), BTreeMap<String, String>>, // (table, column) -> leaf path -> label
-    pub typing: String,                   // "floor", "profiled" or "packages": how nested leaves were typed
+    pub typing: String,                   // always "floor" in this build: no package names a nested leaf
+    pub evidence_not_written: Option<String>, // why memory.nested_evidence was not written, if it was not
 }
 #[derive(Debug, Clone, Default)]
 pub struct UnpickOptions { pub rejected: Vec<(String, String)> }
@@ -467,9 +483,13 @@ pub struct UnpickOptions { pub rejected: Vec<(String, String)> }
 /// the tables the first created). A session with no nested column is returned untouched with an
 /// empty run.
 pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, EvidenceError>;
+pub fn has_nested(s: &Session) -> Result<bool, EvidenceError>;
 impl UnpickRun { pub fn sql_for(&self, name: &str, relation: &dyn Fn(&str) -> String) -> Option<String>; }
 // roles.rs
 pub struct RoleModel { /* existing */ pub unpick: UnpickRun }
+/// The place column of a derived table that relates its parent to something else.
+pub fn place_stands_in<'a>(key: &'a [String], pointers: &[KnownPointer]) -> Option<&'a str>;
+pub fn score_table_with(t: &TableEvidence, edges: &[Edge], carried: &[CarriedKey], typing: &TypingSource, derived: Option<&DerivedShape>) -> RoleCall;
 /// `run_path`, unpicking first unless `unpick` is false.
 pub fn run_path_with(path: &Path, typing: TypingRequest, unpick: bool) -> Result<RoleModel, EvidenceError>;
 ```
@@ -477,10 +497,16 @@ pub fn run_path_with(path: &Path, typing: TypingRequest, unpick: bool) -> Result
 `run_path` becomes `run_path_with(path, typing, true)`. `run_session` leaves `unpick` empty; callers that unpick call `apply` first and set the field.
 
 Rules:
-- Envelope: a table of at most 3 rows with one path whose `total_elements` is at least 20 times the table's rows (a list, a map, or a struct whose field names are values, reached through one-field or struct-only wrappers) is replaced under its own name by those elements as rows, the table's other columns folded onto every row as one struct column named `header`. Its decision is `ExtractTable`, kind `Envelope`. A map-of-lists unpacks both levels, as brewtrend's `formulae` does.
-- Before the rewrite, base relations move to schema `memory.unpick_base` (a table is copied and dropped, a view recreated), and each rewritten parent is a view in `src.main` over its base.
+- Envelope: a table of exactly one row, one of the explorer's own looked for in the first round only (never a table unpicking made), with one path whose `total_elements` is at least 20 times the table's rows (a list, a map, or a struct whose field names are values, reached through one-field or struct-only wrappers) is replaced under its own name by those elements as rows, the table's other columns folded onto every row as one struct column named `header`. Its decision is `ExtractTable`, kind `Envelope`. A map-of-lists unpacks both levels, as brewtrend's `formulae` does.
+- Before the rewrite, base relations move to schema `src.unpick_base` (a table is copied and dropped, a view recreated, a keyless file table numbered by its rowid in a view), and each rewritten parent is a view in `src.main` over its base. A derived relation's view over the full data, for a sampled session, is in `src.unpick_full`. Both schemas are in `src`, not `memory`, because one DuckDB transaction writes to one attached database only, and the rewrite is one transaction over `src`; `list_columns` reads only `main`, so neither is measured.
+- A sample drawn by `Session::over` from a file table is drawn with each row's rowid, kept in `memory.sample_rows`, so a keyless sampled parent carries the same `parent_row` as the full data.
+- Each pointer a proposed table carries (each parent pointer to the parent's key, and each `Target`) is a known pointer on the session. Relationship discovery measures every known pointer as a candidate, whatever its names or typing (so long as the type families agree), and grades it like any other edge; a session with no derived table has none and runs as before.
+- Roles of a derived table: its key is the one checked on its rows, and every known pointer counts as a pointer whatever relate graded it. When its key is its parent pointer(s) plus one column and a pointer reaches a table other than the parent, that column (`place_stands_in`) counts as a pointer for the bridge score's share and tuple. A derived table with no pointer beyond its parent is scored as before.
+- A table whose rewrite cannot be built or does not bind (each query is bound with `LIMIT 0` before anything moves, and a repack's key read is caught) is kept nested with guard `failed` and the error's first line; the other tables carry on.
+- `define_derived` refuses any existing relation of `src` the session did not itself derive. A type too deep to parse is a plain value everywhere (`has_nested`, `table_columns`, `measure_nested`).
 - A proposed name already taken by a table of `src` or by an earlier proposal takes `_2`, `_3`, and so on.
-- Nested leaves are typed here: for each kept or simplified column, each leaf path's label is the floor's (`deterministic_semantic_type` over up to 1,000 non-null leaf values for a text leaf, none for a non-text leaf, whose DuckDB type is its type). `typing` is `packages` when the session is package-typed and the package names the leaf, else `floor`.
+- Nested leaves are typed here: for each kept or simplified column, each leaf path's label is the floor's (`deterministic_semantic_type` over up to 1,000 non-null leaf values drawn by a reservoir sample at a fixed seed on one thread, for a text leaf; none for a non-text leaf, whose DuckDB type is its type). A column whose evidence is `bounded` is not typed, and at most `NESTED_LEAVES_MAX` leaves are typed per table. `typing` is always `floor` in this build, since no data package names a nested leaf.
+- Additions to earlier stages: `Extraction.pointers` with `pointer_columns()` and `position_column()` (a child of a made table keeps its pointers' names, and its position takes the next free name, `names::position_name`); `settle_nesting` keeps a path inside a neatened path as it is; `nested_evidence::{measure_nested, write_nested}` (measure some tables without writing; a sampled session's key tables read from their full relations); `Template::inline`; `unpick_sql::rowid_numbered_sql`; `relate::ColumnRef` gains `Ord`.
 - `finetype_ext` gains `pub fn nested_support(conn: &duckdb::Connection) -> bool`: true when `SELECT ft_detail(x) FROM (SELECT {'a': 'x'} AS x)` binds. `apply` calls it only for a `Profiled` session, and pushes nothing different when it is true in this build; the test pins that the pinned release answers false.
 
 - [ ] **Step 1:** Write `tests/unpick_run.rs`:
@@ -493,8 +519,11 @@ Rules:
     //   billing_contacts is a STRUCT, note is VARCHAR, shipping_address and tags unchanged
     // every derived table's rows equal answer.sql's table of the same name (EXCEPT both ways),
     //   comparing orders on its shared columns
-    // roles: orders_line_items and orders_related_skus are Bridge with the key's primary keys;
-    //   accepted edges include orders_line_items.sku -> products.sku and orders_line_items.order_id -> orders.order_id
+    // roles: every table's role and primary key as answer-key.json gives them (both child tables Bridge);
+    //   every points_at pair is measured; accepted: orders_line_items.sku -> products.sku,
+    //   orders_line_items.order_id -> orders.order_id, orders_related_skus.order_id -> orders.order_id;
+    //   orders_related_skus.related_sku -> products.sku is measured as a known pointer and graded by
+    //   relate's own scoring, which rejects it at 0.26 (no name similarity, untyped by the floor)
 }
 #[test] fn a_flat_database_is_untouched() { /* retail build.sql: apply returns UnpickRun::default(); run_path_with(.., true) and (.., false) give equal render_summary() and equal relate descriptor JSON */ }
 #[test] fn a_one_row_envelope_becomes_its_rows() { /* table t(meta STRUCT(total INT), results STRUCT(id INT, name VARCHAR)[]) one row, 60 results -> src.t has 60 rows, columns id, name, header; header.meta.total filled on every row */ }
@@ -502,9 +531,16 @@ Rules:
 #[test] fn a_keyless_parent_gives_its_children_parent_row() { /* a table with a repeating id and a list of records -> child keyed (parent_row, position), parent view has parent_row */ }
 #[test] fn a_taken_name_gets_a_suffix() { /* a table orders_line_items already exists -> the proposal is orders_line_items_2 and the existing table is unchanged */ }
 #[test] fn a_rejected_extraction_stays_in_its_parent() { /* opts.rejected = [("orders","line_items")] -> no orders_line_items; orders keeps line_items; the decision's guard is "rejected" */ }
-#[test] fn a_second_round_looks_inside_a_new_table() { /* line items each carrying a discounts STRUCT(code VARCHAR, amount DECIMAL)[] of 0..3 -> orders_line_items_discounts exists, keyed (order_id, position, position_2) or by its inner id */ }
+#[test] fn a_second_round_looks_inside_a_new_table() { /* line items each carrying a discounts STRUCT(code VARCHAR, amount DECIMAL, reason VARCHAR)[] of 0..3 (three fields: a two-field list with no pointer is kept whole by the small_pair guard) -> orders_line_items_discounts exists, keyed (order_id, position, position_2) */ }
 #[test] fn a_sampled_session_reads_full_parents_for_overlap() { /* Session::over with sample Some(50) on a 5,000-row parent whose list points at a 5,000-row key table: the bridge is still proposed and full_rows(derived) is the full count */ }
-#[test] fn derived_sql_runs_against_the_file_alone() { /* for each derived table: open the fixture .duckdb directly, run sql_for(name, quote) and get the session view's rows */ }
+#[test] fn derived_sql_runs_against_the_file_alone() { /* for each derived table of the orders fixture, a keyless file table, a second round and an envelope: open the .duckdb directly, run sql_for(name, quote) and get the session view's rows exactly */ }
+#[test] fn a_keyless_file_table_is_numbered_by_its_rowid_in_place() { /* the base is a view; parent_row is the file's rowid; parent and children agree */ }
+#[test] fn a_sampled_keyless_table_keeps_the_file_numbering() { /* over with a sample: parent_row in the sample and the full relation is the file row's rowid */ }
+#[test] fn a_small_parent_of_two_rows_is_not_an_envelope() { /* two teams of 30 players: parent kept, child made */ }
+#[test] fn an_element_field_named_header_gives_way_to_the_header() { /* the element field becomes header_2 */ }
+#[test] fn a_table_whose_rewrite_fails_is_kept_and_the_rest_go_on() { /* guard "failed"; the other table unpicks */ }
+#[test] fn a_type_too_deep_to_parse_is_carried_through_as_it_is() { }
+#[test] fn a_run_whose_record_cannot_be_written_is_still_returned() { }
 #[test] fn the_pinned_finetype_has_no_nested_support() { /* runs only when DOVETAIL_FINETYPE_EXTENSION is set (local and the CI profiled step); asserts nested_support is false */ }
 ```
 
