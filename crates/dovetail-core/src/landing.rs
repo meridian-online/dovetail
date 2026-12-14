@@ -88,8 +88,9 @@ pub enum LandingStep {
     /// top-level fields are folded onto every row in a `header` struct.
     Unwrapped { path: String, header: Vec<String> },
     /// The document is one row holding more than one list of records with
-    /// two or more elements: unwrapping one would copy the others onto
-    /// every row, so it lands as the one row it is. The largest list first.
+    /// at least [`ENVELOPE_MIN_RATIO`] elements: unwrapping one would copy
+    /// the others onto every row, so it lands as the one row it is. The
+    /// largest list first.
     NotUnwrapped { lists: Vec<String> },
     /// `map_inference_threshold = 1` won the re-probe. It applies to the whole
     /// file, so these are every column whose shape it changed, the exploded

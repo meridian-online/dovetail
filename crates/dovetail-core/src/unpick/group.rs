@@ -5,9 +5,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    group_word, key_then, last_segment, multiple, renamed_item, single, singular, ExtractKind,
-    Extraction, Scored, Shape, Target, EXTRACT_PARALLEL, KEEP_GUARD, POSITION, SOURCE_COLUMN,
-    TUPLE_MAX_LEN,
+    added_column, group_word, key_then, last_segment, multiple, position_name, renamed_item,
+    single, singular, ExtractKind, Extraction, Scored, Shape, Target, EXTRACT_PARALLEL, KEEP_GUARD,
+    SOURCE_COLUMN, TUPLE_MAX_LEN,
 };
 use crate::nested_evidence::NestedColumnEvidence;
 
@@ -150,7 +150,12 @@ pub(super) fn align<'a>(scored: &mut [Scored<'a>]) {
 }
 
 /// The table several lists of one parent make together.
-fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Extraction, String) {
+fn grouped(
+    members: &[&Scored],
+    kind: ExtractKind,
+    parent_key: &[String],
+    source_key: &[String],
+) -> (Extraction, String) {
     let first = members[0]
         .candidate
         .as_ref()
@@ -182,7 +187,7 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
             .flat_map(|c| c.targets.iter().cloned())
             .collect();
         (
-            key_then(parent_key, POSITION),
+            key_then(parent_key, &position_name(parent_key)),
             targets,
             item,
             None,
@@ -191,7 +196,8 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
     } else {
         // An item named as a column the table adds is renamed, as a lone
         // list's is.
-        let renamed = renamed_item(&word, &plural, &[SOURCE_COLUMN], parent_key);
+        let source = added_column(SOURCE_COLUMN, parent_key);
+        let renamed = renamed_item(&word, &plural, &[source.as_str()], parent_key);
         let item = (first.kind == ExtractKind::ListOfKeys)
             .then(|| renamed.clone().unwrap_or_else(|| word.clone()));
         // Each list of keys' items land in the one item column.
@@ -208,39 +214,31 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
         // points at nothing.
         let targets: BTreeSet<Target> = targets
             .into_iter()
-            .filter(|t| !t.column.eq_ignore_ascii_case(SOURCE_COLUMN))
+            .filter(|t| !t.column.eq_ignore_ascii_case(&source))
             .collect();
-        let mut key = key_then(parent_key, SOURCE_COLUMN);
-        key.push(item.clone().unwrap_or_else(|| POSITION.to_string()));
-        let mut sentence = format!(
-            "combined with {list}: one element type and target, {SOURCE_COLUMN} naming the list"
-        );
+        let mut key = key_then(parent_key, &source);
+        key.push(item.clone().unwrap_or_else(|| position_name(parent_key)));
+        let mut sentence =
+            format!("combined with {list}: one element type and target, {source} naming the list");
+        if source != SOURCE_COLUMN {
+            sentence.push_str(&format!(
+                ", since the table already adds a column named {SOURCE_COLUMN}"
+            ));
+        }
         if let (Some(i), true) = (&item, renamed.is_some()) {
             sentence.push_str(&format!(
                 "; its items are named {i}, since the table already adds a column named {word}"
             ));
         }
-        (
-            key,
-            targets,
-            item,
-            Some(SOURCE_COLUMN.to_string()),
-            sentence,
-        )
+        (key, targets, item, Some(source), sentence)
     };
-    // A list riding in a zip has lost its scored candidate, and with it the
-    // parent's key, so the key comes from a member that kept it.
-    let source_key = candidates
-        .iter()
-        .find(|c| c.kind != ExtractKind::ZippedArrays)
-        .map_or_else(|| first.parent_key.clone(), |c| c.parent_key.clone());
     let x = Extraction {
         name: format!("{}_{word}", first.parent),
         kind,
         parent: first.parent.clone(),
         paths,
         key,
-        parent_key: source_key,
+        parent_key: source_key.to_vec(),
         pointers: Vec::new(),
         targets: targets.into_iter().collect(),
         item_column,
@@ -256,6 +254,7 @@ pub(super) fn group(
     scored: &[Scored],
     passing: &BTreeSet<usize>,
     parent_keys: &BTreeMap<&str, Vec<String>>,
+    source_keys: &BTreeMap<&str, Vec<String>>,
 ) -> BTreeMap<usize, (Extraction, String)> {
     let kind = |i: usize| scored[i].candidate.as_ref().map(|c| c.kind);
     let groupable = |i: usize| {
@@ -277,7 +276,12 @@ pub(super) fn group(
     }
     for ((table, _), members) in zips.into_iter().filter(|(_, m)| m.len() >= 2) {
         let rows: Vec<&Scored> = members.iter().map(|&i| &scored[i]).collect();
-        let x = grouped(&rows, ExtractKind::ZippedArrays, &parent_keys[table]);
+        let x = grouped(
+            &rows,
+            ExtractKind::ZippedArrays,
+            &parent_keys[table],
+            &source_keys[table],
+        );
         for i in members {
             out.insert(i, x.clone());
         }
@@ -298,7 +302,12 @@ pub(super) fn group(
     }
     for ((table, _, _), members) in siblings.into_iter().filter(|(_, m)| m.len() >= 2) {
         let rows: Vec<&Scored> = members.iter().map(|&i| &scored[i]).collect();
-        let x = grouped(&rows, ExtractKind::CombinedSiblings, &parent_keys[table]);
+        let x = grouped(
+            &rows,
+            ExtractKind::CombinedSiblings,
+            &parent_keys[table],
+            &source_keys[table],
+        );
         for i in members {
             out.insert(i, x.clone());
         }

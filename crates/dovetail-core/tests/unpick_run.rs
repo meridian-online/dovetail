@@ -513,9 +513,8 @@ fn combined_siblings_inside_combined_siblings_name_their_lists_apart() {
         ["package_id", "kind", "position", "kind_2", "position_2"]
     );
     assert!(
-        d.evidence
-            .iter()
-            .any(|e| e == "kind is named kind_2 here, since the parent's key has a column kind"),
+        d.evidence.iter().any(|e| e
+            .ends_with("kind_2 naming the list, since the table already adds a column named kind")),
         "{:?}",
         d.evidence
     );
@@ -546,8 +545,8 @@ fn combined_siblings_inside_combined_siblings_name_their_lists_apart() {
 }
 
 /// A list of keys inside a table unpicking made, whose item column would be
-/// one of that table's key columns: the item takes a name of its own, and
-/// its key and target name it.
+/// one of that table's key columns: the item takes its plural, as in a first
+/// round, and its key and target name it.
 #[test]
 fn a_list_of_keys_named_as_its_parents_key_column_is_renamed() {
     let mut s = Session::from_sql(
@@ -569,23 +568,23 @@ fn a_list_of_keys_named_as_its_parents_key_column_is_renamed() {
     let d = decision(&run, "packages_dependency", "kinds");
     assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
     let x = d.extraction.as_ref().unwrap();
-    assert_eq!(x.item_column.as_deref(), Some("kind_2"), "{:?}", d.evidence);
-    assert!(x.key.contains(&"kind_2".to_string()), "{:?}", x.key);
+    assert_eq!(x.item_column.as_deref(), Some("kinds"), "{:?}", d.evidence);
+    assert_eq!(x.key, ["package_id", "kind", "position", "kinds"]);
     assert!(
         x.targets
             .iter()
-            .all(|t| t.column == "kind_2" && t.table == "kinds"),
+            .all(|t| t.column == "kinds" && t.table == "kinds"),
         "{:?}",
         x.targets
     );
     let conn = s.conn();
     let table = src(&x.name);
-    assert!(names(conn, &table).contains(&"kind_2".to_string()));
+    assert!(names(conn, &table).contains(&"kinds".to_string()));
     assert_eq!(
         count(
             conn,
             &format!(
-                "SELECT * FROM {table} t JOIN {} k ON t.kind_2 = k.kind",
+                "SELECT * FROM {table} t JOIN {} k ON t.kinds = k.kind",
                 src("kinds")
             )
         ),
@@ -637,6 +636,346 @@ fn a_zipped_json_list_of_keys_lands_as_text_and_joins() {
             )
         });
     assert_eq!(edge.status, EdgeStatus::Accepted, "{}", edge.reason);
+}
+
+/// Aligned lists of plain values with no anchor zip into a table that points
+/// at the table's own key, keyed or not.
+#[test]
+fn anchorless_aligned_value_lists_zip_on_the_tables_key() {
+    for (keyed, pointer) in [(true, "question_id"), (false, PARENT_ROW)] {
+        let id = if keyed {
+            "'q' || i AS question_id,"
+        } else {
+            ""
+        };
+        let mut s = Session::from_sql(
+            &format!(
+                "CREATE TABLE question AS SELECT {id}
+                     list_transform(range(1 + i % 4), lambda j: CAST(i * 7 + j AS INTEGER))
+                         AS answer_start,
+                     list_transform(range(1 + i % 4), lambda j: 'text ' || i || '_' || j)
+                         AS answer_text
+                 FROM range(60) r(i);"
+            ),
+            TypingRequest::Floor,
+        )
+        .unwrap();
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        for path in ["answer_start", "answer_text"] {
+            let d = decision(&run, "question", path);
+            assert_eq!(
+                d.action,
+                Action::ExtractTable,
+                "{keyed} {path}: {:?}",
+                d.evidence
+            );
+            let x = d.extraction.as_ref().unwrap();
+            assert_eq!(x.kind, ExtractKind::ZippedArrays);
+            if keyed {
+                assert_eq!(x.parent_key, ["question_id"]);
+            } else {
+                assert!(x.parent_key.is_empty());
+            }
+            assert_eq!(x.key, [pointer, "position"]);
+        }
+        let x = decision(&run, "question", "answer_start")
+            .extraction
+            .clone()
+            .unwrap();
+        let total: i64 = (0..60).map(|i| 1 + i % 4).sum();
+        assert_eq!(
+            count(s.conn(), &format!("SELECT * FROM {}", src(&x.name))),
+            total
+        );
+    }
+}
+
+/// What every table unpicking made must hold after a rewrite, whatever its
+/// kind and round: each column its key, pointers and targets name is a
+/// column of the built table; no column is named twice in its key; a target
+/// is never one of its parent pointers; and the shape the session records
+/// names the same columns, its parent pointers at columns the parent has.
+fn assert_consistent(s: &Session, run: &UnpickRun) {
+    let lower = |v: &[String]| -> Vec<String> { v.iter().map(|c| c.to_lowercase()).collect() };
+    for t in &run.derived {
+        let Some(x) = &t.extraction else { continue };
+        let built = lower(&names(s.conn(), &src(&t.name)));
+        let has = |c: &str| built.contains(&c.to_lowercase());
+        let key = lower(&x.key);
+        let distinct: BTreeSet<&String> = key.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            key.len(),
+            "{}: key {:?} repeats a column",
+            t.name,
+            x.key
+        );
+        let pointers = x.pointer_columns();
+        for c in x.key.iter().chain(&pointers) {
+            assert!(has(c), "{}: {c} is not a column of {built:?}", t.name);
+        }
+        for target in &x.targets {
+            assert!(
+                has(&target.column),
+                "{}: target {} is not a column of {built:?}",
+                t.name,
+                target.column
+            );
+            assert!(
+                !pointers
+                    .iter()
+                    .any(|p| p.eq_ignore_ascii_case(&target.column)),
+                "{}: target {} is a parent pointer",
+                t.name,
+                target.column
+            );
+        }
+        if let Some(item) = &x.item_column {
+            assert!(
+                has(item),
+                "{}: item {item} is not a column of {built:?}",
+                t.name
+            );
+        }
+        if let Some(source) = &x.source_column {
+            assert!(
+                has(source),
+                "{}: source {source} is not a column of {built:?}",
+                t.name
+            );
+        }
+        let shape = s
+            .derived_shape(&t.name)
+            .unwrap_or_else(|| panic!("{} has no recorded shape", t.name));
+        for p in &shape.pointers {
+            assert!(
+                has(&p.child.column),
+                "{}: shape names {}",
+                t.name,
+                p.child.column
+            );
+            if p.to_parent {
+                assert!(
+                    pointers
+                        .iter()
+                        .any(|c| c.eq_ignore_ascii_case(&p.child.column)),
+                    "{}: {} is recorded as a parent pointer",
+                    t.name,
+                    p.child.column
+                );
+                let parent = lower(&names(s.conn(), &src(&p.parent.table)));
+                assert!(
+                    parent.contains(&p.parent.column.to_lowercase()),
+                    "{}: parent column {}",
+                    t.name,
+                    p.parent.column
+                );
+            } else {
+                assert!(
+                    x.targets
+                        .iter()
+                        .any(|tg| tg.column.eq_ignore_ascii_case(&p.child.column)),
+                    "{}: {} is recorded as a target",
+                    t.name,
+                    p.child.column
+                );
+            }
+        }
+    }
+}
+
+/// Second-round shapes inside a map-keys table keyed `[store_id, key]`.
+fn stores(value: &str, value_type: &str, extra: &str) -> Session {
+    Session::from_sql(
+        &format!(
+            "{extra}
+             CREATE TABLE stores AS SELECT CAST(i AS INTEGER) AS store_id,
+                 CAST(map_from_entries(list_transform(range(5), lambda r: {{
+                     'key': 'region_' || ((i + r) % 9),
+                     'value': {value}}})) AS MAP(VARCHAR, {value_type})) AS sales
+             FROM range(60) r(i);"
+        ),
+        TypingRequest::Floor,
+    )
+    .unwrap()
+}
+
+/// A zipped list whose anchor's items would take a key column's name (`keys`
+/// beside `reasons` in a table keyed `[store_id, key]`) names them once: the
+/// item column, the target and the SQL agree, and a `JSON[]` anchor lands
+/// as text.
+#[test]
+fn a_zipped_anchor_named_as_a_key_column_names_its_items_once() {
+    for json in [false, true] {
+        let item = if json {
+            "to_json('code' || ((i + r + k) % 12))"
+        } else {
+            "'code' || ((i + r + k) % 12)"
+        };
+        let element = if json { "JSON" } else { "VARCHAR" };
+        let mut s = stores(
+            &format!(
+                "{{'keys': list_transform(range(1 + (i + r) % 4), lambda k: {item}),
+                   'reasons': list_transform(range(1 + (i + r) % 4), lambda k: 'why ' || k)}}"
+            ),
+            &format!("STRUCT(keys {element}[], reasons VARCHAR[])"),
+            "CREATE TABLE codes AS SELECT 'code' || i AS key, 'label' || i AS label FROM range(12) r(i);",
+        );
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        let d = decision(&run, "stores_sales", "keys");
+        assert_eq!(d.action, Action::ExtractTable, "{json}: {:?}", d.evidence);
+        let x = d.extraction.as_ref().unwrap();
+        assert_eq!(x.kind, ExtractKind::ZippedArrays, "{:?}", d.evidence);
+        assert_eq!(x.item_column.as_deref(), Some("keys"), "{:?}", d.evidence);
+        assert_eq!(
+            x.targets
+                .iter()
+                .map(|t| t.column.as_str())
+                .collect::<Vec<_>>(),
+            ["keys"]
+        );
+        let renames = d.evidence.iter().filter(|e| e.contains("named")).count();
+        assert_eq!(renames, 1, "{:?}", d.evidence);
+        let types: std::collections::BTreeMap<String, String> =
+            described(s.conn(), &src(&x.name)).into_iter().collect();
+        assert_eq!(types["keys"], "VARCHAR", "{json}: {types:?}");
+        assert_consistent(&s, &run);
+        let shape = s.derived_shape(&x.name).unwrap();
+        assert!(
+            shape
+                .pointers
+                .iter()
+                .any(|p| !p.to_parent && p.child.column == "keys"),
+            "{:?}",
+            shape.pointers
+        );
+    }
+}
+
+/// A record field named as one of the parent's key columns is renamed in a
+/// second-round table, as in a first, and is neither key nor pointer, even
+/// when it points at a table or is unique in its parent.
+#[test]
+fn a_record_field_named_as_a_key_column_is_neither_key_nor_pointer() {
+    let codes =
+        "CREATE TABLE codes AS SELECT 'code' || i AS key, 'label' || i AS label FROM range(12) r(i);";
+    for (field, points) in [
+        ("'code' || ((i + r + k) % 12)", true),
+        ("'line_' || k", false),
+    ] {
+        let mut s = stores(
+            &format!(
+                "{{'lines': list_transform(range(1 + (i + r) % 4), lambda k: {{
+                     'key': {field}, 'qty': CAST(k % 2 + 1 AS INTEGER), 'note': 'n' || (k % 3)}})}}"
+            ),
+            "STRUCT(lines STRUCT(key VARCHAR, qty INTEGER, note VARCHAR)[])",
+            codes,
+        );
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        let d = decision(&run, "stores_sales", "lines");
+        assert_eq!(d.action, Action::ExtractTable, "{points}: {:?}", d.evidence);
+        let x = d.extraction.as_ref().unwrap();
+        assert_eq!(
+            x.key,
+            ["store_id", "key", "position"],
+            "{points}: {:?}",
+            d.evidence
+        );
+        assert!(x.targets.is_empty(), "{points}: {:?}", x.targets);
+        assert!(
+            d.evidence
+                .iter()
+                .any(|e| e.contains("its field key has the name of a column the table adds")),
+            "{:?}",
+            d.evidence
+        );
+        let built = names(s.conn(), &src(&x.name));
+        assert_eq!(
+            built,
+            ["store_id", "key", "position", "key_2", "qty", "note"]
+        );
+        assert_consistent(&s, &run);
+    }
+}
+
+/// The invariant over every shape the suite builds for the purpose, first
+/// round and second.
+#[test]
+fn every_made_table_names_only_columns_it_has() {
+    let builds: Vec<String> = vec![
+        fixture("build.sql"),
+        SECOND_ROUND.to_string(),
+        "CREATE TABLE stores AS SELECT CAST(i AS INTEGER) AS store_id,
+             CAST(map_from_entries(list_transform(range(6), lambda r: {
+                 'key': 'region_' || ((i + r) % 9),
+                 'value': map_from_entries(list_transform(range(4), lambda p: {
+                     'key': 'product_' || ((i * 3 + r + p) % 17),
+                     'value': {'units': CAST(i + r + p AS INTEGER), 'revenue': CAST(i AS DOUBLE),
+                               'returned': CAST((i + p) % 3 AS INTEGER)}}))}))
+              AS MAP(VARCHAR, MAP(VARCHAR, STRUCT(units INTEGER, revenue DOUBLE, returned INTEGER))))
+              AS sales
+         FROM range(60) r(i);"
+            .to_string(),
+        "CREATE TABLE kinds AS SELECT 'k' || i AS kind FROM range(12) r(i);
+         CREATE TABLE packages AS SELECT CAST(i AS INTEGER) AS package_id,
+             list_transform(range(1 + i % 3), lambda j: {
+                 'name': 'b' || i || '_' || j, 'version': 'v' || j, 'size': CAST(j AS INTEGER),
+                 'kinds': list_transform(range(1 + (i + j) % 3), lambda k: 'k' || ((i + j + k) % 12)),
+                 'pre_steps': list_transform(range(1 + j % 2), lambda k: {
+                     'cmd': 'c' || k, 'args': 'a' || k, 'timeout': CAST(k AS INTEGER)}),
+                 'post_steps': list_transform(range(2), lambda k: {
+                     'cmd': 'p' || k, 'args': 'q' || k, 'timeout': CAST(k + 1 AS INTEGER)})})
+                 AS build_dependencies,
+             list_transform(range(1 + (i + 1) % 3), lambda j: {
+                 'name': 'r' || i || '_' || j, 'version': 'w' || j, 'size': CAST(j + 2 AS INTEGER),
+                 'kinds': list_transform(range(1 + j % 2), lambda k: 'k' || ((i + k) % 12)),
+                 'pre_steps': list_transform(range(1 + j % 2), lambda k: {
+                     'cmd': 'd' || k, 'args': 'e' || k, 'timeout': CAST(k AS INTEGER)}),
+                 'post_steps': list_transform(range(2), lambda k: {
+                     'cmd': 'f' || k, 'args': 'g' || k, 'timeout': CAST(k + 3 AS INTEGER)})})
+                 AS runtime_dependencies
+         FROM range(60) r(i);"
+            .to_string(),
+        "CREATE TABLE codes AS SELECT 'code' || i AS key FROM range(12) r(i);
+         CREATE TABLE stores AS SELECT CAST(i AS INTEGER) AS store_id,
+             CAST(map_from_entries(list_transform(range(5), lambda r: {
+                 'key': 'region_' || ((i + r) % 9),
+                 'value': {'keys': list_transform(range(1 + (i + r) % 4), lambda k: to_json('code' || ((i + r + k) % 12))),
+                           'reasons': list_transform(range(1 + (i + r) % 4), lambda k: 'why ' || k),
+                           'lines': list_transform(range(1 + (i + r) % 3), lambda k: {
+                               'key': 'code' || ((i + k) % 12), 'store_id': CAST(k AS INTEGER),
+                               'qty': CAST(k + 1 AS INTEGER)}),
+                           'tags': list_transform(range(1 + r % 3), lambda k: 'code' || k)}}))
+              AS MAP(VARCHAR, STRUCT(keys JSON[], reasons VARCHAR[],
+                  lines STRUCT(key VARCHAR, store_id INTEGER, qty INTEGER)[], tags VARCHAR[]))) AS sales
+         FROM range(60) r(i);"
+            .to_string(),
+        "CREATE TABLE products AS SELECT 'sku' || i AS sku FROM range(30) r(i);
+         CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+             list_transform(range(1 + i % 4), lambda j: to_json('sku' || ((i + j) % 30))) AS skus,
+             list_transform(range(1 + i % 4), lambda j: CAST(j + 1 AS INTEGER)) AS quantities,
+             list_transform(range(1 + i % 3), lambda j: CAST(i * 7 + j AS INTEGER)) AS answer_start,
+             list_transform(range(1 + i % 3), lambda j: 'text ' || j) AS answer_text
+         FROM range(60) r(i);"
+            .to_string(),
+    ];
+    for (n, sql) in builds.iter().enumerate() {
+        let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        assert!(run.failed.is_none(), "build {n}: {:?}", run.failed);
+        let failed: Vec<String> = run
+            .decisions
+            .iter()
+            .filter(|d| d.guard == Some(FAILED))
+            .map(|d| format!("{}.{}: {}", d.table, d.column_path, d.evidence[0]))
+            .collect();
+        assert!(failed.is_empty(), "build {n}: {failed:?}");
+        assert!(
+            run.derived.iter().any(|t| t.extraction.is_some()),
+            "build {n} made nothing"
+        );
+        assert_consistent(&s, &run);
+    }
 }
 
 /// A field beyond the key and the value filled only past the element sample

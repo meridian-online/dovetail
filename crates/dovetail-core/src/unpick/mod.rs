@@ -417,7 +417,35 @@ struct Context<'a, 'b> {
     parent_key: Vec<String>,
     /// The parent's own key column(s) the pointer reads from.
     source_key: Vec<String>,
+    /// The column an element's place takes: [`POSITION`] unless a pointer
+    /// has that name ([`position_name`]).
+    position: String,
     rejected: bool,
+}
+
+/// The name a column the table adds takes: `want`, or `want_2`, `want_3`
+/// and so on when a pointer or the position column has that name.
+pub(crate) fn added_column(want: &str, pointers: &[String]) -> String {
+    let position = position_name(pointers);
+    let taken = |name: &str| {
+        pointers.iter().any(|p| p.eq_ignore_ascii_case(name)) || position.eq_ignore_ascii_case(name)
+    };
+    if !taken(want) {
+        return want.to_string();
+    }
+    (2..)
+        .map(|n| format!("{want}_{n}"))
+        .find(|name| !taken(name))
+        .expect("an unbounded range holds a free name")
+}
+
+/// The sentence naming an added column renamed from `want`.
+fn added_sentence(s: &mut Scored, what: &str, want: &str, got: &str) {
+    if got != want {
+        s.evidence.push(format!(
+            "its {what} are named {got}, since the table already adds a column named {want}"
+        ));
+    }
 }
 
 fn score<'a>(ev: &'a NestedColumnEvidence, cx: &Context) -> Scored<'a> {
@@ -544,12 +572,14 @@ fn score_struct(s: &mut Scored, cx: &Context) {
             ),
         );
     }
+    let item = added_column(KEY_COLUMN, &cx.parent_key);
+    added_sentence(s, "field names", KEY_COLUMN, &item);
     s.candidate = Some(single(
         ev,
         ExtractKind::HomogeneousStruct,
-        key_then(&cx.parent_key, KEY_COLUMN),
+        key_then(&cx.parent_key, &item),
         Vec::new(),
-        Some(KEY_COLUMN.into()),
+        Some(item),
     ));
 }
 
@@ -574,16 +604,18 @@ fn score_map(s: &mut Scored, cx: &Context) {
     }
     s.extract(EXTRACT_VALUE_NAMES, "its keys are data values".to_string());
     multiple(s, lengths.max, lengths.median);
+    let item = added_column(KEY_COLUMN, &cx.parent_key);
+    added_sentence(s, "keys", KEY_COLUMN, &item);
     let targets = pointer(ev, ev.key_type.as_deref().unwrap_or(""))
-        .map(|o| target_of(KEY_COLUMN, o))
+        .map(|o| target_of(&item, o))
         .into_iter()
         .collect();
     s.candidate = Some(single(
         ev,
         ExtractKind::MapKeys,
-        key_then(&cx.parent_key, KEY_COLUMN),
+        key_then(&cx.parent_key, &item),
         targets,
-        Some(KEY_COLUMN.into()),
+        Some(item),
     ));
 }
 
@@ -732,7 +764,7 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
     };
     // A field named as a column the table adds (its pointer, `position`,
     // `kind`, ...) is renamed in the table, so it is neither key nor pointer.
-    let generated = |f: &str| is_generated(f, &[POSITION], &cx.parent_key);
+    let generated = |f: &str| is_generated(f, &[POSITION, &cx.position], &cx.parent_key);
     if records {
         for (f, _) in ev.fields.iter().filter(|(f, _)| generated(f)) {
             s.evidence.push(format!(
@@ -860,7 +892,7 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
     let key = match (unique, in_parent) {
         (Some(id), _) => vec![id.field.clone()],
         (None, Some(id)) => key_then(&cx.parent_key, &id.field),
-        (None, None) => key_then(&cx.parent_key, POSITION),
+        (None, None) => key_then(&cx.parent_key, &cx.position),
     };
     let mut targets: Vec<Target> = pointers
         .iter()
@@ -970,6 +1002,22 @@ pub fn propose(
     keys: &[TableKey],
     rejected: &[(String, String)],
 ) -> Vec<Decision> {
+    propose_in(evidence, keys, rejected, &BTreeMap::new())
+}
+
+/// As [`propose`], for tables some of which unpicking made: `made_keys`
+/// holds each such table's checked key of several columns. A child of one
+/// points at that whole key, each column under its own name, and is
+/// proposed against those pointers as a child of a table of the file is
+/// against its one: a field or item named as a key column is renamed and
+/// is no key or pointer, and a column the table adds takes the next free
+/// name. One rule names columns in every round.
+pub fn propose_in(
+    evidence: &[NestedColumnEvidence],
+    keys: &[TableKey],
+    rejected: &[(String, String)],
+    made_keys: &BTreeMap<String, Vec<String>>,
+) -> Vec<Decision> {
     let mut rows: Vec<&NestedColumnEvidence> = evidence.iter().collect();
     rows.sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
     let refused: BTreeSet<(&str, &str)> = rejected
@@ -990,6 +1038,11 @@ pub fn propose(
             .filter(|(_, k)| k.table == r.table)
             .min_by_key(|(i, k)| (key_rank(&k.table, &k.column), *i))
             .map(|(_, k)| k.column.clone());
+        if let Some(made) = made_keys.get(&r.table).filter(|k| k.len() > 1) {
+            parent_keys.insert(&r.table, made.clone());
+            source_keys.insert(&r.table, made.clone());
+            continue;
+        }
         let pointer = key
             .as_ref()
             .map_or(PARENT_ROW.to_string(), |k| pointer_name(&r.table, k));
@@ -1004,16 +1057,24 @@ pub fn propose(
                 table_rows: &by_table[ev.table.as_str()],
                 parent_key: parent_keys[ev.table.as_str()].clone(),
                 source_key: source_keys[ev.table.as_str()].clone(),
+                position: position_name(&parent_keys[ev.table.as_str()]),
                 rejected: refused.contains(&(ev.table.as_str(), ev.column_path.as_str())),
             };
             score(ev, &cx)
         })
         .collect();
     group::align(&mut scored);
+    // A list riding in a zip has a new candidate; every candidate reads the
+    // source table's key from here, as `score` set it.
+    for s in &mut scored {
+        if let Some(x) = s.candidate.as_mut() {
+            x.parent_key = source_keys[s.ev.table.as_str()].clone();
+        }
+    }
     let passing: BTreeSet<usize> = (0..scored.len())
         .filter(|&i| scored[i].extract_leads())
         .collect();
-    let mut groups = group::group(&scored, &passing, &parent_keys);
+    let mut groups = group::group(&scored, &passing, &parent_keys, &source_keys);
 
     let shapes: Vec<Shape> = rows.iter().map(|r| r.shape).collect();
     let mut decisions: Vec<Decision> = scored
@@ -1021,6 +1082,15 @@ pub fn propose(
         .enumerate()
         .map(|(i, s)| decide(s, passing.contains(&i), groups.remove(&i)))
         .collect();
+    // A child of a table unpicking made names its pointers as that table's
+    // key columns.
+    for d in &mut decisions {
+        if let Some(x) = d.extraction.as_mut() {
+            if let Some(made) = made_keys.get(&x.parent).filter(|k| k.len() > 1) {
+                x.pointers = made.clone();
+            }
+        }
+    }
     settle_nesting(&mut decisions, &shapes);
     note_uncombined(&mut decisions, &rows);
     decisions
@@ -1682,6 +1752,32 @@ mod tests {
         assert!(d.scores.extract >= d.scores.keep + EXTRACT_MARGIN);
     }
 
+    /// A child of a table unpicking made points at its whole key, each column
+    /// under its own name, and its place takes the next free name.
+    #[test]
+    fn a_child_of_a_made_table_points_by_its_key() {
+        let mut r = at(row(Shape::ListStruct), "orders_line_items", "discounts");
+        r.lengths = lengths(1, 5);
+        r.fields = fields(&[
+            ("code", "VARCHAR"),
+            ("amount", "DOUBLE"),
+            ("reason", "VARCHAR"),
+        ]);
+        let made: BTreeMap<String, Vec<String>> = [(
+            "orders_line_items".to_string(),
+            vec!["order_id".to_string(), "position".to_string()],
+        )]
+        .into();
+        let x = propose_in(&[r], &[], &[], &made)
+            .remove(0)
+            .extraction
+            .unwrap();
+        assert_eq!(x.key, ["order_id", "position", "position_2"]);
+        assert_eq!(x.parent_key, ["order_id", "position"]);
+        assert_eq!(x.pointer_columns(), ["order_id", "position"]);
+        assert_eq!(x.position_column(), "position_2");
+    }
+
     fn line_items() -> NestedColumnEvidence {
         let mut r = at(row(Shape::ListStruct), "orders", "line_items");
         r.duckdb_type = "STRUCT(sku VARCHAR, qty INTEGER, unit_price DECIMAL(9,2))[]".into();
@@ -1962,6 +2058,7 @@ mod tests {
         assert!(x.targets.is_empty());
         assert_eq!(x.item_column, None);
         assert_eq!(x.key, vec!["t_id", "position"]);
+        assert_eq!(x.parent_key, vec!["id"]);
         assert_eq!(out[1].extraction.as_ref(), Some(&x));
     }
 
