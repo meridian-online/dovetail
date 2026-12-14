@@ -1104,9 +1104,9 @@ fn read_texts(s: &Session, table: &str, sql: &Template) -> Result<Vec<String>, E
     Ok(rows.collect::<duckdb::Result<_>>()?)
 }
 
-/// The one count `sql` gives over every row of the session's `table`.
-/// The extra fields of a key-value list that some row of the session fills,
-/// each with how many rows fill it, from [`repack_extras_sql`]'s query.
+/// The extra fields of a key-value list that some row of the session's
+/// `table` fills, each with how many rows fill it, counted over every row by
+/// [`repack_extras_sql`]'s query.
 fn filled_extras(
     s: &Session,
     table: &str,
@@ -1156,6 +1156,7 @@ pub(crate) fn filled_text(filled: &[(String, i64)]) -> String {
         .join(", ")
 }
 
+/// The one count `sql` gives over every row of the session's `table`.
 fn count_rows(s: &Session, table: &str, sql: &Template) -> Result<i64, EvidenceError> {
     let relation = format!("{SESSION_PREFIX}{}", quote(table));
     Ok(s.conn()
