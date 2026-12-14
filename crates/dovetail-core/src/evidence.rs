@@ -290,15 +290,36 @@ pub enum SessionTyping {
 pub type LabelKey = (String, String, String);
 
 impl Session {
-    /// Attach the DuckDB file at `db_path` read-only.
+    /// Attach the DuckDB file at `db_path` read-only, for discovery: the
+    /// session installs and autoloads no extension.
     pub fn attach(db_path: &Path, typing: TypingRequest) -> Result<Session, EvidenceError> {
+        Session::attach_with(db_path, typing, true)
+    }
+
+    /// As [`Session::attach`], but DuckDB's extension autoinstall and
+    /// autoload keep their defaults, for a session that attaches DuckLake
+    /// catalogues: a lake whose metadata is in SQLite or Postgres, or whose
+    /// data files are on `https` or S3, needs DuckDB to load that extension
+    /// on demand.
+    pub fn attach_for_lakes(
+        db_path: &Path,
+        typing: TypingRequest,
+    ) -> Result<Session, EvidenceError> {
+        Session::attach_with(db_path, typing, false)
+    }
+
+    fn attach_with(
+        db_path: &Path,
+        typing: TypingRequest,
+        discovery: bool,
+    ) -> Result<Session, EvidenceError> {
         let path = db_path.to_str().ok_or_else(|| {
             EvidenceError::Session(format!(
                 "the database path {} is not valid UTF-8",
                 db_path.display()
             ))
         })?;
-        let conn = open()?;
+        let conn = open(discovery)?;
         conn.execute_batch(&format!(
             "ATTACH '{}' AS src (READ_ONLY)",
             path.replace('\'', "''")
@@ -360,7 +381,7 @@ impl Session {
 
     /// Build `src` in memory by running `build_sql` inside it.
     pub fn from_sql(build_sql: &str, typing: TypingRequest) -> Result<Session, EvidenceError> {
-        let conn = open()?;
+        let conn = open(true)?;
         conn.execute_batch("ATTACH ':memory:' AS src; USE src;")?;
         conn.execute_batch(build_sql)?;
         conn.execute_batch("USE memory;")?;
@@ -391,7 +412,7 @@ impl Session {
                 db.display()
             ))
         })?;
-        let conn = open()?;
+        let conn = open(true)?;
         conn.execute_batch(&format!(
             "ATTACH '{}' AS \"full\" (READ_ONLY); ATTACH ':memory:' AS src;",
             path.replace('\'', "''")
@@ -874,16 +895,20 @@ impl Session {
 }
 
 /// FineType's release extension is unsigned, and DuckDB fixes that setting
-/// when the database opens. Discovery never installs or autoloads an
-/// extension, as landing's probe does not: FineType's is loaded from its
-/// explicit path, which neither setting governs.
-fn open() -> Result<Connection, EvidenceError> {
+/// when the database opens. A `discovery` session (relate's and model's)
+/// never installs or autoloads an extension, as landing's probe does not:
+/// FineType's is loaded from its explicit path, which neither setting
+/// governs. An enrich session keeps DuckDB's defaults, since attaching a
+/// lake may need an extension loaded on demand.
+fn open(discovery: bool) -> Result<Connection, EvidenceError> {
     let config = duckdb::Config::default().allow_unsigned_extensions()?;
     let conn = Connection::open_in_memory_with_flags(config)?;
-    conn.execute_batch(
-        "SET autoinstall_known_extensions = false;
-         SET autoload_known_extensions = false;",
-    )?;
+    if discovery {
+        conn.execute_batch(
+            "SET autoinstall_known_extensions = false;
+             SET autoload_known_extensions = false;",
+        )?;
+    }
     Ok(conn)
 }
 

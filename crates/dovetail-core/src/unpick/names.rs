@@ -181,13 +181,13 @@ pub(super) fn key_rank(table: &str, column: &str) -> u8 {
 
 /// Singular words of three letters or more that [`singular`]'s rules would
 /// strip: English and computing words whose final `s` (`-us`, `-os`, `-es`,
-/// `-ns`, `-ws`, `-as`) is part of the word. Kept small and general; the
+/// `-ns`, `-ws`, `-as`, `-ps`, `-ms`) is part of the word. Kept small and general; the
 /// rules leave words of two letters and `-is`, `-ss` and `-ous` endings alone
 /// without it.
 pub const SINGULAR_WORDS: &[&str] = &[
-    "bonus", "bus", "cactus", "campus", "canvas", "census", "chaos", "corpus", "ethos", "focus",
-    "gas", "genus", "ios", "kudos", "lens", "macos", "news", "nexus", "radius", "series",
-    "species", "status", "virus",
+    "aws", "bonus", "bus", "cactus", "campus", "canvas", "census", "chaos", "corpus", "dns",
+    "ethos", "focus", "gas", "genus", "gps", "ios", "kudos", "lens", "macos", "news", "nexus",
+    "radius", "series", "sms", "species", "status", "virus", "yes",
 ];
 
 /// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
@@ -303,6 +303,11 @@ mod tests {
         assert_eq!(singular("statuses"), "status");
         assert_eq!(singular("order_statuses"), "order_status");
         assert_eq!(singular("buses"), "bus");
+        // A -vies plural is not told from navies or levies, so it takes the
+        // -ies rule as they do.
+        assert_eq!(singular("movies"), "movy");
+        assert_eq!(singular("categories"), "category");
+        assert_eq!(singular("companies"), "company");
     }
 
     #[test]
@@ -315,6 +320,12 @@ mod tests {
             "ios",
             "gas",
             "bus",
+            "gps",
+            "dns",
+            "sms",
+            "aws",
+            "yes",
+            "enable_gps",
             "macos",
             "uses_from_macos",
             "status",

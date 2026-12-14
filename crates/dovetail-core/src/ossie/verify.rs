@@ -24,7 +24,7 @@ use crate::evidence::{
 use crate::nested_type::{parse_type, NestedType};
 use crate::relate::{edge_from_evidence, quote, ColumnRef, Edge, EdgeStatus, Unpicked, CONF_HIGH};
 use crate::unpick::SimplifyKind;
-use crate::unpick_sql::{repack_duplicates_sql, repack_keys_sql};
+use crate::unpick_sql::{repack_duplicates_sql, repack_extras_sql, repack_keys_sql};
 
 /// Verify `proposal` on the full data `session` reads: an unsampled session built by
 /// [`Session::over`] over the run's source tables.
@@ -328,6 +328,7 @@ fn repack_drift(
         ));
     }
     found.extend(repeat_warning(repeated));
+    found.extend(extras_warning(session, table, &path, &ty)?);
     Ok((!found.is_empty()).then(|| found.join("; ")))
 }
 
@@ -336,7 +337,42 @@ fn repack_drift(
 fn repeated_keys(session: &Session, table: &str, column: &str) -> Result<Option<String>, String> {
     let path = segments(column);
     let ty = type_at(session, table, &path)?;
-    Ok(repeat_warning(repeated_rows(session, table, &path, &ty)?))
+    let found: Vec<String> = repeat_warning(repeated_rows(session, table, &path, &ty)?)
+        .into_iter()
+        .chain(extras_warning(session, table, &path, &ty)?)
+        .collect();
+    Ok((!found.is_empty()).then(|| found.join("; ")))
+}
+
+/// For a repacked key-value list whose structs carry fields beyond the key
+/// and the value: the rows of the full data filling them, which the repack
+/// dropped, as a warning, or `None` when none is filled.
+fn extras_warning(
+    session: &Session,
+    table: &str,
+    path: &[String],
+    ty: &NestedType,
+) -> Result<Option<String>, String> {
+    let Some((sql, extras)) = repack_extras_sql("dovetail_repacked", path, ty)? else {
+        return Ok(None);
+    };
+    let counts: Vec<i64> = session
+        .conn()
+        .query_row(&sql.render(&|_| table.to_string()), [], |r| {
+            (0..extras.len()).map(|i| r.get(i)).collect()
+        })
+        .map_err(|e| e.to_string())?;
+    let filled: Vec<(String, i64)> = extras
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    Ok((!filled.is_empty()).then(|| {
+        format!(
+            "on the full data, beyond the key and the value, {}, which the repack dropped",
+            crate::unpick_run::filled_text(&filled)
+        )
+    }))
 }
 
 /// How many rows of `table` hold a key-value list at `path` whose key repeats.

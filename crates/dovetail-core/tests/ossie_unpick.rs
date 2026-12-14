@@ -686,6 +686,61 @@ fn the_full_pass_warns_on_a_key_repeated_in_a_repacked_map() {
     );
 }
 
+/// A field beyond the key and the value, empty on the sample and filled on
+/// the full data, is warned of: the repack dropped it.
+#[test]
+fn the_full_pass_warns_on_an_extra_field_a_repack_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = file_db(
+        dir.path(),
+        "settings.duckdb",
+        "CREATE TABLE services AS SELECT CAST(i AS INTEGER) AS service_id,
+             [{'key': 'a' || i, 'value': 'x', 'type': CAST(NULL AS VARCHAR)},
+              {'key': 'b' || i, 'value': 'y', 'type': CAST(NULL AS VARCHAR)}] AS settings
+         FROM range(60) r(i);",
+    );
+    let req = ModelRequest {
+        name: "services".to_string(),
+        ..request(&db, Verified::Sample)
+    };
+    let (sample, _) = run(&req);
+    let settings = dataset(&sample, "services")
+        .meta
+        .simplified_columns
+        .iter()
+        .find(|s| s.column == "settings")
+        .unwrap_or_else(|| panic!("settings is not neatened: {sample:?}"));
+    assert_eq!(settings.action, "repack_map");
+    assert_eq!(settings.warning, None);
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO services SELECT 60,
+                 [{'key': 'a60', 'value': 'x', 'type': 'text'}];",
+        )
+        .unwrap();
+    let (full, warnings) = run(&ModelRequest {
+        pass: Verified::Full,
+        verify: Some(proposal),
+        ..req.clone()
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let checked = dataset(&full, "services")
+        .meta
+        .simplified_columns
+        .iter()
+        .find(|s| s.column == "settings")
+        .unwrap();
+    assert_eq!(
+        checked.warning.as_deref(),
+        Some(
+            "on the full data, beyond the key and the value, type is filled on 1 row, \
+             which the repack dropped"
+        )
+    );
+}
+
 /// A parent whose key repeats on the full data no longer holds its children's
 /// join by construction: the full pass grades it as any other join.
 #[test]

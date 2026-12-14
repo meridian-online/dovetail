@@ -14,10 +14,12 @@
 //!    `{` and it holds a list of objects, the rows are that list's elements,
 //!    and the envelope's other fields fold onto every row as one `header`
 //!    struct. A one-element array, NDJSON and GeoJSON are never envelopes.
-//!    A document holding a second list of objects with two or more elements
-//!    in all is not unwrapped, since one row per element of one list would
-//!    copy the other onto every row: it lands as its one row, and a
-//!    [`LandingStep::NotUnwrapped`] step says which lists stopped it.
+//!    A document holding a second list of objects with at least
+//!    [`ENVELOPE_MIN_RATIO`] elements, the bar unpicking's envelope rule sets
+//!    on a one-row table, is not unwrapped, since one row per element of one
+//!    list would copy the other onto every row: it lands as its one row, and
+//!    a [`LandingStep::NotUnwrapped`] step says which lists stopped it. A
+//!    shorter second list rides in the header.
 //! 3. **Explosion re-probe.** When a struct has [`EXPLOSION_MIN_FIELDS`] or
 //!    more fields, the file is read again with `map_inference_threshold = 1`;
 //!    that load is kept when it shrinks those columns' type text by
@@ -49,6 +51,7 @@ use duckdb::Connection;
 
 use crate::nested_type::{parse_type, path_sql, path_text, NestedType};
 use crate::relate::quote;
+use crate::unpick_run::ENVELOPE_MIN_RATIO;
 
 /// Rows the probe reads.
 pub const PROBE_ROWS: u64 = 10_000;
@@ -123,7 +126,7 @@ impl fmt::Display for LandingStep {
             ),
             LandingStep::NotUnwrapped { lists } => write!(
                 f,
-                "not unwrapped: {} each hold several records, and one row per element of one would copy the others onto every row, so the document lands as one row",
+                "not unwrapped: {} each hold at least {ENVELOPE_MIN_RATIO} records, and one row per element of one would copy the others onto every row, so the document lands as one row",
                 lists.join(", ")
             ),
             LandingStep::MapInference { columns } => write!(
@@ -461,8 +464,8 @@ enum Envelope {
     None,
     /// The rows are the elements of this list.
     Unwrap(Unwrap),
-    /// More than one list of records with two or more elements, the largest
-    /// first: none is unwrapped.
+    /// More than one list of records holding at least [`ENVELOPE_MIN_RATIO`]
+    /// elements, the largest first: none is unwrapped.
     Crowded(Vec<String>),
 }
 
@@ -707,9 +710,11 @@ impl Probe {
             return Ok(Envelope::None);
         };
 
-        // A second list of records beside the rows would be copied onto every
-        // row in the header, a cross product of the two: land the document
-        // as one row instead.
+        // A second list of records as long as an envelope's would be copied
+        // onto every row in the header, a cross product of the two: land the
+        // document as one row instead. It is the bar unpicking's envelope
+        // rule sets on a one-row table, so the two stages agree; a shorter
+        // list (a page's few links) rides in the header.
         let mut others = Vec::new();
         for (name, ty) in columns {
             record_lists(&mut vec![name.clone()], ty, &path, &mut others);
@@ -720,7 +725,7 @@ impl Probe {
                 "SELECT coalesce(sum(len({})), 0) FROM probe",
                 path_sql(&other)
             ))?;
-            if n >= 2 {
+            if n >= ENVELOPE_MIN_RATIO {
                 crowded.push(path_text(&other));
             }
         }

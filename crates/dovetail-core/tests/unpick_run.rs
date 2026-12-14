@@ -414,6 +414,36 @@ fn a_key_repeated_beyond_the_element_sample_keeps_the_list() {
     assert_eq!(names(s.conn(), &src("items")), ["item_id", "attributes"]);
 }
 
+/// A field beyond the key and the value filled only past the element sample
+/// is found on every row before the repack is written, and keeps the list.
+#[test]
+fn an_extra_field_filled_beyond_the_element_sample_keeps_the_list() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE items AS SELECT CAST(i AS INTEGER) AS item_id,
+             [{'key': 'colour', 'value': 'red', 'type': CAST(NULL AS VARCHAR)},
+              {'key': 'size', 'value': 'L',
+               'type': CASE WHEN i = 150000 THEN 'text' END}] AS attributes
+         FROM range(200000) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "items", "attributes");
+    assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+    assert_eq!(
+        d.evidence[0],
+        "keep nested: beyond the key and the value, type is filled on 1 row, which repacking would drop"
+    );
+    assert!(
+        !d.evidence
+            .iter()
+            .any(|e| e.contains("which a repack would drop")),
+        "the element sample saw the field, so this tests nothing: {:?}",
+        d.evidence
+    );
+    assert_eq!(names(s.conn(), &src("items")), ["item_id", "attributes"]);
+}
+
 /// A key-value list whose third field is filled would lose it in a repack,
 /// so it is kept; one whose third field is always empty is repacked.
 #[test]

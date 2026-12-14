@@ -902,11 +902,11 @@ fn a_json_file_both_probes_refuse_keeps_the_strict_error() {
 #[test]
 fn a_document_with_two_lists_of_records_lands_as_one_row() {
     let dir = tempfile::tempdir().unwrap();
-    let users: Vec<String> = (0..10)
+    let users: Vec<String> = (0..1000)
         .map(|i| format!(r#"{{"user_id":{i},"name":"u{i}"}}"#))
         .collect();
-    let orders: Vec<String> = (0..50)
-        .map(|i| format!(r#"{{"order_id":{i},"user_id":{}}}"#, i % 10))
+    let orders: Vec<String> = (0..5000)
+        .map(|i| format!(r#"{{"order_id":{i},"user_id":{}}}"#, i % 1000))
         .collect();
     let path = write(
         &dir,
@@ -926,7 +926,7 @@ fn a_document_with_two_lists_of_records_lands_as_one_row() {
         "{:?}",
         landing.steps
     );
-    let why = "not unwrapped: orders, users each hold several records";
+    let why = "not unwrapped: orders, users each hold at least 20 records";
     assert!(
         landing.steps.iter().any(|s| s.to_string().starts_with(why)),
         "{:?}",
@@ -939,8 +939,8 @@ fn a_document_with_two_lists_of_records_lands_as_one_row() {
     );
     let conn = run(&landing);
     assert_eq!(count(&conn, "SELECT count(*) FROM t"), 1);
-    assert_eq!(count(&conn, "SELECT len(users) FROM t"), 10);
-    assert_eq!(count(&conn, "SELECT len(orders) FROM t"), 50);
+    assert_eq!(count(&conn, "SELECT len(users) FROM t"), 1000);
+    assert_eq!(count(&conn, "SELECT len(orders) FROM t"), 5000);
     let report = survey_file(
         &path,
         &ShapeHeuristicDetector::new(),
@@ -970,7 +970,94 @@ fn a_document_with_two_lists_of_records_lands_as_one_row() {
         "{:?}",
         landing.steps
     );
-    assert_eq!(count(&run(&landing), "SELECT count(*) FROM t"), 50);
+    assert_eq!(count(&run(&landing), "SELECT count(*) FROM t"), 5000);
+
+    // A page of records beside a few links, under the envelope bar, unwraps
+    // as before: the links ride in the header.
+    let links: Vec<String> = (0..5)
+        .map(|i| format!(r#"{{"label":"p{i}","url":"/p/{i}"}}"#))
+        .collect();
+    let path = write(
+        &dir,
+        "page.json",
+        &format!(
+            r#"{{"current_page":1,"data":[{}],"links":[{}]}}"#,
+            orders.join(","),
+            links.join(",")
+        ),
+    );
+    let landing = landed(&path, "t");
+    assert!(
+        landing.steps.iter().any(|s| matches!(
+            s,
+            LandingStep::Unwrapped { path, header } if path == "data" && header == &["current_page", "links"]
+        )),
+        "{:?}",
+        landing.steps
+    );
+    let conn = run(&landing);
+    assert_eq!(count(&conn, "SELECT count(*) FROM t"), 5000);
+    assert_eq!(count(&conn, "SELECT max(len(header.links)) FROM t"), 5);
+}
+
+/// Landing and unpicking draw the envelope line in the same place: a
+/// document landing leaves as one row for its two long lists is not
+/// unwrapped by unpicking either, and each list is decided as a list.
+#[test]
+fn a_crowded_document_is_no_envelope_to_either_stage() {
+    use dovetail_core::evidence::Session;
+    use dovetail_core::finetype_ext::TypingRequest;
+    use dovetail_core::unpick::{Action, ExtractKind};
+    use dovetail_core::unpick_run::{apply, UnpickOptions};
+    let dir = tempfile::tempdir().unwrap();
+    let users: Vec<String> = (0..30)
+        .map(|i| {
+            format!(
+                r#"{{"user_id":{i},"name":"u{i}","joined":"2026-0{}-01"}}"#,
+                i % 9 + 1
+            )
+        })
+        .collect();
+    let orders: Vec<String> = (0..200)
+        .map(|i| format!(r#"{{"order_id":{i},"user_id":{},"total":{i}.5}}"#, i % 30))
+        .collect();
+    let path = write(
+        &dir,
+        "crowded.json",
+        &format!(
+            r#"{{"generated":"2026-12-01","users":[{}],"orders":[{}]}}"#,
+            users.join(","),
+            orders.join(",")
+        ),
+    );
+    let landing = landed(&path, "t");
+    assert!(
+        landing
+            .steps
+            .iter()
+            .any(|s| matches!(s, LandingStep::NotUnwrapped { .. })),
+        "{:?}",
+        landing.steps
+    );
+    let mut s = Session::from_sql(&landing.sql, TypingRequest::Floor)
+        .unwrap_or_else(|e| panic!("{e}\n{}", landing.sql));
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert!(
+        run.decisions.iter().all(|d| d
+            .extraction
+            .as_ref()
+            .is_none_or(|x| x.kind != ExtractKind::Envelope)),
+        "{:?}",
+        run.decisions
+    );
+    for list in ["users", "orders"] {
+        let d = run
+            .decisions
+            .iter()
+            .find(|d| d.table == "t" && d.column_path == list)
+            .unwrap_or_else(|| panic!("no decision for {list}: {:?}", run.decisions));
+        assert_eq!(d.action, Action::ExtractTable, "{list}: {:?}", d.evidence);
+    }
 }
 
 /// A flat file the strict probe trips on, whose shape grows just past the

@@ -933,6 +933,49 @@ pub fn repack_duplicates_sql(
     })
 }
 
+/// For a key-value list whose structs carry fields beyond the key and the
+/// value: one row with one column per such field, in the struct's order,
+/// counting the rows of `table` where some element fills it, the values a
+/// repack drops; and those fields' names. `None` when there are none.
+pub fn repack_extras_sql(
+    table: &str,
+    path: &[String],
+    ty: &NestedType,
+) -> Result<Option<(Template, Vec<String>)>, String> {
+    let at = path_text(path);
+    let (k, v) = key_value(&at, ty)?;
+    let NestedType::Struct(fields) = element_of(&at, ty)? else {
+        return Ok(None);
+    };
+    let extras: Vec<String> = fields
+        .iter()
+        .map(|(n, _)| n.clone())
+        .filter(|n| q(n) != k && q(n) != v)
+        .collect();
+    if extras.is_empty() {
+        return Ok(None);
+    }
+    let x = q(LAMBDA_X);
+    let columns: Vec<String> = extras
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            format!(
+                "count(*) FILTER (WHERE len(list_filter({}, lambda {x}: {x}.{} IS NOT NULL)) > 0) AS {}",
+                expr(path),
+                q(n),
+                q(&format!("filled_{i}"))
+            )
+        })
+        .collect();
+    Ok(Some((
+        Template {
+            text: format!("SELECT {} FROM {}", columns.join(", "), from(table)?),
+        },
+        extras,
+    )))
+}
+
 /// The quoted key and value fields of a list of key-value structs: one field
 /// named in [`KEY_VALUE_KEY_NAMES`], another in [`KEY_VALUE_VALUE_NAMES`], any
 /// others in [`KEY_VALUE_EXTRA_NAMES`], case ignored.

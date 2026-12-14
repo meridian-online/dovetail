@@ -41,8 +41,8 @@ use crate::unpick::{
     propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW, POSITION,
 };
 use crate::unpick_sql::{
-    extraction_sql, numbered_sql, parent_sql, repack_duplicates_sql, repack_keys_sql,
-    rowid_numbered_sql, simplify_expr, RowNumbering, Template,
+    extraction_sql, numbered_sql, parent_sql, repack_duplicates_sql, repack_extras_sql,
+    repack_keys_sql, rowid_numbered_sql, simplify_expr, RowNumbering, Template,
 };
 
 /// How many times [`apply`] measures and rewrites: the first round over every
@@ -688,6 +688,23 @@ fn plan_round_with(
                     }
                 }
             }
+            // Likewise a field beyond the key and the value, which a repack
+            // drops: the proposer saw it filled on the element sample only.
+            if let Ok(Some((sql, extras))) = repack_extras_sql(&d.table, &path, ty) {
+                match filled_extras(s, &d.table, &sql, &extras) {
+                    Ok(filled) if filled.is_empty() => {}
+                    Ok(filled) => {
+                        let shape = shape_of(&shapes, d);
+                        keep(d, shape, extras_sentence(&filled));
+                        continue;
+                    }
+                    Err(e) => {
+                        let shape = shape_of(&shapes, d);
+                        fail(d, shape, &e.to_string());
+                        continue;
+                    }
+                }
+            }
         }
         let mut keys = Vec::new();
         if kind == SimplifyKind::RepackStruct {
@@ -1115,6 +1132,57 @@ fn read_texts(s: &Session, table: &str, sql: &Template) -> Result<Vec<String>, E
 }
 
 /// The one count `sql` gives over every row of the session's `table`.
+/// The extra fields of a key-value list that some row of the session fills,
+/// each with how many rows fill it, from [`repack_extras_sql`]'s query.
+fn filled_extras(
+    s: &Session,
+    table: &str,
+    sql: &Template,
+    extras: &[String],
+) -> Result<Vec<(String, i64)>, EvidenceError> {
+    let relation = format!("{SESSION_PREFIX}{}", quote(table));
+    let counts: Vec<i64> = s
+        .conn()
+        .query_row(&sql.render(&|_| relation.clone()), [], |r| {
+            (0..extras.len()).map(|i| r.get(i)).collect()
+        })?;
+    Ok(extras
+        .iter()
+        .cloned()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .collect())
+}
+
+/// The sentence keeping a key-value list whose extra fields are filled.
+fn extras_sentence(filled: &[(String, i64)]) -> String {
+    format!(
+        "keep nested: beyond the key and the value, {}, which repacking would drop",
+        filled_text(filled)
+    )
+}
+
+/// `lang is filled on 3 rows, type on 1 row`.
+pub(crate) fn filled_text(filled: &[(String, i64)]) -> String {
+    filled
+        .iter()
+        .enumerate()
+        .map(|(i, (f, n))| {
+            let rows = if *n == 1 {
+                "1 row".to_string()
+            } else {
+                format!("{n} rows")
+            };
+            if i == 0 {
+                format!("{f} is filled on {rows}")
+            } else {
+                format!("{f} on {rows}")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 fn count_rows(s: &Session, table: &str, sql: &Template) -> Result<i64, EvidenceError> {
     let relation = format!("{SESSION_PREFIX}{}", quote(table));
     Ok(s.conn()
