@@ -575,8 +575,16 @@ fn untyped_leaves_show_on_every_decision() {
     analysis.model.unpick.leaves_not_typed = Some("no types".into());
     let t = analysis.unpick_table();
     let typing = column(&t, "typing");
-    assert_eq!(t.rows.len(), 7);
-    assert!(t.rows.iter().all(|r| text(&r[typing]) == "untyped"));
+    // Seven decisions, then the warning's status row.
+    assert_eq!(t.rows.len(), 8);
+    assert!(t.rows[..7].iter().all(|r| text(&r[typing]) == "untyped"));
+    assert_eq!(text(&t.rows[7][column(&t, "action")]), "failed");
+    assert_eq!(
+        t.rows[7][column(&t, "evidence")],
+        Cell::VarcharList(vec![
+            "the nested columns' text leaves were not typed: no types".to_string()
+        ])
+    );
 }
 
 /// When unpicking errors outright, the run relates the tables as they
@@ -647,4 +655,39 @@ fn a_failed_unpicking_falls_back_to_the_tables_as_they_landed() {
         .model
         .render_summary()
         .contains("warning: unpicking stopped short"));
+
+    // A run that stops short after deciding keeps its decisions, then says
+    // why in a status row.
+    let opts = UnpickOptions {
+        fault: Some(Fault::StopLater),
+        ..UnpickOptions::default()
+    };
+    let attached = Attached::open_with(&db, TypingRequest::Floor, true, &opts).unwrap();
+    let later = Analysis::from_attached(attached).unwrap();
+    let decided = later.model.unpick.decisions.len();
+    assert!(decided > 0);
+    let warnings = later.model.unpick.warnings();
+    assert_eq!(warnings.len(), 1);
+    assert!(
+        warnings[0].starts_with("unpicking stopped short"),
+        "{warnings:?}"
+    );
+    let t = later.unpick_table();
+    assert_cells_fit("dovetail_unpick", &t);
+    assert_eq!(t.rows.len(), decided + 1);
+    let action = column(&t, "action");
+    assert!(t.rows[..decided]
+        .iter()
+        .all(|r| text(&r[action]) != "failed"));
+    let status = &t.rows[decided];
+    assert_eq!(text(&status[action]), "failed");
+    assert_eq!(
+        status[column(&t, "evidence")],
+        Cell::VarcharList(warnings.clone())
+    );
+    for (i, cell) in status.iter().enumerate() {
+        if ![action, column(&t, "evidence")].contains(&i) {
+            assert_eq!(*cell, Cell::Null, "{}", t.columns[i].0);
+        }
+    }
 }

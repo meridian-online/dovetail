@@ -765,6 +765,23 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
             kv.key_field, kv.max_duplicate_keys_per_row
         ));
     }
+    // A filled field besides the key and value would be dropped by a repack,
+    // so the list is kept as it is.
+    if let Some(kv) = repackable.filter(|kv| !kv.populated_extras.is_empty()) {
+        if records {
+            s.guard(
+                "small_pair",
+                format!(
+                    "key-value pairs ({}, {}) whose {} {} filled, which a repack would drop: kept as a list",
+                    kv.key_field,
+                    kv.value_field,
+                    kv.populated_extras.join(", "),
+                    if kv.populated_extras.len() == 1 { "is" } else { "are" }
+                ),
+            );
+            return;
+        }
+    }
     if records && (repackable.is_some() || (ev.fields.len() == 2 && pointing.is_none())) {
         match repackable {
             Some(kv) => {
@@ -1005,7 +1022,49 @@ pub fn propose(
         .map(|(i, s)| decide(s, passing.contains(&i), groups.remove(&i)))
         .collect();
     settle_nesting(&mut decisions, &shapes);
+    note_uncombined(&mut decisions, &rows);
     decisions
+}
+
+/// Sibling lists of records with the same field names but not the same
+/// field types do not combine, since one table cannot hold both; each
+/// extracted one says so, naming the first field whose type differs.
+fn note_uncombined(decisions: &mut [Decision], rows: &[&NestedColumnEvidence]) {
+    let parent = |p: &str| p.rsplit_once('.').map_or("", |(head, _)| head).to_string();
+    let names = |r: &&NestedColumnEvidence| -> Vec<String> {
+        let mut out: Vec<String> = r.fields.iter().map(|(n, _)| n.to_lowercase()).collect();
+        out.sort();
+        out
+    };
+    let extracted: Vec<usize> = (0..rows.len())
+        .filter(|&i| {
+            rows[i].shape == Shape::ListStruct
+                && decisions[i].action == Action::ExtractTable
+                && !rows[i].fields.is_empty()
+        })
+        .collect();
+    for &i in &extracted {
+        for &j in extracted.iter().filter(|&&j| j != i) {
+            let (a, b) = (&rows[i], &rows[j]);
+            if a.table != b.table
+                || parent(&a.column_path) != parent(&b.column_path)
+                || a.element_type == b.element_type
+                || names(a) != names(b)
+            {
+                continue;
+            }
+            let differs = a.fields.iter().find_map(|(n, t)| {
+                let (_, u) = b.fields.iter().find(|(m, _)| m.eq_ignore_ascii_case(n))?;
+                (t != u).then(|| format!("{n} is {t} here and {u} there"))
+            });
+            if let Some(why) = differs {
+                decisions[i].evidence.push(format!(
+                    "not combined with {}: their records share field names but not types ({why})",
+                    b.column_path
+                ));
+            }
+        }
+    }
 }
 
 /// The decision for one scored row, its deciding sentence first.
@@ -1274,6 +1333,7 @@ mod tests {
             distinct_keys: distinct,
             max_duplicate_keys_per_row: dup,
             key_reuse: reuse,
+            populated_extras: Vec::new(),
         })
     }
 
@@ -1670,6 +1730,57 @@ mod tests {
         assert_eq!(x.key, vec!["order_id", "position"]);
         assert_eq!(x.targets, vec![t("sku", "products", "sku")]);
         assert_eq!(x.item_column, None);
+    }
+
+    #[test]
+    fn siblings_whose_field_types_differ_say_why_they_are_apart() {
+        let list = |path: &str, n: &str| {
+            let mut r = at(row(Shape::ListStruct), "formula", path);
+            r.lengths = lengths(1, 5);
+            r.fields = fields(&[("cve", "VARCHAR"), ("score", n), ("note", "VARCHAR")]);
+            r.element_type = Some(format!("STRUCT(cve VARCHAR, score {n}, note VARCHAR)"));
+            r
+        };
+        let keys = [key("formula", "name", "VARCHAR")];
+        let out = propose(
+            &[list("open", "DOUBLE"), list("patched", "VARCHAR")],
+            &keys,
+            &[],
+        );
+        for (d, other, why) in [
+            (&out[0], "patched", "score is DOUBLE here and VARCHAR there"),
+            (&out[1], "open", "score is VARCHAR here and DOUBLE there"),
+        ] {
+            assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+            let want = format!(
+                "not combined with {other}: their records share field names but not types ({why})"
+            );
+            assert!(d.evidence.contains(&want), "{:?}", d.evidence);
+        }
+    }
+
+    /// The key the proposer writes starts with the pointer columns the SQL
+    /// builds, as [`pointer_name`] names them.
+    #[test]
+    fn a_keys_pointer_entries_are_pointer_names() {
+        let mut keys_list = at(row(Shape::ListScalar), "formula", "versioned_formulae");
+        keys_list.element_type = Some("VARCHAR".into());
+        keys_list.key_overlaps = vec![overlap("formula", "name", 0.95)];
+        let cases = [
+            (line_items(), orders_keys()),
+            (keys_list, vec![key("formula", "name", "VARCHAR")]),
+        ];
+        for (r, keys) in cases {
+            let x = propose(&[r], &keys, &[]).remove(0).extraction.unwrap();
+            let named: Vec<String> = x
+                .parent_key
+                .iter()
+                .map(|k| pointer_name(&x.parent, k))
+                .collect();
+            assert!(!named.is_empty(), "{x:?}");
+            assert_eq!(x.key[..named.len()], named[..], "{x:?}");
+            assert_eq!(x.pointer_columns(), named, "{x:?}");
+        }
     }
 
     #[test]
@@ -2385,6 +2496,30 @@ mod tests {
         let d = one(records);
         assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
         assert_eq!(d.extraction.unwrap().kind, ExtractKind::ListOfRecords);
+    }
+
+    #[test]
+    fn a_filled_extra_field_keeps_a_key_value_list() {
+        let mut r = at(row(Shape::ListStruct), "item", "properties");
+        r.fields = fields(&[
+            ("name", "VARCHAR"),
+            ("value", "VARCHAR"),
+            ("type", "VARCHAR"),
+        ]);
+        r.key_value = kv(6, 1, 1.0);
+        let repacked = one(r.clone());
+        assert_eq!(repacked.action, Action::SimplifyOrRepack);
+        r.key_value.as_mut().unwrap().populated_extras = vec!["type".into()];
+        let d = one(r);
+        assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+        assert_eq!((d.simplify, d.guard), (None, Some("small_pair")));
+        assert!(
+            d.evidence
+                .iter()
+                .any(|e| e.contains("type is filled, which a repack would drop")),
+            "{:?}",
+            d.evidence
+        );
     }
 
     #[test]

@@ -42,8 +42,9 @@ use crate::unpick_sql::{repack_duplicates_sql, repack_keys_sql};
 /// (each name bound to the database's table of that name). Such a dataset whose key
 /// does not hold also gains a `warnings` entry saying so. A join out of a table unpicking made carries what unpicking knew of
 /// it (`unpicked`) into its measurement, as the sample pass did. Each collapsed list
-/// whose rows hold more than one element on the full data, and each repacked
-/// key-value list whose keys go beyond the struct's fields or repeat within a row,
+/// whose rows hold more than one element on the full data, each key-value list
+/// repacked into a struct whose keys go beyond the struct's fields or repeat within
+/// a row, and each repacked into a map whose keys repeat within a row,
 /// gets a `warning` on its `simplified_columns` entry; one in a table unpicking made
 /// is not checked, and its dataset's `warnings` say so.
 ///
@@ -188,7 +189,9 @@ fn check_neatenings(
 ) {
     let collapse = SimplifyKind::CollapseSingleton.as_str();
     let repack = SimplifyKind::RepackStruct.as_str();
-    let checked = |s: &SimplifiedColumn| s.action == collapse || s.action == repack;
+    let repack_map = SimplifyKind::RepackMap.as_str();
+    let checked =
+        |s: &SimplifiedColumn| s.action == collapse || s.action == repack || s.action == repack_map;
     let table = match session.full_relation(&d.name) {
         Some(table) if d.meta.extracted_from.is_none() => table.to_string(),
         _ => {
@@ -207,9 +210,12 @@ fn check_neatenings(
         .map(|r| r.sql.clone());
     let mut unchecked = Vec::new();
     for s in d.meta.simplified_columns.iter_mut().filter(|s| checked(s)) {
-        let found = match s.action == collapse {
-            true => longer_lists(session, &table, &s.column),
-            false => repack_drift(session, &table, view.as_deref(), &s.column),
+        let found = if s.action == collapse {
+            longer_lists(session, &table, &s.column)
+        } else if s.action == repack_map {
+            repeated_keys(session, &table, &s.column)
+        } else {
+            repack_drift(session, &table, view.as_deref(), &s.column)
         };
         match found {
             Ok(found) => s.warning = found,
@@ -303,12 +309,7 @@ fn repack_drift(
         .and_then(|rows| rows.collect())
         .map_err(|e| e.to_string())?;
     let beyond: Vec<String> = keys.into_iter().filter(|k| !fields.contains(k)).collect();
-    let repeated: i64 = session
-        .conn()
-        .query_row(&render(repack_duplicates_sql(name, &path, &ty)?), [], |r| {
-            r.get(0)
-        })
-        .map_err(|e| e.to_string())?;
+    let repeated = repeated_rows(session, table, &path, &ty)?;
     let mut found = Vec::new();
     if !beyond.is_empty() {
         let (noun, pronoun) = match beyond.len() {
@@ -326,14 +327,41 @@ fn repack_drift(
                 .join(", ")
         ));
     }
-    if repeated > 0 {
+    found.extend(repeat_warning(repeated));
+    Ok((!found.is_empty()).then(|| found.join("; ")))
+}
+
+/// For a key-value list repacked into a map: the rows whose list names a key
+/// twice, as a warning, or `None` when there are none.
+fn repeated_keys(session: &Session, table: &str, column: &str) -> Result<Option<String>, String> {
+    let path = segments(column);
+    let ty = type_at(session, table, &path)?;
+    Ok(repeat_warning(repeated_rows(session, table, &path, &ty)?))
+}
+
+/// How many rows of `table` hold a key-value list at `path` whose key repeats.
+fn repeated_rows(
+    session: &Session,
+    table: &str,
+    path: &[String],
+    ty: &NestedType,
+) -> Result<i64, String> {
+    let sql = repack_duplicates_sql("dovetail_repacked", path, ty)?.render(&|_| table.to_string());
+    session
+        .conn()
+        .query_row(&sql, [], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+/// The warning for `repeated` rows repeating a key, when there are any.
+fn repeat_warning(repeated: i64) -> Option<String> {
+    (repeated > 0).then(|| {
         let verb = if repeated == 1 { "repeats" } else { "repeat" };
-        found.push(format!(
+        format!(
             "{} {verb} a key within one list on the full data; the first value was kept",
             rows_of(repeated)
-        ));
-    }
-    Ok((!found.is_empty()).then(|| found.join("; ")))
+        )
+    })
 }
 
 /// Create a view named `name` in the session over a combined dataset's `source`, each

@@ -14,6 +14,10 @@
 //!    `{` and it holds a list of objects, the rows are that list's elements,
 //!    and the envelope's other fields fold onto every row as one `header`
 //!    struct. A one-element array, NDJSON and GeoJSON are never envelopes.
+//!    A document holding a second list of objects with two or more elements
+//!    in all is not unwrapped, since one row per element of one list would
+//!    copy the other onto every row: it lands as its one row, and a
+//!    [`LandingStep::NotUnwrapped`] step says which lists stopped it.
 //! 3. **Explosion re-probe.** When a struct has [`EXPLOSION_MIN_FIELDS`] or
 //!    more fields, the file is read again with `map_inference_threshold = 1`;
 //!    that load is kept when it shrinks those columns' type text by
@@ -80,6 +84,10 @@ pub enum LandingStep {
     /// The rows are the elements of the list at `path`; the envelope's other
     /// top-level fields are folded onto every row in a `header` struct.
     Unwrapped { path: String, header: Vec<String> },
+    /// The document is one row holding more than one list of records with
+    /// two or more elements: unwrapping one would copy the others onto
+    /// every row, so it lands as the one row it is. The largest list first.
+    NotUnwrapped { lists: Vec<String> },
     /// `map_inference_threshold = 1` won the re-probe. It applies to the whole
     /// file, so these are every column whose shape it changed, the exploded
     /// ones and any small struct that became a map beside them.
@@ -112,6 +120,11 @@ impl fmt::Display for LandingStep {
                 f,
                 "unwrapped: one row per element of {path}; header holds {}",
                 header.join(", ")
+            ),
+            LandingStep::NotUnwrapped { lists } => write!(
+                f,
+                "not unwrapped: {} each hold several records, and one row per element of one would copy the others onto every row, so the document lands as one row",
+                lists.join(", ")
             ),
             LandingStep::MapInference { columns } => write!(
                 f,
@@ -271,10 +284,15 @@ fn land_as(
 
     // 2. Envelope: only a .json file that is one document opening with `{`.
     let mut columns = probe.describe(&plan)?;
+    let mut crowded = None;
     if plan.read.kind == Kind::Json("auto") && first_byte(path) == Some(b'{') {
-        if let Some(unwrap) = probe.envelope(&columns)? {
-            plan.unwrap = Some(unwrap);
-            columns = probe.describe(&plan)?;
+        match probe.envelope(&columns)? {
+            Envelope::Unwrap(unwrap) => {
+                plan.unwrap = Some(unwrap);
+                columns = probe.describe(&plan)?;
+            }
+            Envelope::Crowded(lists) => crowded = Some(LandingStep::NotUnwrapped { lists }),
+            Envelope::None => {}
         }
     }
 
@@ -334,6 +352,7 @@ fn land_as(
         call: plan.read.call(Mode::Load),
     }];
     all.extend(steps);
+    all.extend(crowded);
     if let Some(unwrap) = &plan.unwrap {
         all.push(LandingStep::Unwrapped {
             path: path_text(&unwrap.path),
@@ -434,6 +453,17 @@ impl Read {
         }
         format!("read_json({})", args.join(", "))
     }
+}
+
+/// What the envelope step found in a one-row document.
+enum Envelope {
+    /// No list of records to unwrap.
+    None,
+    /// The rows are the elements of this list.
+    Unwrap(Unwrap),
+    /// More than one list of records with two or more elements, the largest
+    /// first: none is unwrapped.
+    Crowded(Vec<String>),
 }
 
 /// Rows from a list inside a single-row envelope.
@@ -655,9 +685,9 @@ impl Probe {
 
     /// Step 2: a single-row read holding a list of structs is an envelope.
     /// The list with the most elements holds the rows.
-    fn envelope(&self, columns: &[(String, NestedType)]) -> Result<Option<Unwrap>, duckdb::Error> {
+    fn envelope(&self, columns: &[(String, NestedType)]) -> Result<Envelope, duckdb::Error> {
         if self.count("SELECT count(*) FROM probe")? != 1 {
-            return Ok(None);
+            return Ok(Envelope::None);
         }
         let mut lists = Vec::new();
         for (name, ty) in columns {
@@ -674,8 +704,31 @@ impl Probe {
             }
         }
         let Some((_, path)) = best else {
-            return Ok(None);
+            return Ok(Envelope::None);
         };
+
+        // A second list of records beside the rows would be copied onto every
+        // row in the header, a cross product of the two: land the document
+        // as one row instead.
+        let mut others = Vec::new();
+        for (name, ty) in columns {
+            record_lists(&mut vec![name.clone()], ty, &path, &mut others);
+        }
+        let mut crowded = Vec::new();
+        for other in others {
+            let n = self.count(&format!(
+                "SELECT coalesce(sum(len({})), 0) FROM probe",
+                path_sql(&other)
+            ))?;
+            if n >= 2 {
+                crowded.push(path_text(&other));
+            }
+        }
+        if !crowded.is_empty() {
+            let mut lists = vec![path_text(&path)];
+            lists.extend(crowded);
+            return Ok(Envelope::Crowded(lists));
+        }
 
         let element_fields = element_fields(columns, &path);
         let mut header_name = "header".to_string();
@@ -685,7 +738,7 @@ impl Probe {
             k += 1;
         }
         let header = header_fields(columns, &path, &[]);
-        Ok(Some(Unwrap {
+        Ok(Envelope::Unwrap(Unwrap {
             path,
             header,
             header_name,
@@ -716,11 +769,11 @@ impl Probe {
         let mut after = self.describe(&again)?;
         if plan.unwrap.is_some() {
             match self.envelope(&after)? {
-                Some(unwrap) => {
+                Envelope::Unwrap(unwrap) => {
                     again.unwrap = Some(unwrap);
                     after = self.describe(&again)?;
                 }
-                None => return Ok(None),
+                Envelope::None | Envelope::Crowded(_) => return Ok(None),
             }
         }
 
@@ -935,6 +988,34 @@ fn struct_lists(prefix: &mut Vec<String>, ty: &NestedType, out: &mut Vec<Vec<Str
             if let [(name, field)] = nested.as_slice() {
                 prefix.push(name.clone());
                 struct_lists(prefix, field, out);
+                prefix.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Every path to a list of structs or maps in `ty`, walking every struct but
+/// not into a list, `skip` and what lies beneath it excluded.
+fn record_lists(
+    prefix: &mut Vec<String>,
+    ty: &NestedType,
+    skip: &[String],
+    out: &mut Vec<Vec<String>>,
+) {
+    if prefix.as_slice() == skip {
+        return;
+    }
+    match ty {
+        NestedType::List(inner)
+            if matches!(**inner, NestedType::Struct(_) | NestedType::Map(..)) =>
+        {
+            out.push(prefix.clone())
+        }
+        NestedType::Struct(fields) => {
+            for (name, field) in fields {
+                prefix.push(name.clone());
+                record_lists(prefix, field, skip, out);
                 prefix.pop();
             }
         }

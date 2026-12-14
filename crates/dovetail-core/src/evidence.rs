@@ -644,6 +644,19 @@ impl Session {
         self.derivations.shapes.insert(name.to_string(), shape);
     }
 
+    /// Forget what unpicking found of the relation `name` (case ignored),
+    /// once something else stands under that name: its shape, and every
+    /// pointer into it, so its key and joins are discovered afresh.
+    pub(crate) fn forget_shape(&mut self, name: &str) {
+        let shapes = &mut self.derivations.shapes;
+        shapes.retain(|n, _| !n.eq_ignore_ascii_case(name));
+        for shape in shapes.values_mut() {
+            shape
+                .pointers
+                .retain(|p| !p.parent.table.eq_ignore_ascii_case(name));
+        }
+    }
+
     pub(crate) fn refuse_file(&self) -> Result<(), EvidenceError> {
         if self.src_is_file {
             return Err(EvidenceError::Session(format!(
@@ -861,10 +874,17 @@ impl Session {
 }
 
 /// FineType's release extension is unsigned, and DuckDB fixes that setting
-/// when the database opens.
+/// when the database opens. Discovery never installs or autoloads an
+/// extension, as landing's probe does not: FineType's is loaded from its
+/// explicit path, which neither setting governs.
 fn open() -> Result<Connection, EvidenceError> {
     let config = duckdb::Config::default().allow_unsigned_extensions()?;
-    Ok(Connection::open_in_memory_with_flags(config)?)
+    let conn = Connection::open_in_memory_with_flags(config)?;
+    conn.execute_batch(
+        "SET autoinstall_known_extensions = false;
+         SET autoload_known_extensions = false;",
+    )?;
+    Ok(conn)
 }
 
 /// One column of the analyst's database, measured and typed.

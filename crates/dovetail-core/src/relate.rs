@@ -76,7 +76,9 @@ pub struct Evidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unpicked {
     /// The child's pointer to the table it was unpicked from: its rows were
-    /// made from that table's rows, so the join holds by construction.
+    /// made from that table's rows, so the join holds by construction while
+    /// the parent's key is unique; once it is not, the join is graded as any
+    /// other.
     Parent,
     /// A column unpicked from a list of the parent key's values.
     Target,
@@ -729,10 +731,13 @@ pub fn edge_from_evidence(e: &EdgeEvidence) -> Edge {
     // can drag the other down and no new weight is introduced.
     let pair_similarity = name_similarity.max(semantic_similarity);
     let measured = (0.5 * pair_similarity + 0.5 * value_overlap) * parent_key_likeness;
-    // What unpicking knew: a parent pointer holds by construction, and a
-    // target adds its own term.
+    // What unpicking knew: a parent pointer holds by construction while the
+    // parent's key is unique (once it repeats, a join on it fans out, so it
+    // is graded as any other join), and a target adds its own term.
+    let by_construction = e.unpicked == Some(Unpicked::Parent) && parent_unique;
     let confidence = match e.unpicked {
-        Some(Unpicked::Parent) => 1.0,
+        Some(Unpicked::Parent) if by_construction => 1.0,
+        Some(Unpicked::Parent) => measured,
         Some(Unpicked::Target) => (measured + UNPICKED_TARGET * value_overlap).min(1.0),
         None => measured,
     };
@@ -760,13 +765,21 @@ pub fn edge_from_evidence(e: &EdgeEvidence) -> Edge {
     };
 
     let (status, reason) = match e.unpicked {
-        Some(Unpicked::Parent) => (
+        Some(Unpicked::Parent) if by_construction => (
             EdgeStatus::Accepted,
             format!(
                 "unpicked from {}: each of its rows was made from a row there, confidence 1.00",
                 parent.table
             ),
         ),
+        Some(Unpicked::Parent) => {
+            let (status, reason) = assign_status(&verification, confidence);
+            let reason = format!(
+                "{reason}; unpicked from {}, but its key {} is not unique",
+                parent.table, parent.column
+            );
+            demote_on_mismatch(status, reason, &evidence)
+        }
         Some(Unpicked::Target) => {
             let (status, reason) = assign_status(&verification, confidence);
             let reason = format!(

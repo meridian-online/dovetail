@@ -398,7 +398,7 @@ fn an_unknown_planted_failure_is_refused() {
     let o = relate_with_fault(&db, "explode");
     assert_eq!(o.status.code(), Some(2), "{}", stderr(&o));
     assert!(
-        stderr(&o).contains("it takes `stop` or `fail`"),
+        stderr(&o).contains("it takes `stop`, `stop-later` or `fail`"),
         "{}",
         stderr(&o)
     );

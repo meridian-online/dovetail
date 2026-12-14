@@ -217,24 +217,21 @@ fn discover(
                     }
                 }
             };
-            // relate's sentence says "related"; this command models.
-            if let Some(why) = &run.abandoned {
-                warnings.push(format!(
+            // relate's sentence says "related"; this command models. An
+            // abandoned run holds nothing else to warn of.
+            match &run.abandoned {
+                Some(why) => warnings.push(format!(
                     "unpicking failed, so the tables are modelled as they landed: {why}"
-                ));
+                )),
+                None => warnings.extend(run.warnings()),
             }
-            let rest = UnpickRun {
-                abandoned: None,
-                ..run.clone()
-            };
-            warnings.extend(rest.warnings());
             run
         }
         false => Default::default(),
     };
     for d in base.map_or(&[][..], |b| b.datasets.as_slice()) {
         if d.meta.decided_by == DecidedBy::Analyst && d.meta.extracted_from.is_some() {
-            match define_explorers(&session, tables, d) {
+            match define_explorers(&mut session, tables, d) {
                 Ok(true) => warnings.push(format!(
                     "the explorer's dataset {} reads rowid, so the sample pass reads it \
                      on every row of the database",
@@ -356,7 +353,7 @@ fn has_word(text: &str, word: &str) -> bool {
 /// measured on the rows of the tables it points at. It replaces a table unpicking
 /// proposed under its name, but never a source table. Returns whether it reads the
 /// database's tables in full though the session is sampled (its source reads rowid).
-fn define_explorers(s: &Session, tables: &[SourceTable], d: &Dataset) -> Result<bool, String> {
+fn define_explorers(s: &mut Session, tables: &[SourceTable], d: &Dataset) -> Result<bool, String> {
     if tables.iter().any(|t| t.name.eq_ignore_ascii_case(&d.name)) {
         return Err("a table of the database has its name".to_string());
     }
@@ -371,6 +368,9 @@ fn define_explorers(s: &Session, tables: &[SourceTable], d: &Dataset) -> Result<
         &bound.sql,
     )
     .map_err(|e| format!("its source does not run as one query: {e}"))?;
+    // The explorer's view may stand where unpicking made a table of the same
+    // name: dovetail's key and pointers for that table are not the explorer's.
+    s.forget_shape(&d.name);
     Ok(bound.unsampled)
 }
 

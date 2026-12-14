@@ -226,11 +226,12 @@ impl Analysis {
     /// by table and path: what was done with it, each action's score, the
     /// evidence, and the SQL of what it made (the proposed table's query over
     /// the file's own tables, or the expression neatening the column).
-    /// Empty when nothing was unpicked. When unpicking was given up, or
-    /// stopped before deciding anything, it is instead one status row:
-    /// `action` `failed`, the run's warnings as `evidence`, every other cell
-    /// NULL; so a failed run is not mistaken for a file with no nested
-    /// column.
+    /// Empty when nothing was unpicked. Each of the run's warnings (it was
+    /// given up, stopped short, or could not type or record what it found)
+    /// follows the decisions as one status row: `action` `failed`, the
+    /// warning as `evidence`, every other cell NULL; so a failed run is not
+    /// mistaken for a file with no nested column, nor a run that stopped
+    /// short for a whole one.
     pub fn unpick_table(&self) -> SqlTable {
         use SqlType::*;
         SqlTable {
@@ -249,32 +250,16 @@ impl Analysis {
                 ("sql", Varchar),
                 ("typing", Varchar),
             ],
-            rows: match self.failed_row() {
-                Some(row) => vec![row],
-                None => self
-                    .model
-                    .unpick
-                    .decisions
-                    .iter()
-                    .enumerate()
-                    .map(|(i, d)| self.unpick_row(i, d))
-                    .collect(),
-            },
+            rows: self
+                .model
+                .unpick
+                .decisions
+                .iter()
+                .enumerate()
+                .map(|(i, d)| self.unpick_row(i, d))
+                .chain(self.model.unpick.warnings().into_iter().map(status_row))
+                .collect(),
         }
-    }
-
-    /// The status row of a run abandoned, or stopped short before any
-    /// decision; `None` for any other run.
-    fn failed_row(&self) -> Option<Vec<Cell>> {
-        let run = &self.model.unpick;
-        let failed = run.abandoned.is_some() || (run.failed.is_some() && run.decisions.is_empty());
-        if !failed {
-            return None;
-        }
-        let mut row = vec![Cell::Null; 13];
-        row[3] = text("failed");
-        row[10] = Cell::VarcharList(run.warnings());
-        Some(row)
     }
 
     /// The row of the run's decision `d`, at `index` among its decisions.
@@ -312,6 +297,15 @@ impl Analysis {
             text(typing),
         ]
     }
+}
+
+/// A `dovetail_unpick` status row: `action` `failed`, `warning` as its one
+/// piece of evidence, every other cell NULL.
+fn status_row(warning: String) -> Vec<Cell> {
+    let mut row = vec![Cell::Null; 13];
+    row[3] = text("failed");
+    row[10] = Cell::VarcharList(vec![warning]);
+    row
 }
 
 fn edges_table(edges: &[Edge], derived: &DerivedRelations) -> SqlTable {

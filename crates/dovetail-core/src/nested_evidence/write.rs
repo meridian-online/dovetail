@@ -54,6 +54,7 @@ fn evidence_columns() -> Vec<(&'static str, String)> {
         ("distinct_keys", "BIGINT"),
         ("max_duplicate_keys_per_row", "BIGINT"),
         ("key_reuse", "DOUBLE"),
+        ("populated_extras", "VARCHAR[]"),
     ]);
     let discriminator = struct_type(&[("column", "VARCHAR"), ("explained", "DOUBLE")]);
     let text = || "VARCHAR".to_string();
@@ -204,6 +205,10 @@ fn row_literals(r: &NestedColumnEvidence) -> Vec<String> {
                     lit::int(kv.max_duplicate_keys_per_row),
                 ),
                 ("key_reuse", lit::float(kv.key_reuse)),
+                (
+                    "populated_extras",
+                    lit::list(kv.populated_extras.iter().map(|f| lit::text(f))),
+                ),
             ])
         },
     );

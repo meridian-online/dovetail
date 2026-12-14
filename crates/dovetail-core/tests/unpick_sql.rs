@@ -1116,8 +1116,9 @@ fn zipped_lists_one_named_as_its_pointer_keep_the_plural_column() {
             v(id, customer_ids, weights);";
     let (conn, x) = proposed(build, "customers");
     assert_eq!(x.kind, ExtractKind::ZippedArrays, "{x:#?}");
-    // The singular of customer_ids is the pointer's name, so the list keeps
-    // its own; the other list takes its singular.
+    // The singular of customer_ids, customer_id, is the pointer's name, so
+    // the list's items keep the list's own name; the other list takes its
+    // singular.
     let got = built(&conn, &x);
     assert_eq!(got, ["customer_id", "position", "customer_ids", "weight"]);
     assert!(

@@ -850,6 +850,43 @@ fn a_file_the_probe_cannot_read_is_left_to_the_detector_with_a_note() {
     assert!(report.landing.is_none());
     assert!(report.probe_error.is_some());
     let rendered = report.render();
+    let lines: Vec<&str> = rendered
+        .lines()
+        .filter(|l| l.contains("probe could not read it"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{rendered}");
+    assert!(
+        lines[0].starts_with("  landing: DuckDB's probe could not read it (")
+            && lines[0].ends_with("); surveyed by the detector alone"),
+        "{rendered}"
+    );
+}
+
+/// A JSON file both the strict and the lenient probe refuse: the strict
+/// error stands, and survey says so in exactly one line.
+#[test]
+fn a_json_file_both_probes_refuse_keeps_the_strict_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = write(&dir, "prose.json", "not json at all\n");
+    let Err(LandingError::Duckdb(e)) = land(&path, "t") else {
+        panic!("the probe read prose");
+    };
+    let e = e.to_string();
+    assert!(e.contains("Malformed JSON"), "{e}");
+    assert!(
+        !e.contains("cannot be ignored"),
+        "the lenient probe's error replaced the strict one: {e}"
+    );
+    let report = survey_file(
+        &path,
+        &ShapeHeuristicDetector::new(),
+        DuplicatePolicy::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(report.probe_error.as_deref(), Some(e.as_str()));
+    let rendered = report.render();
     assert_eq!(
         rendered
             .lines()
@@ -858,6 +895,82 @@ fn a_file_the_probe_cannot_read_is_left_to_the_detector_with_a_note() {
         1,
         "{rendered}"
     );
+}
+
+/// A document holding two lists of records is not unwrapped: one row per
+/// element of the larger would copy the smaller onto every row.
+#[test]
+fn a_document_with_two_lists_of_records_lands_as_one_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let users: Vec<String> = (0..10)
+        .map(|i| format!(r#"{{"user_id":{i},"name":"u{i}"}}"#))
+        .collect();
+    let orders: Vec<String> = (0..50)
+        .map(|i| format!(r#"{{"order_id":{i},"user_id":{}}}"#, i % 10))
+        .collect();
+    let path = write(
+        &dir,
+        "two-lists.json",
+        &format!(
+            r#"{{"generated":"2026-12-01","users":[{}],"orders":[{}]}}"#,
+            users.join(","),
+            orders.join(",")
+        ),
+    );
+    let landing = landed(&path, "t");
+    assert!(
+        !landing
+            .steps
+            .iter()
+            .any(|s| matches!(s, LandingStep::Unwrapped { .. })),
+        "{:?}",
+        landing.steps
+    );
+    let why = "not unwrapped: orders, users each hold several records";
+    assert!(
+        landing.steps.iter().any(|s| s.to_string().starts_with(why)),
+        "{:?}",
+        landing.steps
+    );
+    assert!(
+        landing.sql.contains(&format!("-- step: {why}")),
+        "{}",
+        landing.sql
+    );
+    let conn = run(&landing);
+    assert_eq!(count(&conn, "SELECT count(*) FROM t"), 1);
+    assert_eq!(count(&conn, "SELECT len(users) FROM t"), 10);
+    assert_eq!(count(&conn, "SELECT len(orders) FROM t"), 50);
+    let report = survey_file(
+        &path,
+        &ShapeHeuristicDetector::new(),
+        DuplicatePolicy::default(),
+        None,
+        None,
+    )
+    .unwrap();
+    assert!(report.render().contains(why), "{}", report.render());
+
+    // One list of records beside a list of plain values and a one-record
+    // list still unwraps, the others folded into the header.
+    let path = write(
+        &dir,
+        "one-list.json",
+        &format!(
+            r#"{{"tags":["a","b","c"],"owner":[{{"user_id":1}}],"orders":[{}]}}"#,
+            orders.join(",")
+        ),
+    );
+    let landing = landed(&path, "t");
+    assert!(
+        landing.steps.iter().any(|s| matches!(
+            s,
+            LandingStep::Unwrapped { path, header } if path == "orders" && header == &["tags", "owner"]
+        )),
+        "{:?}",
+        landing.steps
+    );
+    assert_eq!(count(&run(&landing), "SELECT count(*) FROM t"), 50);
 }
 
 /// A flat file the strict probe trips on, whose shape grows just past the

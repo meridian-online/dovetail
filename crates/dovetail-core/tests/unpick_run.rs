@@ -366,6 +366,85 @@ fn an_element_field_named_header_gives_way_to_the_header() {
 }
 
 #[test]
+fn a_long_list_of_plain_values_on_one_row_is_no_envelope() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE model_info AS SELECT 'v1' AS name,
+             list_transform(range(384), lambda i: i * 0.5) AS weights;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "model_info", "weights");
+    assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+    assert!(d.extraction.is_none());
+    let conn = s.conn();
+    assert_eq!(names(conn, &src("model_info")), ["name", "weights"]);
+    assert_eq!(
+        count(conn, &format!("SELECT * FROM {}", src("model_info"))),
+        1
+    );
+}
+
+/// A key that repeats in one late row of a list longer than the element
+/// sample is caught on every row before the list is repacked.
+#[test]
+fn a_key_repeated_beyond_the_element_sample_keeps_the_list() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE items AS SELECT CAST(i AS INTEGER) AS item_id,
+             CASE WHEN i = 199999
+                  THEN [{'key': 'colour', 'value': 'red'}, {'key': 'colour', 'value': 'blue'}]
+                  ELSE [{'key': 'colour', 'value': 'red'}, {'key': 'size', 'value': 'L'}] END
+                 AS attributes
+         FROM range(200000) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "items", "attributes");
+    assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+    assert_eq!(
+        d.evidence[0],
+        "keep nested: a key repeats within the list on 1 row, so repacking would lose values"
+    );
+    assert!(
+        !d.evidence.iter().any(|e| e.contains("repeats up to")),
+        "the element sample saw the repeat, so this tests nothing: {:?}",
+        d.evidence
+    );
+    assert_eq!(names(s.conn(), &src("items")), ["item_id", "attributes"]);
+}
+
+/// A key-value list whose third field is filled would lose it in a repack,
+/// so it is kept; one whose third field is always empty is repacked.
+#[test]
+fn a_filled_extra_field_keeps_a_key_value_list() {
+    let build = |kind: &str| {
+        format!(
+            "CREATE TABLE items AS SELECT CAST(i AS INTEGER) AS item_id,
+                 [{{'name': 'colour', 'value': 'red', 'type': {kind}}},
+                  {{'name': 'size', 'value': 'L', 'type': {kind}}}] AS properties
+             FROM range(40) r(i);"
+        )
+    };
+    let mut s = Session::from_sql(&build("'string'"), TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "items", "properties");
+    assert_eq!(d.action, Action::KeepNested, "{:?}", d.evidence);
+    assert!(
+        d.evidence
+            .iter()
+            .any(|e| e.contains("type is filled, which a repack would drop")),
+        "{:?}",
+        d.evidence
+    );
+
+    let mut s = Session::from_sql(&build("CAST(NULL AS VARCHAR)"), TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "items", "properties");
+    assert_eq!(d.action, Action::SimplifyOrRepack, "{:?}", d.evidence);
+}
+
+#[test]
 fn a_small_parent_of_two_rows_is_not_an_envelope() {
     let mut s = Session::from_sql(
         "CREATE TABLE teams AS SELECT CAST(i AS INTEGER) AS team_id,
@@ -419,6 +498,34 @@ fn a_map_of_lists_envelope_unpacks_both_levels() {
          FROM range(30) a(i), range(2) b(j) WHERE j < 1 + i % 2",
     );
     assert_eq!(count(conn, &format!("SELECT * FROM {}", src("f"))), 45);
+}
+
+/// A key of a map of lists whose list is empty or NULL gives no row, and
+/// the envelope's decision names it.
+#[test]
+fn a_map_of_lists_envelope_names_the_keys_it_has_no_rows_for() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE f AS SELECT
+             CAST(map_from_entries(list_transform(range(30), lambda i: {
+                 'key': 'f' || i,
+                 'value': CASE WHEN i = 3 THEN NULL
+                     ELSE list_transform(range(CASE WHEN i = 7 THEN 0 ELSE 2 END),
+                          lambda j: {'formula': 'f' || i, 'count': CAST(j AS VARCHAR)}) END}))
+              AS MAP(VARCHAR, STRUCT(formula VARCHAR, count VARCHAR)[])) AS formulae;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "f", "formulae");
+    assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
+    assert!(
+        d.evidence.contains(
+            &"2 keys of formulae hold an empty or NULL list, so no row here: f3, f7".to_string()
+        ),
+        "{:?}",
+        d.evidence
+    );
+    assert_eq!(count(s.conn(), &format!("SELECT * FROM {}", src("f"))), 56);
 }
 
 /// A table whose every column repeats, so it has no key, holding a list of

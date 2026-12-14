@@ -635,6 +635,95 @@ fn the_full_pass_warns_on_new_repack_keys() {
     assert_eq!(others, ["attributes"]);
 }
 
+/// A key-value list repacked into a map whose key repeats in a row only
+/// after the sample is warned of on the full pass.
+#[test]
+fn the_full_pass_warns_on_a_key_repeated_in_a_repacked_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = file_db(
+        dir.path(),
+        "settings.duckdb",
+        "CREATE TABLE services AS SELECT CAST(i AS INTEGER) AS service_id,
+             [{'key': 'a' || i, 'value': 'x'}, {'key': 'b' || i, 'value': 'y'}] AS settings
+         FROM range(60) r(i);",
+    );
+    let req = ModelRequest {
+        name: "services".to_string(),
+        ..request(&db, Verified::Sample)
+    };
+    let (sample, _) = run(&req);
+    let settings = dataset(&sample, "services")
+        .meta
+        .simplified_columns
+        .iter()
+        .find(|s| s.column == "settings")
+        .unwrap_or_else(|| panic!("settings is not neatened: {sample:?}"));
+    assert_eq!(settings.action, "repack_map");
+    assert_eq!(settings.warning, None);
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO services SELECT 60,
+                 [{'key': 'a60', 'value': 'x'}, {'key': 'a60', 'value': 'z'}];",
+        )
+        .unwrap();
+    let (full, warnings) = run(&ModelRequest {
+        pass: Verified::Full,
+        verify: Some(proposal),
+        ..req.clone()
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let checked = dataset(&full, "services")
+        .meta
+        .simplified_columns
+        .iter()
+        .find(|s| s.column == "settings")
+        .unwrap();
+    assert_eq!(
+        checked.warning.as_deref(),
+        Some("1 row repeats a key within one list on the full data; the first value was kept")
+    );
+}
+
+/// A parent whose key repeats on the full data no longer holds its children's
+/// join by construction: the full pass grades it as any other join.
+#[test]
+fn the_full_pass_grades_a_parent_pointer_whose_key_repeats() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let (sample, _) = run(&request(&db, Verified::Sample));
+    let join = |m: &Model| {
+        m.relationships
+            .iter()
+            .find(|r| r.from == "orders_line_items" && r.to == "orders")
+            .cloned()
+            .unwrap_or_else(|| panic!("no join to orders: {:?}", m.relationships))
+    };
+    assert_eq!(join(&sample).meta.grade, Grade::Likely);
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    // After the sample: a second order numbered as the first.
+    duckdb::Connection::open(&db)
+        .unwrap()
+        .execute_batch(
+            "INSERT INTO orders BY NAME
+             SELECT order_id, customer_id, placed_at FROM orders ORDER BY order_id LIMIT 1;",
+        )
+        .unwrap();
+    let (full, _) = run(&ModelRequest {
+        verify: Some(proposal),
+        ..request(&db, Verified::Full)
+    });
+    let checked = join(&full);
+    assert_eq!(checked.meta.grade, Grade::Possible, "{:?}", checked.meta);
+    assert_eq!(checked.meta.evidence.unpicked.as_deref(), Some("parent"));
+    assert!(
+        checked.meta.warning.is_some(),
+        "the fall in grade is not said: {:?}",
+        checked.meta
+    );
+}
+
 #[test]
 fn a_proposal_with_stale_rejections_is_discovered_afresh() {
     let dir = tempfile::tempdir().unwrap();
@@ -1063,6 +1152,36 @@ fn explorer(name: &str, from: &str, source: &str) -> Dataset {
     d.name = name.to_string();
     d.meta.extracted_from.as_mut().unwrap().dataset = from.to_string();
     d
+}
+
+/// An explorer's dataset standing where unpicking proposed a table of the same
+/// name is measured as the explorer wrote it: dovetail's key and pointers for
+/// its own table are not applied to it.
+#[test]
+fn an_explorers_dataset_named_as_a_proposed_table_is_measured_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let mine = explorer(
+        "orders_line_items",
+        "orders",
+        "SELECT order_id, x.sku AS sku FROM (SELECT order_id, unnest(line_items) AS x FROM orders)",
+    );
+    let base = base_with(Vec::new(), vec![mine]);
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    let (m, _) = run(&ModelRequest {
+        base: Some(base_path),
+        ..request(&db, Verified::Sample)
+    });
+    let joins: Vec<_> = m
+        .relationships
+        .iter()
+        .filter(|r| r.from == "orders_line_items")
+        .collect();
+    assert!(!joins.is_empty(), "{:?}", m.relationships);
+    assert!(
+        joins.iter().all(|r| r.meta.evidence.unpicked.is_none()),
+        "{joins:?}"
+    );
 }
 
 #[test]

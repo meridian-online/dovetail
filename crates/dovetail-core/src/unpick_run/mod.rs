@@ -11,7 +11,7 @@
 //! [`UNPICK_ROUNDS`].
 //!
 //! Before proposing, a table of one row holding one long list, map or
-//! struct of values is an envelope: it is replaced under its own name by those
+//! struct of records is an envelope: it is replaced under its own name by those
 //! elements as rows, with the rest of the table folded onto every row as one
 //! struct column, [`HEADER_COLUMN`].
 //!
@@ -41,8 +41,8 @@ use crate::unpick::{
     propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW, POSITION,
 };
 use crate::unpick_sql::{
-    extraction_sql, numbered_sql, parent_sql, repack_keys_sql, rowid_numbered_sql, simplify_expr,
-    RowNumbering, Template,
+    extraction_sql, numbered_sql, parent_sql, repack_duplicates_sql, repack_keys_sql,
+    rowid_numbered_sql, simplify_expr, RowNumbering, Template,
 };
 
 /// How many times [`apply`] measures and rewrites: the first round over every
@@ -186,15 +186,19 @@ pub enum Fault {
     /// Planning the first round fails: the run stops short with
     /// [`UnpickRun::failed`] set and nothing rewritten.
     Stop,
+    /// Planning the second round fails: the run stops short with
+    /// [`UnpickRun::failed`] set and the first round's decisions standing.
+    StopLater,
     /// [`apply`] returns an error.
     Fail,
 }
 
 impl Fault {
-    /// The fault a test names by `stop` or `fail`.
+    /// The fault a test names by `stop`, `stop-later` or `fail`.
     pub fn parse(name: &str) -> Option<Fault> {
         match name {
             "stop" => Some(Fault::Stop),
+            "stop-later" => Some(Fault::StopLater),
             "fail" => Some(Fault::Fail),
             _ => None,
         }
@@ -262,7 +266,7 @@ fn rounds(
     let mut made = Made::default();
     let mut all = Vec::new();
     let mut scope: Option<BTreeSet<String>> = None;
-    for _ in 0..UNPICK_ROUNDS {
+    for round in 0..UNPICK_ROUNDS {
         if scope.as_ref().is_some_and(BTreeSet::is_empty) {
             break;
         }
@@ -270,7 +274,12 @@ fn rounds(
         // with what earlier rounds made, and says why.
         let planned =
             (|| -> Result<Option<(Vec<NestedColumnEvidence>, RoundPlan)>, EvidenceError> {
-                if opts.fault == Some(Fault::Stop) {
+                let planted = match opts.fault {
+                    Some(Fault::Stop) => round == 0,
+                    Some(Fault::StopLater) => round > 0,
+                    _ => false,
+                };
+                if planted {
                     return Err(EvidenceError::Session(
                         "planning was made to fail, for a test".to_string(),
                     ));
@@ -425,9 +434,15 @@ fn plan_round_with(
         let Some(cols) = columns.get(&table) else {
             continue;
         };
-        let Ok((sql, x, header)) = envelope(&table, cols, row) else {
+        let Ok(unwrapped) = envelope(&table, cols, row) else {
             continue;
         };
+        let envelope::Unwrapped {
+            sql,
+            x,
+            header,
+            empty_keys,
+        } = unwrapped;
         // An envelope that does not bind is none: the table is decided as
         // any other, and the decision for its path says why.
         if let Err(e) = binds(s, &sql, &|_| None) {
@@ -435,7 +450,18 @@ fn plan_round_with(
             unwrapped_failed.insert((table, row.column_path.clone()), first);
             continue;
         }
-        decisions.extend(envelope_decisions(&table, row, x, header, evidence));
+        // A key whose list is empty gives no row, so the decision names it.
+        let empty = match &empty_keys {
+            Some(q) => match read_texts(s, &table, q) {
+                Ok(keys) => keys,
+                Err(e) => {
+                    unwrapped_failed.insert((table, row.column_path.clone()), e.to_string());
+                    continue;
+                }
+            },
+            None => Vec::new(),
+        };
+        decisions.extend(envelope_decisions(&table, row, x, header, &empty, evidence));
         if header {
             headers.insert(table.clone());
         }
@@ -632,6 +658,37 @@ fn plan_round_with(
             continue;
         };
         let path: Vec<String> = d.column_path.split('.').map(str::to_string).collect();
+        // The proposer saw repeated keys on the element sample only; a repack
+        // keeps a key's first value, so a repeat in any of the session's rows
+        // keeps the list as it is.
+        if matches!(kind, SimplifyKind::RepackStruct | SimplifyKind::RepackMap) {
+            if let Ok(sql) = repack_duplicates_sql(&d.table, &path, ty) {
+                match count_rows(s, &d.table, &sql) {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        let shape = shape_of(&shapes, d);
+                        let rows = if n == 1 {
+                            "1 row".to_string()
+                        } else {
+                            format!("{n} rows")
+                        };
+                        keep(
+                            d,
+                            shape,
+                            format!(
+                                "keep nested: a key repeats within the list on {rows}, so repacking would lose values"
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        let shape = shape_of(&shapes, d);
+                        fail(d, shape, &e.to_string());
+                        continue;
+                    }
+                }
+            }
+        }
         let mut keys = Vec::new();
         if kind == SimplifyKind::RepackStruct {
             if let Ok(sql) = repack_keys_sql(&d.table, &path, ty) {
@@ -1049,6 +1106,21 @@ fn repack_keys(s: &Session, table: &str, sql: &Template) -> Result<Vec<String>, 
     Ok(rows.collect::<duckdb::Result<_>>()?)
 }
 
+/// The text column `sql` gives over the session's `table`, in order.
+fn read_texts(s: &Session, table: &str, sql: &Template) -> Result<Vec<String>, EvidenceError> {
+    let relation = format!("{SESSION_PREFIX}{}", quote(table));
+    let mut stmt = s.conn().prepare(&sql.render(&|_| relation.clone()))?;
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<duckdb::Result<_>>()?)
+}
+
+/// The one count `sql` gives over every row of the session's `table`.
+fn count_rows(s: &Session, table: &str, sql: &Template) -> Result<i64, EvidenceError> {
+    let relation = format!("{SESSION_PREFIX}{}", quote(table));
+    Ok(s.conn()
+        .query_row(&sql.render(&|_| relation.clone()), [], |r| r.get(0))?)
+}
+
 /// Check the proposed key on the made table's rows. When it is empty in a
 /// row or repeats, the table is keyed by its pointers and its position when
 /// it has one and that holds, else by nothing; the sentence saying so is
@@ -1419,6 +1491,60 @@ mod tests {
         let run = apply(&mut s, &UnpickOptions::default()).unwrap();
         assert!(run.failed.is_none());
         assert!(s.is_derived("a_items") && s.is_derived("b_parts"));
+    }
+
+    /// In a sampled session, a rolled-back round leaves the full data's
+    /// relations as they were too.
+    #[test]
+    fn a_rolled_back_round_restores_the_full_relations() {
+        use crate::evidence::SessionTyping;
+        use crate::finetype_ext::TypingRequest;
+        use crate::packages::SourceTable;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("two.duckdb");
+        duckdb::Connection::open(&path)
+            .unwrap()
+            .execute_batch(TWO)
+            .unwrap();
+        let tables: Vec<SourceTable> = ["a", "b"]
+            .iter()
+            .map(|name| SourceTable {
+                name: name.to_string(),
+                relation: name.to_string(),
+                source_file: None,
+                source_part: None,
+                fields: Vec::new(),
+            })
+            .collect();
+        let mut s = Session::over(
+            &path,
+            &tables,
+            Some(20),
+            SessionTyping::Request(TypingRequest::Floor),
+        )
+        .unwrap();
+        let full = |s: &Session| -> Vec<Option<String>> {
+            ["a", "b", "a_items", "b_parts"]
+                .iter()
+                .map(|t| s.full_relation(t).map(str::to_string))
+                .collect()
+        };
+        let before = full(&s);
+        assert!(before[0].is_some() && before[2].is_none(), "{before:?}");
+        let keys = table_keys(&s).unwrap();
+        let evidence = measure_nested(&s, &keys, None).unwrap();
+        let mut made = Made::default();
+        let mut plan =
+            plan_round(&s, &UnpickOptions::default(), &keys, &evidence, true, &made).unwrap();
+        plan.parents.get_mut("b").unwrap().sql = Template {
+            text: "SELECT nope FROM {{b}}".into(),
+        };
+        assert!(run_round(&mut s, plan, &mut made).is_none());
+        assert_eq!(full(&s), before);
+        // The session still rewrites, and the full data follows.
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        assert!(run.failed.is_none());
+        assert!(full(&s).iter().all(Option::is_some), "{:?}", full(&s));
     }
 
     #[test]

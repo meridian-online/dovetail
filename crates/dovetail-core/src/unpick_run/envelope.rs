@@ -1,5 +1,5 @@
 //! Envelopes: a table of one row holding one long list, map or struct of
-//! values, unwrapped into those elements as rows.
+//! records, unwrapped into those records as rows.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,14 +33,20 @@ pub(super) fn envelope_paths<'a>(
         if !(1..=ENVELOPE_MAX_ROWS).contains(&n) {
             continue;
         }
+        // Only records are rows: a list of plain values on one row (a model's
+        // weights, a set of tags) is a value of that row, kept as it would be
+        // on two rows.
         let held = |r: &NestedColumnEvidence| -> i64 {
             match r.shape {
-                Shape::ListScalar
-                | Shape::ListStruct
-                | Shape::ListMap
-                | Shape::ListJson
-                | Shape::Map => r.lengths.as_ref().map_or(0, |l| l.total_elements),
-                Shape::Struct if r.field_names_look_like_values => {
+                Shape::ListStruct | Shape::ListMap => {
+                    r.lengths.as_ref().map_or(0, |l| l.total_elements)
+                }
+                Shape::Map if holds_records(&r.duckdb_type) => {
+                    r.lengths.as_ref().map_or(0, |l| l.total_elements)
+                }
+                Shape::Struct
+                    if r.field_names_look_like_values && holds_records(&r.duckdb_type) =>
+                {
                     r.non_null_rows * r.fields.len() as i64
                 }
                 _ => 0,
@@ -69,6 +75,27 @@ pub(super) fn envelope_paths<'a>(
         }
     }
     out
+}
+
+/// Whether a map's values, or every field of a struct, are records: a struct
+/// or a list of structs.
+fn holds_records(duckdb_type: &str) -> bool {
+    fn record(t: &NestedType) -> bool {
+        match t {
+            NestedType::Struct(_) => true,
+            NestedType::List(e) | NestedType::Array(e, _) => {
+                matches!(e.as_ref(), NestedType::Struct(_))
+            }
+            _ => false,
+        }
+    }
+    match parse_type(duckdb_type) {
+        Ok(NestedType::Map(_, v)) => record(&v),
+        Ok(NestedType::Struct(fields)) => {
+            !fields.is_empty() && fields.iter().all(|(_, t)| record(t))
+        }
+        _ => false,
+    }
 }
 
 /// Escape a name for a template, quoted.
@@ -143,13 +170,23 @@ fn without(at: &mut Vec<String>, ty: &NestedType, target: &[String]) -> Option<S
     ))
 }
 
-/// The envelope at `row` of `table`: its SQL, its extraction, and whether it
-/// has a header. An error when its shape cannot be unwrapped.
+/// An unwrapped envelope: its SQL, its extraction, whether it has a header,
+/// and for a map or struct of lists, the query naming the keys whose list is
+/// NULL or empty, which give no row.
+pub(super) struct Unwrapped {
+    pub sql: Template,
+    pub x: Extraction,
+    pub header: bool,
+    pub empty_keys: Option<Template>,
+}
+
+/// The envelope at `row` of `table`. An error when its shape cannot be
+/// unwrapped.
 pub(super) fn envelope(
     table: &str,
     columns: &[(String, NestedType)],
     row: &NestedColumnEvidence,
-) -> Result<(Template, Extraction, bool), String> {
+) -> Result<Unwrapped, String> {
     let path: Vec<String> = row.column_path.split('.').map(str::to_string).collect();
     let ty = parse_type(&row.duckdb_type)?;
     let mut header = Vec::new();
@@ -206,6 +243,7 @@ pub(super) fn envelope(
     );
     let tail: Vec<String> = header_name.iter().map(|h| q(h)).collect();
     let last = path.last().map_or("", String::as_str);
+    let mut empty_keys = None;
     let text = match (key, value) {
         (None, _) => {
             let mut outer = spread(&el, value, &singular(last), &mut names);
@@ -226,6 +264,16 @@ pub(super) fn envelope(
             let mut outer = vec![q(&k)];
             outer.extend(spread(&it, item, VALUE_COLUMN, &mut names));
             outer.extend(tail);
+            let v = format!("{el}.{}", q(VALUE_COLUMN));
+            empty_keys = Some(Template {
+                text: format!(
+                    "SELECT CAST({el}.{} AS VARCHAR) FROM (SELECT unnest({entries}) AS {el} \
+                     FROM {{{{{table}}}}} AS {}) AS {} WHERE {v} IS NULL OR len({v}) = 0 ORDER BY 1",
+                    q(KEY_COLUMN),
+                    q("dovetail_parent"),
+                    q("dovetail_entries")
+                ),
+            });
             format!(
                 "SELECT {} FROM (SELECT {} FROM {from}) AS {} WHERE {it} IS NOT NULL",
                 outer.join(", "),
@@ -260,17 +308,40 @@ pub(super) fn envelope(
         source_column: None,
         filter: None,
     };
-    Ok((Template { text }, x, has_header))
+    Ok(Unwrapped {
+        sql: Template { text },
+        x,
+        header: has_header,
+        empty_keys,
+    })
 }
 
 /// The envelope's decision, then one keeping each other path of its table.
+/// `empty` are the keys whose list holds nothing, so give no row.
 pub(super) fn envelope_decisions(
     table: &str,
     row: &NestedColumnEvidence,
     x: Extraction,
     header: bool,
+    empty: &[String],
     evidence: &[NestedColumnEvidence],
 ) -> Vec<Decision> {
+    let mut sentences = Vec::new();
+    if !empty.is_empty() {
+        let shown: Vec<&str> = empty.iter().take(10).map(String::as_str).collect();
+        let more = match empty.len() - shown.len() {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        sentences.push(format!(
+            "{} {} of {} {} an empty or NULL list, so no row here: {}{more}",
+            empty.len(),
+            if empty.len() == 1 { "key" } else { "keys" },
+            row.column_path,
+            if empty.len() == 1 { "holds" } else { "hold" },
+            shown.join(", ")
+        ));
+    }
     let held = row
         .lengths
         .as_ref()
@@ -301,7 +372,10 @@ pub(super) fn envelope_decisions(
             } else {
                 format!("{table} holds nothing besides {path}")
             },
-        ],
+        ]
+        .into_iter()
+        .chain(sentences)
+        .collect(),
         guard: None,
     }];
     for r in evidence

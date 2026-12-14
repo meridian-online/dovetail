@@ -95,14 +95,18 @@ are surfaced for confirmation rather than emitted blind.
 
 A JSON, NDJSON, GeoJSON or Parquet file with a nested column or a wrapper is
 landed through DuckDB first: a bounded probe (at most 10,000 rows, nothing
-installed) reads it, unwraps a .json envelope's list into rows with the rest in
-a header struct, re-reads an exploded struct with map_inference_threshold = 1
+installed) reads it, unwraps a .json envelope's list of objects into rows with
+the rest in a header struct (a document holding two such lists lands as its one
+row, and says why), re-reads an exploded struct with map_inference_threshold = 1
 (which applies to the whole file), and reads a discriminated payload as JSON
 cast to VARIANT. The load itself infers over every row, so the table may hold
 columns the descriptor does not list, or a column of another type; the .sql
-header says so, and says when the probe had to skip rows it could not read. The report prints one line per step and note, and
-the emitted .sql names dovetail's and DuckDB's versions, each step and note. Flat files load as before. XML is held for confirmation: it needs
-DuckDB's community webbed extension, which no release pins.
+header says so, and says when the probe had to skip rows it could not read.
+The report prints one line per step and note, and the emitted .sql names
+dovetail's and DuckDB's versions, each step and note. Flat files load as
+before; one the probe cannot read gains one line saying so. XML is held for
+confirmation: it needs DuckDB's community webbed extension, which no release
+pins.
 
 ARGS:
     <paths...>                One or more input files (csv, tsv, parquet, ndjson,
@@ -202,9 +206,9 @@ OPTIONS:
 Warnings go to stderr, each line prefixed `dovetail relate: warning:`.
 ";
 
-/// Names a failure for `dovetail relate`'s unpicking to plant (`stop` or
-/// `fail`), so a test of the binary can see how it reports one. Read only by
-/// a debug build: a release build never looks at it.
+/// Names a failure for `dovetail relate`'s unpicking to plant (`stop`,
+/// `stop-later` or `fail`), so a test of the binary can see how it reports
+/// one. Read only by a debug build: a release build never looks at it.
 pub const UNPICK_FAULT_ENV: &str = "DOVETAIL_UNPICK_FAULT";
 
 /// The failure [`UNPICK_FAULT_ENV`] plants, in a debug build; a value that
@@ -214,11 +218,11 @@ fn planted_fault() -> Result<Option<dovetail_core::unpick_run::Fault>, String> {
     use dovetail_core::unpick_run::Fault;
     match std::env::var(UNPICK_FAULT_ENV) {
         Err(std::env::VarError::NotPresent) => Ok(None),
-        Ok(name) => Fault::parse(&name)
-            .map(Some)
-            .ok_or_else(|| format!("{UNPICK_FAULT_ENV} is {name:?}; it takes `stop` or `fail`")),
+        Ok(name) => Fault::parse(&name).map(Some).ok_or_else(|| {
+            format!("{UNPICK_FAULT_ENV} is {name:?}; it takes `stop`, `stop-later` or `fail`")
+        }),
         Err(e) => Err(format!(
-            "{UNPICK_FAULT_ENV}: {e}; it takes `stop` or `fail`"
+            "{UNPICK_FAULT_ENV}: {e}; it takes `stop`, `stop-later` or `fail`"
         )),
     }
 }

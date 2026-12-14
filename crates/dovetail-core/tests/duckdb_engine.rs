@@ -61,3 +61,23 @@ fn the_release_extension_reports_the_pinned_version() {
 
     assert_eq!(version, format!("finetype {}", pinned_finetype_version()));
 }
+
+/// A discovery session, as landing's probe, never installs or autoloads an
+/// extension.
+#[test]
+fn a_discovery_session_installs_and_autoloads_nothing() {
+    let s = dovetail_core::evidence::Session::from_sql(
+        "CREATE TABLE t AS SELECT 1 AS id;",
+        dovetail_core::finetype_ext::TypingRequest::Floor,
+    )
+    .unwrap();
+    for setting in ["autoinstall_known_extensions", "autoload_known_extensions"] {
+        let on: bool = s
+            .conn()
+            .query_row(&format!("SELECT current_setting('{setting}')"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(!on, "{setting} is on");
+    }
+}

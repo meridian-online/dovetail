@@ -203,6 +203,10 @@ pub struct KeyValue {
     pub max_duplicate_keys_per_row: i64,
     /// The share of distinct keys seen on more than one row.
     pub key_reuse: f64,
+    /// The element's other fields (named in [`KEY_VALUE_EXTRA_NAMES`]) that
+    /// hold a value in any measured element, in field order: a repack would
+    /// drop them.
+    pub populated_extras: Vec<String>,
 }
 
 /// A sibling scalar column whose value says whether the path is filled.
@@ -594,10 +598,12 @@ impl Measurer<'_> {
         let mut apart: BTreeMap<usize, Vec<String>> = BTreeMap::new();
         for (&(i, j), counts) in pairs.iter().zip(agreement) {
             // Chance is measured only where it can decide: an agreeing pair
-            // filled together on fewer rows than the minimum.
+            // filled together on two or more rows but fewer than the minimum,
+            // every row filling either filling both.
             let chance = if counts.agree()
-                && counts.cofilled > 0
+                && counts.cofilled >= 2
                 && counts.cofilled < PARALLEL_MIN_COFILLED_ROWS
+                && counts.cofilled == counts.either
             {
                 self.chance(table, &probes[i], &probes[j])?
             } else {
@@ -966,7 +972,12 @@ impl Measurer<'_> {
             }
         }
         if let Some((key, value)) = key_value_fields(fields) {
-            ev.key_value = Some(self.key_value(&key, &value)?);
+            let extras: Vec<&str> = fields
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .filter(|n| *n != key && *n != value)
+                .collect();
+            ev.key_value = Some(self.key_value(&key, &value, &extras)?);
         }
         Ok(())
     }
@@ -999,7 +1010,12 @@ impl Measurer<'_> {
         )
     }
 
-    fn key_value(&self, key: &str, value: &str) -> Result<KeyValue, EvidenceError> {
+    fn key_value(
+        &self,
+        key: &str,
+        value: &str,
+        extras: &[&str],
+    ) -> Result<KeyValue, EvidenceError> {
         let sql = format!(
             "WITH kv AS (SELECT r, struct_extract(e, {k}) AS k FROM {ELEMENTS}),
                   kept AS (SELECT r, k FROM kv WHERE k IS NOT NULL)
@@ -1013,12 +1029,31 @@ impl Measurer<'_> {
         let (distinct_keys, max_duplicate, reused): (i64, i64, i64) =
             self.conn
                 .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let mut populated_extras = Vec::new();
+        if !extras.is_empty() {
+            let counts: Vec<String> = extras
+                .iter()
+                .map(|f| format!("count(struct_extract(e, {}))", text_literal(f)))
+                .collect();
+            let filled: Vec<i64> = self.conn.query_row(
+                &format!("SELECT {} FROM {ELEMENTS}", counts.join(", ")),
+                [],
+                |r| (0..extras.len()).map(|i| r.get(i)).collect(),
+            )?;
+            populated_extras = extras
+                .iter()
+                .zip(filled)
+                .filter(|(_, n)| *n > 0)
+                .map(|(f, _)| f.to_string())
+                .collect();
+        }
         Ok(KeyValue {
             key_field: key.to_string(),
             value_field: value.to_string(),
             distinct_keys,
             max_duplicate_keys_per_row: max_duplicate,
             key_reuse: share(reused, distinct_keys),
+            populated_extras,
         })
     }
 

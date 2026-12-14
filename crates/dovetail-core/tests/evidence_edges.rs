@@ -509,3 +509,25 @@ fn a_parent_pointer_is_accepted_by_construction() {
     assert_eq!(edge.evidence.name_similarity, 0.0);
     assert_eq!(edge.verification.child_total, 301);
 }
+
+#[test]
+fn a_parent_pointer_to_a_key_that_repeats_is_graded_as_any_join() {
+    let mut e = related_sku(25, Some(Unpicked::Parent));
+    e.child = col("orders_line_items", "order_id");
+    e.parent = col("orders", "order_id");
+    e.name_similarity = 1.0;
+    e.parent_total = 26;
+    e.parent_duplicates = 1;
+    e.parent_full_total = 26;
+    let edge = edge_from_evidence(&e);
+    assert!(!edge.verification.parent_unique);
+    assert_ne!(edge.status, EdgeStatus::Accepted, "{}", edge.reason);
+    assert!(edge.confidence < 1.0, "{}", edge.confidence);
+    assert!(
+        edge.reason
+            .ends_with("; unpicked from orders, but its key order_id is not unique"),
+        "{}",
+        edge.reason
+    );
+    assert_eq!(edge.evidence.unpicked, Some(Unpicked::Parent));
+}

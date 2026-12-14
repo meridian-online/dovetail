@@ -179,28 +179,35 @@ pub(super) fn key_rank(table: &str, column: &str) -> u8 {
     }
 }
 
-/// Singular words of four letters or more that [`singular`]'s rules would
+/// Singular words of three letters or more that [`singular`]'s rules would
 /// strip: English and computing words whose final `s` (`-us`, `-os`, `-es`,
 /// `-ns`, `-ws`, `-as`) is part of the word. Kept small and general; the
-/// rules leave short words and `-is`, `-ss` and `-ous` endings alone without
-/// it.
+/// rules leave words of two letters and `-is`, `-ss` and `-ous` endings alone
+/// without it.
 pub const SINGULAR_WORDS: &[&str] = &[
-    "bonus", "cactus", "campus", "canvas", "census", "chaos", "corpus", "ethos", "focus", "genus",
-    "kudos", "lens", "macos", "news", "nexus", "radius", "series", "species", "status", "virus",
+    "bonus", "bus", "cactus", "campus", "canvas", "census", "chaos", "corpus", "ethos", "focus",
+    "gas", "genus", "ios", "kudos", "lens", "macos", "news", "nexus", "radius", "series",
+    "species", "status", "virus",
 ];
 
 /// A word's singular: `dependencies` → `dependency`, `addresses` → `address`,
 /// `formulae` → `formula`, `files` → `file`, `photos` → `photo`, `skus` →
-/// `sku`, `line_items` → `line_item`. The last `_`-separated word is left as
-/// it is when it has three letters or fewer (`os`, `gas`, `ids`), ends in
-/// `is` (`analysis`, `tennis`), `ss` (`address`) or `ous` (`various`), or is
-/// one of [`SINGULAR_WORDS`] (`status`, `macos`). The cost is plurals in
-/// `-is` (`taxis`, `apis`) keeping their `s` in names. Joins do not hang on
-/// this rule: [`is_real_pointer`] and the parent key's rank also compare a
-/// word with its `s` stripped.
+/// `sku`, `line_items` → `line_item`, `tag_ids` → `tag_id`. The last
+/// `_`-separated word is left as it is when it has two letters or fewer
+/// (`os`, `us`), ends in `is` (`analysis`, `tennis`), `ss` (`address`) or
+/// `ous` (`various`), or is one of [`SINGULAR_WORDS`] (`status`, `gas`,
+/// `macos`); the plural of one of those words loses its `es` (`statuses` →
+/// `status`). The cost is plurals in `-is` (`taxis`, `apis`) keeping their
+/// `s` in names. Joins do not hang on this rule: [`is_real_pointer`] and the
+/// parent key's rank also compare a word with its `s` stripped.
 pub fn singular(word: &str) -> String {
     let last = word.rsplit('_').next().unwrap_or(word).to_ascii_lowercase();
-    let kept = last.len() <= 3
+    if let Some(one) = last.strip_suffix("es") {
+        if SINGULAR_WORDS.contains(&one) {
+            return word[..word.len() - 2].to_string();
+        }
+    }
+    let kept = last.len() <= 2
         || SINGULAR_WORDS.contains(&last.as_str())
         || ["is", "ss", "ous"]
             .iter()
@@ -286,6 +293,16 @@ mod tests {
         assert_eq!(singular("related_skus"), "related_sku");
         assert_eq!(singular("address"), "address");
         assert_eq!(singular("data"), "data");
+        // A short plural loses its s; two letters and the listed singulars
+        // keep theirs.
+        assert_eq!(singular("ids"), "id");
+        assert_eq!(singular("tag_ids"), "tag_id");
+        assert_eq!(singular("os"), "os");
+        assert_eq!(singular("gas"), "gas");
+        // The plural of a listed singular loses its es.
+        assert_eq!(singular("statuses"), "status");
+        assert_eq!(singular("order_statuses"), "order_status");
+        assert_eq!(singular("buses"), "bus");
     }
 
     #[test]
@@ -415,8 +432,10 @@ mod tests {
 
     #[test]
     fn an_item_named_as_an_added_column_is_renamed() {
-        let pointers = vec!["customer_id".to_string()];
-        assert_eq!(item_column_for("customer_ids", &pointers), "customer_ids");
+        // The singular of order_keys is the pointer's name, so the items
+        // keep the list's own name.
+        let pointers = vec!["order_key".to_string()];
+        assert_eq!(item_column_for("order_keys", &pointers), "order_keys");
         assert_eq!(item_column_for("tags", &pointers), "tag");
         assert_eq!(item_column_for("positions", &[]), "positions");
         // No plural to fall back on: the item takes `_item`.
