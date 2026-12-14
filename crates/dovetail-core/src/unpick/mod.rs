@@ -240,8 +240,9 @@ pub struct Extraction {
     /// The child's name for each `parent_key` column, when it is not the one
     /// [`pointer_name`] gives: a table unpicking made keeps its key columns'
     /// own names (`order_id`, `position`), since they already say what they
-    /// point at. Empty for every table the proposer makes; see
-    /// [`Extraction::pointer_columns`].
+    /// point at. Set by [`propose_in`] for a child of a table unpicking made;
+    /// empty for a child of a table of the file, which points by
+    /// [`pointer_name`]. See [`Extraction::pointer_columns`].
     pub pointers: Vec<String>,
     /// Every column that points at a table's key, sorted by column: a list of
     /// keys' item column, a list of records' pointing fields, and every
@@ -892,7 +893,10 @@ fn score_record_list(s: &mut Scored, cx: &Context) {
     let key = match (unique, in_parent) {
         (Some(id), _) => vec![id.field.clone()],
         (None, Some(id)) => key_then(&cx.parent_key, &id.field),
-        (None, None) => key_then(&cx.parent_key, &cx.position),
+        (None, None) => {
+            added_sentence(s, "positions", POSITION, &cx.position);
+            key_then(&cx.parent_key, &cx.position)
+        }
     };
     let mut targets: Vec<Target> = pointers
         .iter()

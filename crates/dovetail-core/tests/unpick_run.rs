@@ -333,7 +333,11 @@ fn a_one_row_envelope_becomes_its_rows() {
     let d = decision(&run, "t", "results");
     assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
     assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
-    assert_eq!(decision(&run, "t", "meta").action, Action::KeepNested);
+    // The folded column is decided where it lives after the rewrite.
+    assert_eq!(
+        decision(&run, "t", "header.meta").action,
+        Action::KeepNested
+    );
     let conn = s.conn();
     assert_eq!(names(conn, &src("t")), ["id", "name", HEADER_COLUMN]);
     assert_eq!(count(conn, &format!("SELECT * FROM {}", src("t"))), 60);
@@ -343,6 +347,102 @@ fn a_one_row_envelope_becomes_its_rows() {
         "SELECT CAST(i AS INTEGER), 'n' || i, 60 FROM range(60) r(i)",
     );
     assert_eq!(src_tables(&s), ["t"]);
+}
+
+/// Each `(table, path)` decided once in `run`.
+fn assert_each_path_decided_once(run: &UnpickRun) {
+    let mut seen = BTreeSet::new();
+    for d in &run.decisions {
+        assert!(
+            seen.insert((d.table.clone(), d.column_path.clone())),
+            "{}.{} is decided twice: {:#?}",
+            d.table,
+            d.column_path,
+            run.decisions
+        );
+    }
+}
+
+/// An envelope whose elements have a field named as an outer column (`meta`)
+/// or as the envelope's own list (`items`): the folded outer column is
+/// decided where it lives after the rewrite, under the header, and the
+/// element's field where it lives, each once.
+#[test]
+fn an_element_field_named_as_an_outer_column_is_decided_apart() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE t AS SELECT {'total': 60, 'page': 1} AS meta,
+             list_transform(range(60), lambda i: {
+                 'id': i, 'meta': {'tag': 'a' || (i % 4), 'lang': 'en'}}) AS results;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert_each_path_decided_once(&run);
+    let d = decision(&run, "t", "results");
+    assert_eq!(d.extraction.as_ref().unwrap().kind, ExtractKind::Envelope);
+    let folded = decision(&run, "t", "header.meta");
+    assert!(
+        folded
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("folded into header")),
+        "{:?}",
+        folded.evidence
+    );
+    let element = decision(&run, "t", "meta");
+    assert!(
+        !element.evidence.iter().any(|e| e.contains("folded into")),
+        "{:?}",
+        element.evidence
+    );
+    assert_eq!(names(s.conn(), &src("t")), ["id", "meta", HEADER_COLUMN]);
+    assert_consistent(&s, &run);
+}
+
+#[test]
+fn an_element_field_named_as_the_envelopes_list_is_decided_apart() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE t AS SELECT 'v1' AS version,
+             list_transform(range(40), lambda i: {
+                 'id': i,
+                 'items': list_transform(range(1 + i % 3), lambda j: {
+                     'sku': 's' || j, 'qty': CAST(j AS INTEGER), 'note': 'n' || (i % 5)})})
+                 AS items;",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert_each_path_decided_once(&run);
+    let envelopes: Vec<&dovetail_core::unpick::Decision> = run
+        .decisions
+        .iter()
+        .filter(|d| {
+            d.extraction
+                .as_ref()
+                .is_some_and(|x| x.kind == ExtractKind::Envelope)
+        })
+        .collect();
+    assert_eq!(envelopes.len(), 1, "{:#?}", run.decisions);
+    assert_eq!(envelopes[0].table, "t");
+    assert_eq!(envelopes[0].column_path, "items");
+    // The element's own list takes another name in the unwrapped table, and
+    // is decided, and here extracted, under it.
+    let element = decision(&run, "t", "items_2");
+    assert_eq!(
+        element.action,
+        Action::ExtractTable,
+        "{:?}",
+        element.evidence
+    );
+    let x = element.extraction.as_ref().unwrap();
+    assert_eq!(x.paths, ["items_2"]);
+    let elements: i64 = (0..40).map(|i| 1 + i % 3).sum();
+    assert_eq!(
+        count(s.conn(), &format!("SELECT * FROM {}", src(&x.name))),
+        elements
+    );
+    assert_eq!(names(s.conn(), &src("t")), ["id", HEADER_COLUMN]);
+    assert_consistent(&s, &run);
 }
 
 #[test]
@@ -514,7 +614,14 @@ fn combined_siblings_inside_combined_siblings_name_their_lists_apart() {
     );
     assert!(
         d.evidence.iter().any(|e| e
-            .ends_with("kind_2 naming the list, since the table already adds a column named kind")),
+            .contains("kind_2 naming the list, since the table already adds a column named kind;")),
+        "{:?}",
+        d.evidence
+    );
+    assert!(
+        d.evidence.iter().any(|e| e.ends_with(
+            "its positions are named position_2, since the table already adds a column named position"
+        )),
         "{:?}",
         d.evidence
     );
@@ -693,12 +800,17 @@ fn anchorless_aligned_value_lists_zip_on_the_tables_key() {
 /// What every table unpicking made must hold after a rewrite, whatever its
 /// kind and round: each column its key, pointers and targets name is a
 /// column of the built table; no column is named twice in its key; a target
-/// is never one of its parent pointers; and the shape the session records
-/// names the same columns, its parent pointers at columns the parent has.
+/// is never one of its parent pointers nor its position column; and the
+/// shape the session records names the same columns, its parent pointers at
+/// columns the parent has.
 fn assert_consistent(s: &Session, run: &UnpickRun) {
     let lower = |v: &[String]| -> Vec<String> { v.iter().map(|c| c.to_lowercase()).collect() };
     for t in &run.derived {
         let Some(x) = &t.extraction else { continue };
+        // An envelope replaces its table and points at nothing.
+        if x.kind == ExtractKind::Envelope {
+            continue;
+        }
         let built = lower(&names(s.conn(), &src(&t.name)));
         let has = |c: &str| built.contains(&c.to_lowercase());
         let key = lower(&x.key);
@@ -726,6 +838,12 @@ fn assert_consistent(s: &Session, run: &UnpickRun) {
                     .iter()
                     .any(|p| p.eq_ignore_ascii_case(&target.column)),
                 "{}: target {} is a parent pointer",
+                t.name,
+                target.column
+            );
+            assert!(
+                !target.column.eq_ignore_ascii_case(&x.position_column()),
+                "{}: target {} is the position column",
                 t.name,
                 target.column
             );
@@ -898,6 +1016,68 @@ fn a_record_field_named_as_a_key_column_is_neither_key_nor_pointer() {
     }
 }
 
+/// Lines keyed `[order_id, position]` holding aligned lists, one of them
+/// named `position_2` and pointing at `positions`.
+const POSITION_2S: &str = "CREATE TABLE positions AS SELECT CAST(1000 + i * 10 AS INTEGER) AS position_id
+     FROM range(3) r(i);
+ CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+     list_transform(range(1 + i % 4), lambda j: {
+         'sku': 'sku' || ((i + j % 2) % 30), 'qty': CAST(j % 2 + 1 AS INTEGER),
+         'position_2': list_transform(range(1 + (i + j) % 3), lambda k: CAST(1000 + k * 10 AS INTEGER)),
+         'weights': list_transform(range(1 + (i + j) % 3), lambda k: k * 0.5)})
+         AS line_items
+ FROM range(60) r(i);";
+
+/// A zip under a key holding `position` keys by `position_2`, and says so; a
+/// list whose items would be named `position_2` takes another name, so its
+/// target names the column its items land in.
+#[test]
+fn a_zip_under_a_position_key_names_its_position_and_items_apart() {
+    let mut s = Session::from_sql(POSITION_2S, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "orders_line_items", "position_2");
+    assert_eq!(d.action, Action::ExtractTable, "{:#?}", run.decisions);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.kind, ExtractKind::ZippedArrays, "{:?}", d.evidence);
+    assert_eq!(
+        x.key,
+        ["order_id", "position", "position_2"],
+        "{:?}",
+        d.evidence
+    );
+    assert_eq!(
+        x.item_column.as_deref(),
+        Some("position_2_item"),
+        "{:?}",
+        d.evidence
+    );
+    assert_eq!(
+        x.targets
+            .iter()
+            .map(|t| (t.column.as_str(), t.table.as_str()))
+            .collect::<Vec<_>>(),
+        [("position_2_item", "positions")]
+    );
+    let built = names(s.conn(), &src(&x.name));
+    assert_eq!(
+        built,
+        [
+            "order_id",
+            "position",
+            "position_2",
+            "position_2_item",
+            "weight"
+        ]
+    );
+    assert!(
+        d.evidence.iter().any(|e| e
+            .contains("named position_2, since the table already adds a column named position")),
+        "{:?}",
+        d.evidence
+    );
+    assert_consistent(&s, &run);
+}
+
 /// The invariant over every shape the suite builds for the purpose, first
 /// round and second.
 #[test]
@@ -958,6 +1138,7 @@ fn every_made_table_names_only_columns_it_has() {
              list_transform(range(1 + i % 3), lambda j: 'text ' || j) AS answer_text
          FROM range(60) r(i);"
             .to_string(),
+        POSITION_2S.to_string(),
     ];
     for (n, sql) in builds.iter().enumerate() {
         let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();

@@ -231,6 +231,12 @@ pub(super) fn envelope(
     let key = keyed.then(|| names.take(KEY_COLUMN));
     let has_header = !header.is_empty();
     let header_name = has_header.then(|| names.take(HEADER_COLUMN));
+    // The envelope's decisions name the paths the table had before it was
+    // unwrapped; an element field takes another name than their first
+    // segment, so no column of the unwrapped table is decided twice.
+    if let Some(first) = path.first() {
+        names.take(first);
+    }
     let mut inner = vec![format!("unnest({entries}) AS {el}")];
     if let Some(h) = &header_name {
         inner.push(format!("struct_pack({}) AS {}", header.join(", "), q(h)));
@@ -316,8 +322,11 @@ pub(super) fn envelope(
     })
 }
 
-/// The envelope's decision, then one keeping each other path of its table.
-/// `empty` are the keys whose list holds nothing, so give no row.
+/// The envelope's decision, then one keeping each other path of its table:
+/// a path holding the envelope under its own path, a column folded into the
+/// header under `header.<path>`, where it lives after the rewrite. The
+/// element's own paths are decided in the next round, on the unwrapped
+/// table. `empty` are the keys whose list holds nothing, so give no row.
 pub(super) fn envelope_decisions(
     table: &str,
     row: &NestedColumnEvidence,
@@ -378,18 +387,28 @@ pub(super) fn envelope_decisions(
         .collect(),
         guard: None,
     }];
-    for r in evidence
-        .iter()
-        .filter(|r| r.table == table && &r.column_path != path)
-    {
-        let why = if path.starts_with(&format!("{}.", r.column_path)) {
-            format!("holds {path}, whose elements become {table}'s rows")
+    for r in evidence.iter().filter(|r| {
+        r.table == table
+            && &r.column_path != path
+            && !r.column_path.starts_with(&format!("{path}."))
+    }) {
+        // A column folded into the header is decided where it now lives.
+        let (why, column_path) = if path.starts_with(&format!("{}.", r.column_path)) {
+            (
+                format!("holds {path}, whose elements become {table}'s rows"),
+                r.column_path.clone(),
+            )
         } else {
-            format!("folded into {HEADER_COLUMN}, as the elements of {path} become {table}'s rows")
+            (
+                format!(
+                    "folded into {HEADER_COLUMN}, as the elements of {path} become {table}'s rows"
+                ),
+                format!("{HEADER_COLUMN}.{}", r.column_path),
+            )
         };
         out.push(Decision {
             table: table.to_string(),
-            column_path: r.column_path.clone(),
+            column_path,
             duckdb_type: r.duckdb_type.clone(),
             action: Action::KeepNested,
             extraction: None,

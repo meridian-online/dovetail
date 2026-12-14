@@ -238,6 +238,30 @@ fn file_db(dir: &Path, name: &str, sql: &str) -> PathBuf {
     path
 }
 
+/// An envelope whose elements have a field named as an outer column: the
+/// model keeps each once, the folded one under the header.
+#[test]
+fn an_envelope_keeps_a_folded_column_apart_from_an_element_field() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = file_db(
+        dir.path(),
+        "clash.duckdb",
+        "CREATE TABLE t AS SELECT {'total': 60, 'page': 1} AS meta,
+             list_transform(range(60), lambda i: {
+                 'id': i, 'meta': {'tag': 'a' || (i % 4), 'lang': 'en'}}) AS results;",
+    );
+    let (m, warnings) = run(&request(&db, Verified::Sample));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let kept: Vec<&str> = dataset(&m, "t")
+        .meta
+        .kept_nested
+        .iter()
+        .map(|k| k.column.as_str())
+        .collect();
+    assert_eq!(kept, ["header.meta", "meta"]);
+    validate(&write(&m));
+}
+
 #[test]
 fn every_dataset_source_runs_against_the_file() {
     let dir = tempfile::tempdir().unwrap();
@@ -439,6 +463,100 @@ fn an_explorers_extracted_dataset_is_used_and_carried() {
             .role_evidence
             .iter()
             .any(|e| e.contains("orders_tags")));
+    }
+}
+
+/// An explorer's dataset of `source`, extracted from `from`'s `path`, with
+/// these fields.
+fn explorer_of(name: &str, source: &str, from: &str, path: &str, fields: &[&str]) -> Dataset {
+    let mut d = orders_tags();
+    d.name = name.to_string();
+    d.source = source.to_string();
+    d.description = None;
+    d.fields = fields
+        .iter()
+        .map(|f| {
+            let mut field = orders_tags().fields[0].clone();
+            field.name = f.to_string();
+            field.expression = Expression::sql(*f);
+            field
+        })
+        .collect();
+    let x = d.meta.extracted_from.as_mut().unwrap();
+    x.dataset = from.to_string();
+    x.column_path = vec![path.to_string()];
+    d
+}
+
+/// An explorer's dataset reading a table unpicking made, or another of the
+/// explorer's, that sorts after it is made in both passes, and its joins are
+/// measured on the full data as on the sample.
+#[test]
+fn an_explorers_dataset_reading_one_that_sorts_after_it_is_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    // In the explorer's file, each reader before what it reads.
+    let base = base_with(
+        Vec::new(),
+        vec![
+            explorer_of(
+                "active_items",
+                "SELECT order_id, sku, qty FROM orders_line_items WHERE qty > 0",
+                "orders",
+                "line_items",
+                &["order_id", "sku", "qty"],
+            ),
+            explorer_of(
+                "active_tags",
+                "SELECT order_id, count(*) AS tag_count FROM orders_tags GROUP BY order_id",
+                "orders",
+                "tags",
+                &["order_id", "tag_count"],
+            ),
+            orders_tags(),
+        ],
+    );
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+    let (sample, warnings) = run(&ModelRequest {
+        base: Some(base_path.clone()),
+        ..request(&db, Verified::Sample)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+    let (full, warnings) = run(&ModelRequest {
+        base: Some(base_path),
+        verify: Some(proposal),
+        ..request(&db, Verified::Full)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    for m in [&sample, &full] {
+        for name in ["active_items", "active_tags"] {
+            let d = dataset(m, name);
+            assert!(
+                !d.meta
+                    .role_evidence
+                    .iter()
+                    .any(|e| e.starts_with("not checked")),
+                "{:?} {name}: {:?}",
+                m.meta.pass,
+                d.meta.role_evidence
+            );
+            let joins: Vec<_> = m
+                .relationships
+                .iter()
+                .filter(|r| r.from == name || r.to == name)
+                .collect();
+            assert!(!joins.is_empty(), "{:?}: no join on {name}", m.meta.pass);
+            for r in joins {
+                assert!(
+                    r.meta.warning.is_none(),
+                    "{:?} {}: {:?}",
+                    m.meta.pass,
+                    r.name,
+                    r.meta.warning
+                );
+            }
+        }
     }
 }
 

@@ -229,20 +229,25 @@ fn discover(
         }
         false => Default::default(),
     };
-    for d in base.map_or(&[][..], |b| b.datasets.as_slice()) {
-        if d.meta.decided_by == DecidedBy::Analyst && d.meta.extracted_from.is_some() {
-            match define_explorers(&mut session, tables, d) {
-                Ok(true) => warnings.push(format!(
-                    "the explorer's dataset {} reads rowid, so the sample pass reads it \
-                     on every row of the database",
-                    d.name
-                )),
-                Ok(false) => {}
-                Err(why) => warnings.push(format!(
-                    "the explorer's dataset {} is not measured: {why}",
-                    d.name
-                )),
-            }
+    let explorers: Vec<&Dataset> = base
+        .map_or(&[][..], |b| b.datasets.as_slice())
+        .iter()
+        .filter(|d| d.meta.decided_by == DecidedBy::Analyst && d.meta.extracted_from.is_some())
+        .collect();
+    // One of the explorer's datasets may read another, in any order.
+    let made = in_passes(&explorers, |d| define_explorers(&mut session, tables, d));
+    for (d, made) in explorers.iter().zip(made) {
+        match made {
+            Ok(true) => warnings.push(format!(
+                "the explorer's dataset {} reads rowid, so the sample pass reads it \
+                 on every row of the database",
+                d.name
+            )),
+            Ok(false) => {}
+            Err(why) => warnings.push(format!(
+                "the explorer's dataset {} is not measured: {why}",
+                d.name
+            )),
         }
     }
     let mut roles = run_session(&session)?;
@@ -257,6 +262,35 @@ fn discover(
         sample_rows: sample,
     };
     Ok(project(&roles, tables, &session, &req.name, &provenance)?)
+}
+
+/// `make` run on each of `items`, which may depend on one another in any
+/// order: each that fails is tried again after a pass that made another,
+/// until a pass makes none. Each item's last result, in `items`' order; an
+/// error is left only on one that never succeeds (its source is broken, or
+/// it reads itself through others).
+pub(super) fn in_passes<T, R>(
+    items: &[T],
+    mut make: impl FnMut(&T) -> Result<R, String>,
+) -> Vec<Result<R, String>> {
+    let mut out: Vec<Option<Result<R, String>>> = items.iter().map(|_| None).collect();
+    loop {
+        let mut progress = false;
+        for (i, item) in items.iter().enumerate() {
+            if matches!(out[i], Some(Ok(_))) {
+                continue;
+            }
+            let result = make(item);
+            progress |= result.is_ok();
+            out[i] = Some(result);
+        }
+        if !progress {
+            break;
+        }
+    }
+    out.into_iter()
+        .map(|r| r.expect("every item is tried at least once"))
+        .collect()
 }
 
 /// What one discovery pass runs over.
@@ -659,7 +693,44 @@ fn analyst_elements(model: &Model) -> BTreeMap<Identity, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::has_word;
+    use super::{has_word, in_passes};
+    use std::collections::BTreeSet;
+
+    /// Each item is made once what it reads is made, in any order; a cycle or
+    /// a read of nothing never is, and keeps its error.
+    #[test]
+    fn items_are_made_in_passes_and_a_cycle_is_refused() {
+        // (name, what it reads)
+        let items = [
+            ("reader", Some("middle")),
+            ("middle", Some("base")),
+            ("base", None),
+            ("one", Some("two")),
+            ("two", Some("one")),
+            ("broken", Some("nothing")),
+        ];
+        let mut made: BTreeSet<&str> = BTreeSet::new();
+        let mut tries = 0;
+        let out = in_passes(&items, |(name, reads)| {
+            tries += 1;
+            match reads {
+                Some(r) if !made.contains(r) => Err(format!("{r} does not exist")),
+                _ => {
+                    made.insert(name);
+                    Ok(*name)
+                }
+            }
+        });
+        let names: Vec<Result<&str, String>> = out;
+        assert_eq!(names[0], Ok("reader"));
+        assert_eq!(names[1], Ok("middle"));
+        assert_eq!(names[2], Ok("base"));
+        assert_eq!(names[3], Err("two does not exist".to_string()));
+        assert_eq!(names[4], Err("one does not exist".to_string()));
+        assert_eq!(names[5], Err("nothing does not exist".to_string()));
+        // Three passes make something, and a fourth makes nothing and stops.
+        assert_eq!(tries, 6 + 5 + 4 + 3);
+    }
 
     #[test]
     fn rowid_is_read_only_as_a_word_of_its_own() {

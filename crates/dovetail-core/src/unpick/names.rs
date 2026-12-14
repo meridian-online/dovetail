@@ -148,12 +148,14 @@ pub fn renamed_item(
 }
 
 /// The column the items of the scalar list at `path` land in: the singular
-/// of its last segment, renamed by [`renamed_item`] when it is [`POSITION`]
-/// (the list may zip) or a parent pointer.
+/// of its last segment, renamed by [`renamed_item`] when it is [`POSITION`],
+/// the position column under these `pointers` ([`position_name`]; the list
+/// may zip) or a parent pointer.
 pub fn item_column_for(path: &str, pointers: &[String]) -> String {
     let plural = path.rsplit('.').next().unwrap_or(path);
     let item = singular(plural);
-    renamed_item(&item, plural, &[POSITION], pointers).unwrap_or(item)
+    let position = position_name(pointers);
+    renamed_item(&item, plural, &[POSITION, &position], pointers).unwrap_or(item)
 }
 
 /// How much a key column of `table` is preferred as the parent key, lowest

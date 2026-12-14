@@ -15,7 +15,7 @@
 use std::collections::BTreeMap;
 
 use super::project::cardinality;
-use super::run::{bind, create_view, Binding};
+use super::run::{bind, create_view, in_passes, Binding};
 use super::{Dataset, DecidedBy, Grade, Model, Relationship, SimplifiedColumn, Verified};
 use crate::evidence::{
     self, edge_evidence_known, is_audit_name, ColumnEvidence, EdgeEvidence, EvidenceError, Pass,
@@ -107,10 +107,21 @@ struct Relation {
 
 /// Each dataset the session can read: a source table as the session holds it, and a
 /// combined dataset as a view over its `source`, created now, or why that view could not
-/// be made.
+/// be made. The explorer's datasets are made last, and may read one another and the
+/// tables unpicking made in any order: one is retried while another pass makes one
+/// ([`in_passes`]), so only one that never binds keeps its error.
 fn relations(proposal: &Model, session: &Session) -> BTreeMap<String, Result<Relation, String>> {
     let mut out = BTreeMap::new();
+    let explorers: Vec<&Dataset> = proposal
+        .datasets
+        .iter()
+        .filter(|d| d.meta.combination.is_none() && d.meta.decided_by != DecidedBy::Dovetail)
+        .filter(|d| from_source(d, session))
+        .collect();
     for d in &proposal.datasets {
+        if explorers.iter().any(|e| std::ptr::eq(*e, d)) {
+            continue;
+        }
         if let Some(c) = &d.meta.combination {
             let relation = combined_view(session, &d.name, &d.source, &c.parts).map(|sql| {
                 let mut dataset = evidence::Dataset::view(&d.name);
@@ -134,6 +145,14 @@ fn relations(proposal: &Model, session: &Session) -> BTreeMap<String, Result<Rel
                 }),
             );
         }
+    }
+    let made = in_passes(&explorers, |d| source_view(session, &d.name, &d.source));
+    for (d, made) in explorers.iter().zip(made) {
+        let relation = made.map(|sql| Relation {
+            sql,
+            dataset: evidence::Dataset::view(&d.name),
+        });
+        out.insert(d.name.clone(), relation);
     }
     out
 }

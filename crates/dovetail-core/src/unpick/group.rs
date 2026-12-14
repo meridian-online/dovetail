@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{
     added_column, group_word, key_then, last_segment, multiple, position_name, renamed_item,
     single, singular, ExtractKind, Extraction, Scored, Shape, Target, EXTRACT_PARALLEL, KEEP_GUARD,
-    SOURCE_COLUMN, TUPLE_MAX_LEN,
+    POSITION, SOURCE_COLUMN, TUPLE_MAX_LEN,
 };
 use crate::nested_evidence::NestedColumnEvidence;
 
@@ -186,12 +186,19 @@ fn grouped(
             .iter()
             .flat_map(|c| c.targets.iter().cloned())
             .collect();
+        let position = position_name(parent_key);
+        let mut sentence = format!("zipped with {list}: their lengths agree row for row");
+        if position != POSITION {
+            sentence.push_str(&format!(
+                "; its positions are named {position}, since the table already adds a column named {POSITION}"
+            ));
+        }
         (
-            key_then(parent_key, &position_name(parent_key)),
+            key_then(parent_key, &position),
             targets,
             item,
             None,
-            format!("zipped with {list}: their lengths agree row for row"),
+            sentence,
         )
     } else {
         // An item named as a column the table adds is renamed, as a lone
@@ -217,7 +224,8 @@ fn grouped(
             .filter(|t| !t.column.eq_ignore_ascii_case(&source))
             .collect();
         let mut key = key_then(parent_key, &source);
-        key.push(item.clone().unwrap_or_else(|| position_name(parent_key)));
+        let position = position_name(parent_key);
+        key.push(item.clone().unwrap_or_else(|| position.clone()));
         let mut sentence =
             format!("combined with {list}: one element type and target, {source} naming the list");
         if source != SOURCE_COLUMN {
@@ -228,6 +236,11 @@ fn grouped(
         if let (Some(i), true) = (&item, renamed.is_some()) {
             sentence.push_str(&format!(
                 "; its items are named {i}, since the table already adds a column named {word}"
+            ));
+        }
+        if item.is_none() && position != POSITION {
+            sentence.push_str(&format!(
+                "; its positions are named {position}, since the table already adds a column named {POSITION}"
             ));
         }
         (key, targets, item, Some(source), sentence)

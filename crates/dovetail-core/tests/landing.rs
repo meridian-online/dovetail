@@ -1111,6 +1111,99 @@ fn a_crowded_document_is_no_envelope_to_either_stage() {
     }
 }
 
+/// A landed envelope whose elements have a field named as an outer column or
+/// as the list itself relates with each path decided once: landing has put
+/// the outer column under the header, so the two live apart.
+#[test]
+fn a_landed_envelope_whose_elements_reuse_an_outer_name_relates() {
+    use dovetail_core::evidence::Session;
+    use dovetail_core::finetype_ext::TypingRequest;
+    use dovetail_core::unpick_run::{apply, UnpickOptions};
+    use std::collections::BTreeSet;
+    let dir = tempfile::tempdir().unwrap();
+    let meta: Vec<String> = (0..60)
+        .map(|i| format!(r#"{{"id":{i},"meta":{{"tag":"a{}","lang":"en"}}}}"#, i % 4))
+        .collect();
+    let items: Vec<String> = (0..40)
+        .map(|i| {
+            let inner: Vec<String> = (0..1 + i % 3)
+                .map(|j| format!(r#"{{"sku":"s{j}","qty":{j},"note":"n{}"}}"#, i % 5))
+                .collect();
+            format!(r#"{{"id":{i},"items":[{}]}}"#, inner.join(","))
+        })
+        .collect();
+    for (name, text, expected) in [
+        (
+            "meta.json",
+            format!(
+                r#"{{"meta":{{"total":60}},"results":[{}]}}"#,
+                meta.join(",")
+            ),
+            vec!["id", "meta", "header"],
+        ),
+        (
+            "items.json",
+            format!(r#"{{"version":"v1","items":[{}]}}"#, items.join(",")),
+            vec!["id", "items", "header"],
+        ),
+    ] {
+        let path = write(&dir, name, &text);
+        let landing = landed(&path, "t");
+        let conn = run(&landing);
+        assert_eq!(names(&columns(&conn, "t")), expected, "{}", landing.sql);
+        let mut s = Session::from_sql(&landing.sql, TypingRequest::Floor)
+            .unwrap_or_else(|e| panic!("{e}\n{}", landing.sql));
+        let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+        let mut seen = BTreeSet::new();
+        for d in &run.decisions {
+            assert!(
+                seen.insert((d.table.clone(), d.column_path.clone())),
+                "{name}: {}.{} decided twice: {:#?}",
+                d.table,
+                d.column_path,
+                run.decisions
+            );
+        }
+        assert!(
+            run.decisions
+                .iter()
+                .any(|d| d.table == "t" && d.column_path == expected[1]),
+            "{name}: {:#?}",
+            run.decisions
+        );
+    }
+}
+
+/// An element field named `Header` is the added `header` to DuckDB, whose
+/// column names ignore case, so the header takes the next name.
+#[test]
+fn an_element_field_named_header_in_any_case_moves_the_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let rows: Vec<String> = (0..40)
+        .map(|i| format!(r#"{{"id":{i},"Header":"h{i}"}}"#))
+        .collect();
+    let path = write(
+        &dir,
+        "header.json",
+        &format!(r#"{{"version":"v1","results":[{}]}}"#, rows.join(",")),
+    );
+    let landing = landed(&path, "t");
+    let conn = run(&landing);
+    assert_eq!(
+        names(&columns(&conn, "t")),
+        ["id", "Header", "header_2"],
+        "{}",
+        landing.sql
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM t WHERE header_2.version = 'v1'"
+        ),
+        40
+    );
+}
+
 /// A flat file the strict probe trips on, whose shape grows just past the
 /// probed rows or which holds a malformed line, is still flat to the lenient
 /// probe: survey reports it exactly as the detector does, with no landing line.

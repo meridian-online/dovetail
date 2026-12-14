@@ -737,9 +737,11 @@ impl Probe {
         }
 
         let element_fields = element_fields(columns, &path);
+        // DuckDB's column names ignore case, so a field `Header` is taken.
+        let taken = |name: &str| element_fields.iter().any(|f| f.eq_ignore_ascii_case(name));
         let mut header_name = "header".to_string();
         let mut k = 2;
-        while element_fields.contains(&header_name) {
+        while taken(&header_name) {
             header_name = format!("header_{k}");
             k += 1;
         }
