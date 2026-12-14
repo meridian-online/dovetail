@@ -675,3 +675,32 @@ fn table_keys_are_filled_and_distinct_scalars() {
     assert!(!named.contains(&"orders.customer_id".to_string()));
     assert!(!named.iter().any(|n| n == "orders.line_items"));
 }
+
+/// A field filled on only some elements is no inner id, however distinct
+/// its few values: a key must be on every element. A field filled on every
+/// element and unique is one.
+#[test]
+fn a_sparse_field_is_no_inner_id() {
+    let rows = run(
+        "CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+             list_transform(range(3), lambda j: {
+                 'note': CASE WHEN j = 0 AND i % 4 = 0 THEN 'note ' || i END,
+                 'id': CAST(i * 10 + j AS INTEGER),
+                 'qty': CAST(j + 1 AS INTEGER)}) AS lines
+         FROM range(40) r(i);",
+    );
+    let lines = &by_path(&rows)["orders.lines"];
+    assert!(
+        !lines.inner_ids.iter().any(|i| i.field == "note"),
+        "{:#?}",
+        lines.inner_ids
+    );
+    assert!(
+        lines
+            .inner_ids
+            .iter()
+            .any(|i| i.field == "id" && i.unique_overall && i.unique_in_parent),
+        "{:#?}",
+        lines.inner_ids
+    );
+}

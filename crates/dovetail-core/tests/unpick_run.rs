@@ -414,6 +414,231 @@ fn a_key_repeated_beyond_the_element_sample_keeps_the_list() {
     assert_eq!(names(s.conn(), &src("items")), ["item_id", "attributes"]);
 }
 
+/// A list of records keys its table by the field filled on every element and
+/// unique, not by an earlier field whose few values are distinct.
+#[test]
+fn a_sparse_distinct_field_does_not_key_a_table() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+             list_transform(range(3), lambda j: {
+                 'note': CASE WHEN j = 0 AND i % 4 = 0 THEN 'note ' || i END,
+                 'id': CAST(i * 10 + j AS INTEGER),
+                 'qty': CAST(j + 1 AS INTEGER)}) AS lines
+         FROM range(40) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "orders", "lines");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.key, ["id"], "{:?}", d.evidence);
+}
+
+/// A map of maps, `{region: {product: record}}`: the inner map, found in the
+/// second round inside the first round's table, is made with an item column
+/// of its own beside the parent's key, and its SQL, key and name agree.
+#[test]
+fn a_map_of_maps_extracts_both_levels() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE stores AS SELECT CAST(i AS INTEGER) AS store_id,
+             CAST(map_from_entries(list_transform(range(6), lambda r: {
+                 'key': 'region_' || ((i + r) % 9),
+                 'value': map_from_entries(list_transform(range(4), lambda p: {
+                     'key': 'product_' || ((i * 3 + r + p) % 17),
+                     'value': {'units': CAST(i + r + p AS INTEGER),
+                               'revenue': CAST((i + r + p) * 2.5 AS DOUBLE),
+                               'returned': CAST((i + p) % 3 AS INTEGER)}}))}))
+              AS MAP(VARCHAR, MAP(VARCHAR, STRUCT(units INTEGER, revenue DOUBLE, returned INTEGER))))
+              AS sales
+         FROM range(60) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "stores_sales", "value");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.key, ["store_id", "key", "key_2"]);
+    assert_eq!(x.item_column.as_deref(), Some("key_2"));
+    let conn = s.conn();
+    let table = src("stores_sales_value");
+    assert_eq!(
+        names(conn, &table),
+        ["store_id", "key", "key_2", "units", "revenue", "returned"]
+    );
+    assert_eq!(count(conn, &format!("SELECT * FROM {table}")), 60 * 6 * 4);
+    assert_eq!(
+        count(
+            conn,
+            &format!("SELECT DISTINCT store_id, key, key_2 FROM {table}")
+        ),
+        60 * 6 * 4
+    );
+}
+
+/// Combined siblings inside combined siblings: both tables name their source
+/// list, and the inner one's column takes a name of its own beside the
+/// outer one's `kind`.
+#[test]
+fn combined_siblings_inside_combined_siblings_name_their_lists_apart() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE packages AS SELECT CAST(i AS INTEGER) AS package_id,
+             list_transform(range(1 + i % 3), lambda j: {
+                 'name': 'b' || i || '_' || j, 'version': 'v' || j, 'size': CAST(j AS INTEGER),
+                 'pre_steps': list_transform(range(1 + j % 2), lambda k: {
+                     'cmd': 'c' || k, 'args': 'a' || k, 'timeout': CAST(k AS INTEGER)}),
+                 'post_steps': list_transform(range(2), lambda k: {
+                     'cmd': 'p' || k, 'args': 'q' || k, 'timeout': CAST(k + 1 AS INTEGER)})})
+                 AS build_dependencies,
+             list_transform(range(1 + (i + 1) % 3), lambda j: {
+                 'name': 'r' || i || '_' || j, 'version': 'w' || j, 'size': CAST(j + 2 AS INTEGER),
+                 'pre_steps': list_transform(range(1 + j % 2), lambda k: {
+                     'cmd': 'd' || k, 'args': 'e' || k, 'timeout': CAST(k AS INTEGER)}),
+                 'post_steps': list_transform(range(2), lambda k: {
+                     'cmd': 'f' || k, 'args': 'g' || k, 'timeout': CAST(k + 3 AS INTEGER)})})
+                 AS runtime_dependencies
+         FROM range(60) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "packages_dependency", "pre_steps");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.kind, ExtractKind::CombinedSiblings);
+    assert_eq!(x.source_column.as_deref(), Some("kind_2"));
+    assert_eq!(
+        x.key,
+        ["package_id", "kind", "position", "kind_2", "position_2"]
+    );
+    assert!(
+        d.evidence
+            .iter()
+            .any(|e| e == "kind is named kind_2 here, since the parent's key has a column kind"),
+        "{:?}",
+        d.evidence
+    );
+    let conn = s.conn();
+    let table = src("packages_dependency_step");
+    assert_eq!(
+        names(conn, &table),
+        [
+            "package_id",
+            "kind",
+            "position",
+            "kind_2",
+            "position_2",
+            "cmd",
+            "args",
+            "timeout"
+        ]
+    );
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT DISTINCT kind_2 FROM {table} WHERE kind_2 IN ('pre_steps', 'post_steps')"
+            )
+        ),
+        2
+    );
+}
+
+/// A list of keys inside a table unpicking made, whose item column would be
+/// one of that table's key columns: the item takes a name of its own, and
+/// its key and target name it.
+#[test]
+fn a_list_of_keys_named_as_its_parents_key_column_is_renamed() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE kinds AS SELECT 'k' || i AS kind, 'label ' || i AS label FROM range(12) r(i);
+         CREATE TABLE packages AS SELECT CAST(i AS INTEGER) AS package_id,
+             list_transform(range(1 + i % 3), lambda j: {
+                 'name': 'b' || i || '_' || j, 'version': 'v' || j, 'size': CAST(j AS INTEGER),
+                 'kinds': list_transform(range(1 + (i + j) % 3), lambda k: 'k' || ((i + j + k) % 12))})
+                 AS build_dependencies,
+             list_transform(range(1 + (i + 1) % 3), lambda j: {
+                 'name': 'r' || i || '_' || j, 'version': 'w' || j, 'size': CAST(j + 2 AS INTEGER),
+                 'kinds': list_transform(range(1 + j % 2), lambda k: 'k' || ((i + k) % 12))})
+                 AS runtime_dependencies
+         FROM range(60) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "packages_dependency", "kinds");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.item_column.as_deref(), Some("kind_2"), "{:?}", d.evidence);
+    assert!(x.key.contains(&"kind_2".to_string()), "{:?}", x.key);
+    assert!(
+        x.targets
+            .iter()
+            .all(|t| t.column == "kind_2" && t.table == "kinds"),
+        "{:?}",
+        x.targets
+    );
+    let conn = s.conn();
+    let table = src(&x.name);
+    assert!(names(conn, &table).contains(&"kind_2".to_string()));
+    assert_eq!(
+        count(
+            conn,
+            &format!(
+                "SELECT * FROM {table} t JOIN {} k ON t.kind_2 = k.kind",
+                src("kinds")
+            )
+        ),
+        count(conn, &format!("SELECT * FROM {table}"))
+    );
+}
+
+/// A `JSON[]` list of keys zipped with a sibling lands its keys as text, as
+/// a list of keys alone does, so the pointer is measured and found.
+#[test]
+fn a_zipped_json_list_of_keys_lands_as_text_and_joins() {
+    let mut s = Session::from_sql(
+        "CREATE TABLE products AS SELECT 'sku' || i AS sku, 'p' || i AS title FROM range(30) r(i);
+         CREATE TABLE orders AS SELECT CAST(i AS INTEGER) AS order_id,
+             list_transform(range(1 + i % 4), lambda j: to_json('sku' || ((i + j) % 30))) AS skus,
+             list_transform(range(1 + i % 4), lambda j: CAST(j + 1 AS INTEGER)) AS quantities
+         FROM range(60) r(i);",
+        TypingRequest::Floor,
+    )
+    .unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    let d = decision(&run, "orders", "skus");
+    assert_eq!(d.action, Action::ExtractTable, "{:?}", d.evidence);
+    let x = d.extraction.as_ref().unwrap();
+    assert_eq!(x.kind, ExtractKind::ZippedArrays, "{:?}", d.evidence);
+    let target = x
+        .targets
+        .iter()
+        .find(|t| t.table == "products")
+        .unwrap_or_else(|| panic!("{:?}", x.targets));
+    let conn = s.conn();
+    let types: std::collections::BTreeMap<String, String> =
+        described(conn, &src(&x.name)).into_iter().collect();
+    assert_eq!(types[&target.column], "VARCHAR", "{types:?}");
+    let model = run_session(&s).unwrap();
+    let edge = model
+        .edges
+        .iter()
+        .find(|e| {
+            e.child.table == x.name
+                && e.child.column == target.column
+                && e.parent.table == "products"
+                && e.parent.column == "sku"
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "{}.{} -> products.sku was not measured",
+                x.name, target.column
+            )
+        });
+    assert_eq!(edge.status, EdgeStatus::Accepted, "{}", edge.reason);
+}
+
 /// A field beyond the key and the value filled only past the element sample
 /// is found on every row before the repack is written, and keeps the list.
 #[test]

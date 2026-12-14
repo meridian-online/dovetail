@@ -24,8 +24,8 @@ use crate::nested_evidence::{KEY_VALUE_EXTRA_NAMES, KEY_VALUE_KEY_NAMES, KEY_VAL
 use crate::nested_type::{path_text, NestedType};
 use crate::relate::quote;
 use crate::unpick::{
-    item_column_for, singular, Action, Decision, ExtractKind, Extraction, SimplifyKind, KEY_COLUMN,
-    PARENT_ROW, SOURCE_COLUMN,
+    item_column_for, singular, Action, Decision, ExtractKind, Extraction, SimplifyKind, Target,
+    KEY_COLUMN, PARENT_ROW, SOURCE_COLUMN,
 };
 
 /// The column a map's or a struct's values land in when they are not a
@@ -451,7 +451,7 @@ pub fn extraction_sql(
                 .iter()
                 .map(|p| Ok((p.as_str(), ty(p)?)))
                 .collect::<Result<Vec<_>, String>>()?;
-            zipped(&child, &typed)?
+            zipped(&child, &typed, &e.targets)?
         }
         ExtractKind::CombinedSiblings => {
             let source = e.source_column.as_deref().unwrap_or(SOURCE_COLUMN);
@@ -521,16 +521,7 @@ fn list_of_keys(
     let mut names = child.names();
     let (mut inner, mut outer) = child.lead(tag, &mut names)?;
     let item = q(&names.take(item)?);
-    let list = expr(&parts(path));
-    let values = if *element == NestedType::Json {
-        let x = q(LAMBDA_X);
-        format!(
-            "list_transform({list}, lambda {x}: CASE WHEN json_type({x}) = 'VARCHAR' \
-             THEN json_extract_string({x}, '$') ELSE json_keys({x})[1] END)"
-        )
-    } else {
-        list
-    };
+    let values = key_values(&expr(&parts(path)), element);
     inner.push(format!("unnest({values}) AS {item}"));
     outer.push(item.clone());
     Ok(format!(
@@ -540,6 +531,20 @@ fn list_of_keys(
         child.from()?,
         q(ROWS_ALIAS)
     ))
+}
+
+/// A list of keys as the values its items land as: a `JSON` key's text (a
+/// string's own text, an object's first key), any other element as it is.
+fn key_values(list: &str, element: &NestedType) -> String {
+    if *element == NestedType::Json {
+        let x = q(LAMBDA_X);
+        format!(
+            "list_transform({list}, lambda {x}: CASE WHEN json_type({x}) = 'VARCHAR' \
+             THEN json_extract_string({x}, '$') ELSE json_keys({x})[1] END)"
+        )
+    } else {
+        list.to_string()
+    }
 }
 
 /// The pointer, the element's 1-based position, a subtype's discriminator,
@@ -661,7 +666,11 @@ fn unpivoted(
 /// the row, the shorter padded with NULL. A scalar list lands in the column
 /// the proposer names its items ([`item_column_for`]); a list of structs
 /// spreads.
-fn zipped(child: &Child, lists: &[(&str, &NestedType)]) -> Result<String, String> {
+fn zipped(
+    child: &Child,
+    lists: &[(&str, &NestedType)],
+    targets: &[Target],
+) -> Result<String, String> {
     let mut names = child.names();
     let position = q(&names.generate(&child.position)?);
     let pointers: Vec<String> = child.pointers.iter().map(|(_, n)| n.clone()).collect();
@@ -679,13 +688,17 @@ fn zipped(child: &Child, lists: &[(&str, &NestedType)]) -> Result<String, String
     for (i, (path, ty)) in lists.iter().enumerate() {
         let element = element_of(path, ty)?;
         let held = q(&format!("{ELEMENT}_{}", i + 1));
-        inner.push(format!("unnest({}) AS {held}", expr(&parts(path))));
-        outer.extend(spread(
-            &held,
-            element,
-            &item_column_for(path, &pointers),
-            &mut names,
-        )?);
+        let item = item_column_for(path, &pointers);
+        // A list of keys (its item column points) lands its keys as a list
+        // of keys alone does: a `JSON` key as text. Other lists land whole.
+        let list = expr(&parts(path));
+        let values = if targets.iter().any(|t| t.column.eq_ignore_ascii_case(&item)) {
+            key_values(&list, element)
+        } else {
+            list
+        };
+        inner.push(format!("unnest({values}) AS {held}"));
+        outer.extend(spread(&held, element, &item, &mut names)?);
     }
     Ok(format!(
         "SELECT {} FROM (SELECT {} FROM {}) AS {}",

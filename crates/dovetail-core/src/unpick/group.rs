@@ -228,13 +228,19 @@ fn grouped(members: &[&Scored], kind: ExtractKind, parent_key: &[String]) -> (Ex
             sentence,
         )
     };
+    // A list riding in a zip has lost its scored candidate, and with it the
+    // parent's key, so the key comes from a member that kept it.
+    let source_key = candidates
+        .iter()
+        .find(|c| c.kind != ExtractKind::ZippedArrays)
+        .map_or_else(|| first.parent_key.clone(), |c| c.parent_key.clone());
     let x = Extraction {
         name: format!("{}_{word}", first.parent),
         kind,
         parent: first.parent.clone(),
         paths,
         key,
-        parent_key: first.parent_key.clone(),
+        parent_key: source_key,
         pointers: Vec::new(),
         targets: targets.into_iter().collect(),
         item_column,

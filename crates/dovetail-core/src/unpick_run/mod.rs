@@ -38,7 +38,8 @@ use crate::nested_key::KeptAs;
 use crate::nested_type::{parse_type, NestedType};
 use crate::relate::{quote, ColumnRef};
 use crate::unpick::{
-    propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW, POSITION,
+    item_column_for, propose, Action, Decision, ExtractKind, Extraction, SimplifyKind, PARENT_ROW,
+    POSITION, SOURCE_COLUMN,
 };
 use crate::unpick_sql::{
     extraction_sql, numbered_sql, parent_sql, repack_duplicates_sql, repack_extras_sql,
@@ -530,9 +531,17 @@ fn plan_round_with(
             .extraction
             .clone()
             .expect("grouped by its extraction");
+        let mut renamed = Vec::new();
         if let Some(key) = made.keys.get(&x.parent).filter(|k| k.len() > 1) {
             if x.parent_key.is_empty() {
-                point_at_made_key(&mut x, key);
+                renamed = point_at_made_key(&mut x, key);
+            }
+        }
+        for &j in &ids {
+            for (from, to) in &renamed {
+                decisions[j].evidence.push(format!(
+                    "{from} is named {to} here, since the parent's key has a column {from}"
+                ));
             }
         }
         x.name = free_name(&wanted, &taken);
@@ -1021,11 +1030,67 @@ fn shape(x: &Extraction, built: &BTreeSet<String>) -> DerivedShape {
 
 /// Point `x`, whose parent unpicking made with the checked key `key` of
 /// several columns, at that key: each column keeps its own name, and the
-/// element's place takes the next free name.
-fn point_at_made_key(x: &mut Extraction, key: &[String]) {
+/// element's place takes the next free name, as does any column `x` adds
+/// that would share a key column's name. Returns each such rename.
+fn point_at_made_key(x: &mut Extraction, key: &[String]) -> Vec<(String, String)> {
+    let before = x.pointer_columns();
     x.parent_key = key.to_vec();
     x.pointers = key.to_vec();
     let position = x.position_column();
+    // A column the table adds or an item column, named against the old
+    // pointers, may now be a pointer's name (a map's `key` in a table keyed
+    // by `key`). Rename it once here, so the key, the targets, the item
+    // column and the SQL all name the column the table really has.
+    let taken = |name: &str| {
+        key.iter().any(|k| k.eq_ignore_ascii_case(name)) || position.eq_ignore_ascii_case(name)
+    };
+    let free = |wanted: &str| -> String {
+        (2..)
+            .map(|n| format!("{wanted}_{n}"))
+            .find(|n| !taken(n))
+            .expect("an unbounded range holds a free name")
+    };
+    let mut renames: Vec<(String, String)> = Vec::new();
+    if let Some(item) = x.item_column.clone().filter(|i| taken(i)) {
+        let to = free(&item);
+        x.item_column = Some(to.clone());
+        renames.push((item, to));
+    }
+    if x.kind == ExtractKind::CombinedSiblings {
+        let source = x
+            .source_column
+            .clone()
+            .unwrap_or_else(|| SOURCE_COLUMN.to_string());
+        if taken(&source) {
+            let to = free(&source);
+            x.source_column = Some(to.clone());
+            renames.push((source, to));
+        }
+    }
+    if x.kind == ExtractKind::ZippedArrays {
+        for path in &x.paths {
+            let (old, new) = (
+                item_column_for(path, &before),
+                item_column_for(path, &x.pointer_columns()),
+            );
+            if old != new {
+                renames.push((old, new));
+            }
+        }
+    }
+    for (from, to) in &renames {
+        for t in &mut x.targets {
+            if t.column.eq_ignore_ascii_case(from) {
+                t.column = to.clone();
+            }
+        }
+    }
+    let renamed = |c: &String| -> String {
+        renames
+            .iter()
+            .find(|(from, _)| from.eq_ignore_ascii_case(c))
+            .map_or_else(|| c.clone(), |(_, to)| to.clone())
+    };
     x.key = x
         .key
         .iter()
@@ -1035,10 +1100,11 @@ fn point_at_made_key(x: &mut Extraction, key: &[String]) {
             } else if c == POSITION {
                 vec![position.clone()]
             } else {
-                vec![c.clone()]
+                vec![renamed(c)]
             }
         })
         .collect();
+    renames
 }
 
 /// `wanted`, or the first of `wanted_2`, `wanted_3` and so on that `taken`

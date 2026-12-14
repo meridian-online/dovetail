@@ -191,6 +191,57 @@ fn a_geojson_feature_collection_lands_the_same_under_either_name() {
     }
 }
 
+/// survey types a feature collection's columns the same whatever the file is
+/// named: the features, not the `.json` file's outer wrapper, give the
+/// structure and the detector's sample.
+#[test]
+fn a_geojson_feature_collection_surveys_the_same_under_either_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let as_json = dir.path().join("places.json");
+    std::fs::copy(nested("places.geojson"), &as_json).unwrap();
+    let fields = |path: &Path| {
+        let report = survey_file(
+            path,
+            &ShapeHeuristicDetector::new(),
+            DuplicatePolicy::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        let Outcome::Emitted { descriptor, .. } = &report.outcome else {
+            panic!("{} was not emitted", path.display());
+        };
+        let json = serde_json::to_value(descriptor).unwrap();
+        (
+            json["resources"][0]["schema"]["fields"].clone(),
+            report.detection.structure,
+        )
+    };
+    let (json_fields, json_structure) = fields(&as_json);
+    let (geo_fields, geo_structure) = fields(&nested("places.geojson"));
+    assert_eq!(json_fields, geo_fields);
+    assert_eq!(json_structure, geo_structure);
+
+    // A wrapper key named as a feature column (`id`) does not lend the
+    // column its type.
+    let features: Vec<String> = (1..=5)
+        .map(|i| {
+            format!(
+                r#"{{"type":"Feature","id":{i},"properties":{{"name":"p{i}"}},"geometry":{{"type":"Point","coordinates":[151.{i},-33.{i}]}}}}"#
+            )
+        })
+        .collect();
+    let text = format!(
+        r#"{{"type":"FeatureCollection","id":"collection-2026-12","features":[{}]}}"#,
+        features.join(",")
+    );
+    let (as_json, as_geojson) = (
+        write(&dir, "ids.json", &text),
+        write(&dir, "ids.geojson", &text),
+    );
+    assert_eq!(fields(&as_json), fields(&as_geojson));
+}
+
 #[test]
 fn nested_parquet_keeps_its_types() {
     let landing = landed(&nested("nested.parquet"), "nested");

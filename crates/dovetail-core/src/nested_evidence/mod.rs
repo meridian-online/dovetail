@@ -188,7 +188,9 @@ pub struct KeyOverlap {
 #[derive(Debug, Clone, PartialEq)]
 pub struct InnerId {
     pub field: String,
+    /// Filled on every element and distinct across all of them.
     pub unique_overall: bool,
+    /// Filled on every element and distinct within each row's list.
     pub unique_in_parent: bool,
     /// The table key its values overlap best, when any value matches.
     pub points_at: Option<KeyOverlap>,
@@ -988,16 +990,18 @@ impl Measurer<'_> {
         let v = format!("struct_extract(e, {})", text_literal(field));
         let sql = format!(
             "WITH f AS (SELECT r, {v} AS v FROM {ELEMENTS})
-             SELECT count(v), count(DISTINCT v),
+             SELECT count(*), count(v), count(DISTINCT v),
                     (SELECT coalesce(bool_and(n = d), false) FROM
-                        (SELECT count(v) AS n, count(DISTINCT v) AS d FROM f
-                         GROUP BY r HAVING count(v) > 0))
+                        (SELECT count(*) AS n, count(DISTINCT v) AS d FROM f GROUP BY r))
              FROM f"
         );
-        let (filled, distinct, in_parent): (i64, i64, bool) =
-            self.conn
-                .query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-        let unique_overall = filled > 0 && filled == distinct;
+        // A key is on every element: a NULL anywhere, in the whole or in one
+        // parent's list, rules the field out, however distinct the rest.
+        let (elements, filled, distinct, in_parent): (i64, i64, i64, bool) =
+            self.conn.query_row(&sql, [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?;
+        let unique_overall = filled > 0 && filled == elements && filled == distinct;
         let (_, overlaps) = self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), family)?;
         let points_at = overlaps.into_iter().next();
         Ok(

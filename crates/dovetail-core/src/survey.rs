@@ -203,15 +203,22 @@ fn survey_landed(
         .steps
         .iter()
         .any(|s| matches!(s, crate::landing::LandingStep::Unwrapped { .. }));
+    // A feature collection lands its features whatever the file is named, so
+    // the landing step, not the extension, says what the rows are.
+    let features = landing
+        .steps
+        .contains(&crate::landing::LandingStep::GeoJsonFeatures);
     let structure = match format {
+        _ if features => Structure::FlatTable,
         Format::Json if unwrapped => Structure::RecordsArray,
         Format::Json if crate::landing::first_byte(path) == Some(b'[') => Structure::RecordsArray,
         Format::Json => Structure::SingleObject,
         _ => Structure::FlatTable,
     };
 
-    // The detector's own types for the columns it saw at the file's top level.
-    let seen: Vec<Column> = if unwrapped || format == Format::GeoJson {
+    // The detector's own types for the columns it saw at the file's top
+    // level, when that level is the rows.
+    let seen: Vec<Column> = if unwrapped || features || format == Format::GeoJson {
         Vec::new()
     } else {
         detector.detect(&SampledInput::from_path(path)?).columns
