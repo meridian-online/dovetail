@@ -17,6 +17,7 @@ use std::time::Instant;
 
 use dovetail_core::evidence::{column_evidence, Session};
 use dovetail_core::finetype_ext::{TypingRequest, TypingSource};
+use dovetail_core::nested_eval::NESTED_HEADING;
 use dovetail_core::relate::EdgeStatus;
 use dovetail_core::role_corpus::{load_corpus_set, load_corpus_table};
 use dovetail_core::role_eval::{
@@ -574,10 +575,18 @@ fn run_corpus_baseline() {
     );
 
     let existing = std::fs::read_to_string(results_path()).expect("read RESULTS.md");
-    let (tier1, _) = split_record(&existing);
+    let (tier1, rest) = split_record(&existing);
     let mut whole = tier1.trim_end().to_string();
     whole.push_str("\n\n");
     whole.push_str(&section);
+    // The nested baseline, written by `nested_corpus_eval`, follows and stays.
+    if let Some(at) = rest
+        .match_indices(NESTED_HEADING)
+        .find(|(i, _)| *i == 0 || rest[..*i].ends_with('\n'))
+        .map(|(i, _)| i)
+    {
+        whole = format!("{}\n\n{}", whole.trim_end(), &rest[at..]);
+    }
     std::fs::write(results_path(), whole).expect("write RESULTS.md");
 }
 

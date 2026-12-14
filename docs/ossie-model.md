@@ -12,6 +12,7 @@ The model is Ossie `0.2.0.dev0`, core schema at `apache/ossie` commit `d13bb6a53
 dovetail model --db <duckdb> --pass sample|full --out <file>
                [--packages <dir>] [--base <model.ossie.yaml>]
                [--verify <sample proposal>] [--name <model name>]
+               [--no-unpick]
 ```
 
 - `--db`: the DuckDB holding the tables, attached read-only as everywhere else.
@@ -21,8 +22,9 @@ dovetail model --db <duckdb> --pass sample|full --out <file>
 - `--base`: the model the caller holds. Both passes carry its explorer decisions through; nothing else is read from it.
 - `--verify`: for the full pass, the sample pass's own proposal, which it verifies. With the sample pass it is ignored, with a warning.
 - `--name`: the model's name; defaults to the `--db` file's stem.
+- `--no-unpick`: model the tables as they landed, nested columns and all; see *Nested columns*.
 
-Exit codes follow the other commands: `0` when the model is written, `1` when it could not be (the reason on stderr, prefixed `dovetail model:`), `2` for a usage error. Warnings about the run (typing fell back to the floor, a package resource with no table, `--verify` ignored) go to stderr and do not change the exit code.
+Exit codes follow the other commands: `0` when the model is written, `1` when it could not be (the reason on stderr, prefixed `dovetail model:`), `2` for a usage error. Warnings about the run (typing fell back to the floor, a package resource with no table, `--verify` ignored, unpicking stopped short or left its leaves untyped, an explorer's extracted dataset that could not be measured) go to stderr and do not change the exit code.
 
 The `dovetail` crate also exposes `pub fn cli_main() -> ExitCode`, which is the binary's `main`, so a host that links dovetail can hand its child process to the CLI. Built with `default-features = false`, everything `dovetail model` does works without the candle classifier.
 
@@ -66,14 +68,19 @@ dovetail writes every key Brightfield's `brightfield-ossie` crate defines, with 
 
 **Dataset**: `role`; `role_evidence` (the role call's sentences); *new* `role_scores` (all six roles, in the role enum's order); `folded_into` (the host, for a folded reference); *new* `fold_column` (the struct column it folds into); *new* `combined_into` (the combined dataset, for a part); *new* `combination` (`{kind, parts, token_column}`, on a combined dataset); `excluded: false`; `decided_by: dovetail`; `source_file`; `source_part`; `rows`. `primary_key`, which is core Ossie and not the extension, is the role call's key.
 
-**Relationship**: `grade`; `evidence` `{value_overlap, orphans, child_rows, child_type?, parent_type?, types_agree, name_similarity, parent_duplicates}`; `cardinality`; `verified` (`sample` or `full`); `decided_by: dovetail`; `warning`.
+Then, *new*, the keys of a database with nested columns, each written only when it has something to say: `extracted_from` (`{dataset, column_path, kind}`, on a table unpicking made: the dataset it was made from, every column path it consumes, sorted, and the kind of extraction, such as `list_of_records`); `extraction_evidence` (the sentences behind it, the deciding one first); `extraction_scores` (`{extract, simplify, keep}`); `kept_nested` (`[{column, kept_as, reason}]`, `kept_as` one of `struct`, `list`, `map`, `variant`); `simplified_columns` (`[{column, action, sql, reason, warning?}]`, `action` the neatening's kind: `unwrap_struct`, `unwrap_text`, `collapse_singleton`, `repack_struct` or `repack_map`, and `sql` the expression that neatens it over the dataset's own columns); `warnings` (what the explorer should know of how the dataset is made or what the full data showed).
+
+**Field**: `finetype`; `decided_by`; *new* `nested_types`, for a nested field, each text leaf's path (`city`, `[*].sku`, a map's `[*].key`) and its label.
+
+**Relationship**: `grade`; `evidence` `{value_overlap, orphans, child_rows, child_type?, parent_type?, types_agree, name_similarity, parent_duplicates, unpicked?}`; `cardinality`; `verified` (`sample` or `full`); `decided_by: dovetail`; `warning`.
 
 - `child_type` and `parent_type` are the FineType types of the two columns, omitted when a side is untyped. `types_agree` is true when both are typed with the same type, or both untyped with the same DuckDB type.
 - `cardinality` is `N:1`, or `1:1` when the child column is also unique.
 - `name_similarity` is `relate`'s. `parent_duplicates` counts parent key values held by more than one row, as Brightfield's own measuring does.
+- *new* `unpicked` is what unpicking knew of a join out of a table it made: `parent` for the pointer to the table it was made from, which holds by construction while that table's key is unique and is graded as any other join when it is not, `target` for a column made from a list of another table's key values.
 - The name is `<from>_<to>`; when one pair has more than one join, each takes `_<from column>` after it.
 
-**Model**: Brightfield's `ModelMeta` (`generator`, `rejected`, `skipped_sources`) plus, *new*, the provenance every artifact carries: `pass`, `typing` (the source, and the FineType tag and model hash when profiled) and `sample_rows`. The dovetail version is inside `generator`, which is `dovetail <version>`. `sample_rows` is the sample size the roles were scored on: `50000` from the sample pass, kept by a full pass that verifies that sample, since the roles it carries were scored there, and absent when the full pass discovers afresh on every row.
+**Model**: Brightfield's `ModelMeta` (`generator`, `rejected`, `skipped_sources`) plus, *new*, the provenance every artifact carries: `pass`, `typing` (the source, and the FineType tag and model hash when profiled) and `sample_rows`; and *new* `rejected_extractions` (`[{dataset, column_path}]`), the nested columns the explorer refused to have extracted. The dovetail version is inside `generator`, which is `dovetail <version>`. `sample_rows` is the sample size the roles were scored on: `50000` from the sample pass, kept by a full pass that verifies that sample, since the roles it carries were scored there, and absent when the full pass discovers afresh on every row.
 
 ## Combinations and folds
 
@@ -82,6 +89,20 @@ dovetail writes every key Brightfield's `brightfield-ossie` crate defines, with 
 - A **carried key** (a child carrying a snapshot's entity key) is no relationship. Its sentence is in both datasets' `role_evidence`.
 
 Brightfield does not yet read combinations or the fold column; see *What Brightfield needs to change*.
+
+## Nested columns
+
+A database with a `STRUCT`, `LIST`, `MAP`, `JSON` or `VARIANT` column is unpicked before discovery, as `dovetail relate` unpicks it (see [nested-unpicking.md](nested-unpicking.md)): each nested column is extracted into a table of its own, neatened in place, or kept nested, and roles and joins are then found over the result. The model shows the result:
+
+- A **table unpicking proposed** is a dataset like any other, with its role, key, fields and joins. Its `source` is its query over the database's own tables, named as the database names them and quoted, as a combination's is, so it runs against the database alone; a table made from another proposed table reads the database's tables too. `extracted_from`, `extraction_evidence` and `extraction_scores` say where it came from and why. Its `source_file` is the file of the table it was ultimately made from.
+- A **table unpicking rewrote** (one that lost a column to an extraction or had one neatened) keeps its name; its `source` is its query, and its fields are the rewritten columns. An envelope (a one-row table holding one long list) is rewritten into its elements under its own name, with `extracted_from` naming itself.
+- Every dataset lists the nested columns it **kept** (`kept_nested`) and **neatened** (`simplified_columns`), each with the sentence that decided it.
+- A **nested field** is `datatype: Opaque`, with its text leaves' labels in `nested_types`. Leaves are typed by the floor in this build.
+- A table with no key gives its children a `parent_row` pointer. When the parent is a table of the database, `parent_row` is its `rowid`, the same on every run; otherwise it is numbered afresh each time the source runs, and the dataset's `warnings` say so, since that source cannot be trusted to give the same numbers twice.
+- What unpicking could not finish (a round rolled back, leaves left untyped, its record not written) is among the run's warnings. When unpicking errors outright, the tables are modelled as they landed and the warning says why, as `relate` does; a rejected extraction and an explorer's dataset in `--base` are still carried forward untouched.
+- An **explorer's extracted dataset** (`decided_by: analyst` with `extracted_from`) is made in the run from its `source`, each table the source may name bound to that table. In the sample pass a name is bound to the run's sampled rows of the table, so the dataset is measured on the same rows as the tables it points at and the pass stays bounded; in the full pass, to every row. A source that reads `rowid` (as a word of its own, not inside a name such as `parent_rowid`) is bound to the database's table in the sample pass too, since a sample does not number its rows as the table does, and the run warns: "the explorer's dataset <name> reads rowid, so the sample pass reads it on every row of the database". A source may also read a table unpicking made, or another of the explorer's datasets wherever the base lists it: the explorer's datasets are made after the tables dovetail reads and retried while a pass makes one, so only a source that never binds (a broken one, or a cycle) is reported as not measured.
+
+With `--no-unpick`, or on a database with no nested column, nothing here applies and none of these keys is written: each table is a dataset as it landed, and a nested field is typed as any other field is. A nested column is never measured as a possible join key, with or without unpicking.
 
 ## The sample pass
 
@@ -98,11 +119,25 @@ The full pass verifies the sample pass's proposal, read from `--verify`, and wri
 - each relationship whose `decided_by` is `dovetail` re-measured on every row: its `evidence`, its `grade` from `relate`'s status on the full data, `verified: full`;
 - each dataset whose `decided_by` is `dovetail` with its `rows` measured on every row and its `primary_key` checked: a key that is not unique, or holds an empty value, on the full data is removed from `primary_key`, and a sentence saying so is added to `role_evidence`.
 
-It changes nothing else: roles, folds, combinations, fields, every explorer-decided element, every `excluded` flag, `rejected`, `skipped_sources`, and any keys dovetail does not know. The role is not re-scored, and no relationship appears or disappears.
+For a database with nested columns it also:
+
+- reads each table unpicking made or rewrote through its `source`, run over the database's tables, and an explorer's extracted dataset the same way, so its joins can be measured;
+- measures each join with `unpicked` set knowing what unpicking knew of it, as the sample pass did;
+- checks each proposed table's key on every row, since the sample pass checked it on the sample: a key that repeats or is empty is removed as any other is, and the dataset gains a `warnings` entry saying so;
+- checks each neatening that rests on the sample against the full data of the table it was made from, and sets that column's `warning` when it does not hold: a collapsed list that holds more than one element in some rows ("3 rows hold more than one element on the full data", or "1 row holds ..." for one), and a repacked key-value list with keys beyond the struct's fields ("the full data holds 2 keys beyond the sampled set: weight, width; a MAP would hold them", or "1 key ...; a MAP would hold it" for one) or a key repeated within one row ("1 row repeats a key within one list on the full data; the first value was kept", or "3 rows repeat ..." for more than one). Both of a repacked list's sentences are joined with "; " when both apply. A key-value list repacked into a map is checked for a repeated key the same way. Either is also warned of when the full data fills a field beyond the key and the value, which the repack dropped ("on the full data, beyond the key and the value, type is filled on 1 row, which the repack dropped"). A neatening in a table unpicking made is not checked, and its dataset's `warnings` say so.
+
+It changes nothing else: roles, folds, combinations, fields, sources, every explorer-decided element, every `excluded` flag, `rejected`, `rejected_extractions`, `skipped_sources`, and any keys dovetail does not know. The role is not re-scored, no relationship appears or disappears, and no dataset is moved, renamed, added or removed.
 
 A join the full data no longer bears out stays in the model, graded `possible`, with a `warning` naming each cause ("on the full data, 12 of 4,812 rows of orders point at no row of customers"). The full pass re-measures cardinality too, and any join whose grade falls carries a warning naming each cause. A dataset check that fails says so in its evidence.
 
-It verifies dovetail's own sample proposal, not the caller's held model, and **discovers afresh** on every row, with `verified: full`, when there is nothing current to verify: no `--verify`, a proposal that cannot be read or was not written by dovetail (`generator` not `dovetail ...`), one whose datasets are not the run's datasets, one that is not a sample pass's proposal (a full pass's model is not verified again), one rejecting a join that the current `--base` no longer rejects (the join was never proposed, so it must be discovered), or one holding an explorer-decided dataset, field or join that the current `--base` no longer holds exactly as written (or any explorer-decided element when no `--base` is given), because carry would otherwise bring back what the explorer has undone. A base that holds an explorer dataset covers all that dataset's fields. That also serves an explorer running dovetail directly.
+It verifies dovetail's own sample proposal, not the caller's held model, and **discovers afresh** on every row, with `verified: full`, when there is nothing current to verify: no `--verify`, a proposal that cannot be read or was not written by dovetail (`generator` not `dovetail ...`), one whose datasets are not the run's datasets, one that is not a sample pass's proposal (a full pass's model is not verified again), one rejecting a join that the current `--base` no longer rejects (the join was never proposed, so it must be discovered), or one holding an explorer-decided dataset, field or join that the current `--base` no longer holds exactly as written (or any explorer-decided element when no `--base` is given), because carry would otherwise bring back what the explorer has undone. A base that holds an explorer dataset covers all that dataset's fields. It also discovers afresh when the proposal's `rejected_extractions` are not the current base's, since an extraction rejected or allowed since changes which datasets there are. A dataset dovetail proposed with `extracted_from` belongs to the run when the datasets it was extracted from lead to one of the run's tables. That also serves an explorer running dovetail directly.
+
+## Reading a model runs nothing but queries
+
+A model's `source` text is written by another program (`--base` by the explorer's, `--verify` by an earlier run), so reading a model must never write, attach or load anything. Two guards hold this:
+
+- **One query.** Every `source` from a model, an explorer's dataset, a table unpicking made and a combination alike, is made a view only after DuckDB's `query()` table function has parsed it as one `SELECT` and nothing else. The check runs with the view's own catalogue and schema in use, so its names resolve as the view's will, and the previous ones are put back whether or not it passes. A `source` that adds a statement of its own (`...; COPY ... TO ...`) is refused: an explorer's dataset is then "not measured", with DuckDB's reason, among the run's warnings, and a proposal's dataset is "not checked on the full data" in its `role_evidence`. A prepared statement is no guard, since the `duckdb` crate runs every statement before the last when it prepares several. The source is wrapped with a line break before the closing parenthesis, so one ending in a `--` comment still closes; a comment it leaves open makes it fail to parse, never run.
+- **No file.** Each session `model` opens is sealed with `SET enable_external_access = false` once the database is attached and the typing loaded, so no query it runs can read, write, attach or load a file, even one `SELECT`ing `read_csv`. DuckDB does not let a running database turn that back on. External access is needed only before the seal: attaching the database read-only, and loading FineType's extension (`LOAD`), whose model is read and probed at load. Typing by the extension works sealed, and so does everything `model` does after. `enrich`, which attaches lakes by path or URL, is not part of `model` and is not sealed; nor is `relate`, which reads no model text. `lock_configuration` is not set, because a run changes `threads` as it samples and types.
 
 ## What both passes carry through
 
@@ -110,7 +145,9 @@ When `--base` is given, both passes:
 
 - write each explorer-decided dataset, field and relationship back exactly as given, in its place;
 - never write a relationship matching (by `from`, `from_columns`, `to`, `to_columns`) one in `meta.rejected`;
-- copy `meta.rejected` and `meta.skipped_sources` through.
+- copy `meta.rejected`, `meta.rejected_extractions` and `meta.skipped_sources` through;
+- read `meta.rejected_extractions` **before** discovery and keep each one nested: its column stays in its dataset's `source` and fields, no table is proposed from it, and no join of such a table is written;
+- make each explorer-decided dataset with `extracted_from` in the run from its `source` before roles and joins are found, so dovetail's proposals are made with it present, then write it back as given. Its `source` names the database's tables as the database names them; each name is bound to that table for the run, so the explorer's text runs as written.
 
 An element an explorer decided carries `decided_by: analyst` in the file. That value is part of the published model format, so it keeps its spelling.
 
@@ -143,6 +180,17 @@ Each decision, with its reason.
 - **`--verify` with the sample pass is ignored with a warning**, since a sample pass proposes and has nothing to verify.
 - **`meta.rejected` and `meta.skipped_sources` are copied through.** The caller's merge takes `skipped_sources` from the proposal, so a proposal without them would erase the explorer's list of files it passed over.
 - **The goldens are built by `run_model`, one for each pass, and none for floor typing.** `retail.sample.ossie.yaml` is a real sample pass over the retail packages fixture, and `retail.full.ossie.yaml` the full pass verifying it, so the golden holds what the command writes rather than a model assembled by hand. A floor-typed golden would change with every FineType release, and Brightfield, which always passes `--packages`, never runs that path.
+- **A table unpicking made is a dataset whose `source` is a query over the database's tables**, written as a combination's is, because the explorer's program builds each dataset from its `source` and no table of that name exists in the database.
+- **A rewritten table keeps its name.** Its joins and the explorer's decisions on it are keyed by name, and it is still the same table with columns moved out.
+- **`simplified_columns[].action` is the neatening's kind**, not the action's name (every entry in the list is a neatening), so the full pass and the explorer can tell a collapsed list from a repacked one.
+- **The explorer's rulings win.** A rejected extraction is never proposed again and is carried forward; an explorer's extracted dataset is measured with the rest and carried as written. When it shares a name with a table dovetail proposes, the explorer's replaces dovetail's in the run.
+- **The full pass warns, it does not undo.** A list that turns out not to be a singleton, or a key-value list with keys the sample did not see, gets a warning; the neatening stays, as a join the full data weakens stays.
+- **A nested field is `Opaque` only when unpicking ran**, so `--no-unpick` writes each table's fields as they were written before unpicking existed.
+- **An explorer's extracted dataset is bound to the database's tables by name, not with `USE`.** A DuckDB view binds its names in its own catalogue, so each table its `source` may name is given to it as a common table expression of that name.
+- **The sample pass binds an explorer's dataset to the sampled rows.** Bound to every row, its join to a sampled parent would measure as mostly orphans and never be proposed, and the pass would stop being bounded. A source reading `rowid` is the exception, warned of, since the sample's rows are not numbered as the table's.
+- **The rowid warning is a run warning, not a dataset `warnings` entry.** The explorer's dataset is carried exactly as written, so an entry added to it would be dropped by carry.
+- **A failed unpicking models the tables as they landed**, as `relate` does, so a database that modelled before unpicking existed still models.
+- **Model text runs as one `SELECT` in a sealed session**, two guards that each stop a `source` from writing a file; see *Reading a model runs nothing but queries*.
 - **The write is atomic**, through `<out>.writing` and a rename, so a reader never sees a half-written proposal.
 
 ## What Brightfield needs to change
@@ -154,6 +202,8 @@ The hand-off contract. Brightfield's side, not done here:
 3. **Folds as one struct column**: `fold_column` names it. Silver folds today into flat `<reference>_<field>` columns.
 4. The `Dovetail` implementation: run `dovetail model` as a child with `--db` (the Protocol database path), `--packages <protocol>/packages`, `--base <protocol>/model.ossie.yaml` when it exists, `--pass`, `--out` the pass's proposal file, and, for the full pass, `--verify <protocol>/.discovery/sample.ossie.yaml`; kill it on cancel.
 5. Decide which warning stands when dovetail's full-pass warning and Brightfield's silver measurement both write `warning`. dovetail writes one only when the full data weakens a join it proposed.
+6. **Nested columns**: read `extracted_from`, `extraction_evidence`, `extraction_scores`, `kept_nested`, `simplified_columns`, `warnings`, `nested_types` and `unpicked`; build a dataset with `extracted_from`, or any whose `source` is a query, from that query rather than from `raw_<name>`; show a `simplified_columns[].warning` and a dataset's `warnings` beside it.
+7. **The explorer's rulings on unpicking**: write `rejected_extractions` (`[{dataset, column_path}]`) when the explorer refuses an extraction, and keep it in the held model; an extracted dataset the explorer adds or edits carries `decided_by: analyst`, its `extracted_from` and a `source` naming the database's tables. Pass `--no-unpick` only when the explorer asks to see the tables as they landed.
 
 ## Tests
 
@@ -166,4 +216,5 @@ The model's tests are in `crates/dovetail-core/tests/` and `crates/dovetail/test
 - `ossie_project.rs`: the projection over the retail fixture: datasets, combinations with their parts and a `source` that runs, time fields, datatypes, quoting, unique relationship names.
 - `ossie_carry.rs`: `carry` over the sample golden: explorer elements byte-identical, the rejected join not proposed, `excluded`, `rejected` and `skipped_sources` carried.
 - `ossie_passes.rs`: the full pass rearranges nothing, re-measures cardinality, warns on a repeated parent key and drops an empty key; it discovers afresh with no `--verify`, a stand-in, a stale proposal, one naming a removed table or a missing part, and an unreadable file; both passes are byte-identical run to run; and both passes, given a `--base` holding an explorer's dataset, field and join and a rejected join, write the explorer's elements byte-identical and leave the rejected join out.
+- `ossie_unpick.rs`: the nested orders fixture's sample pass against its golden, `tests/ossie-fixtures/nested-orders.yaml` (floor typed, so it moves with the FineType pin); every dataset's `source` runs against the database alone and gives its `rows`, a second round's, a keyless table's children and an envelope's included; the retail golden byte-identical with unpicking on and off; the new keys round trip, an unknown key inside `extracted_from` with them; a rejected extraction keeps its column and is carried; an explorer's extracted dataset is measured and carried as written by both passes, and in the sample pass is measured on the sampled rows (its join to a 60,000-row parent proposed with no orphans) unless it reads `rowid`; the full pass verifies an unpicked proposal, warns on a singleton list with two elements in rows the sample left out and on new or repeated repack keys, drops an extracted table's key that repeats in rows the sample left out with a `warnings` entry, and changes nothing else; a second-round child of a keyless envelope says its `parent_row` is numbered afresh; stale `rejected_extractions` make it discover afresh; `--no-unpick` models the tables as they are, and so does a run whose unpicking fails, carrying the base's rulings and saying the tables are modelled as they landed; an explorer's dataset reading a table unpicking made, and one reading another explorer's dataset, are measured by the sample pass and both full passes; a `source` adding a `COPY` statement is refused in an explorer's dataset (both passes), a proposal's dataset and a combination, and writes no file; a `source` reading a file with `read_csv` is refused by the seal; a `source` ending in a line comment runs.
 - `crates/dovetail/tests/model_cli.rs`: the command: a sample then full pass, usage errors exit `2`, a missing database exits `1` and leaves neither `--out` nor `<out>.writing`, `--base` is never written, `--verify` with the sample pass warns and is ignored, the help names every flag, and `--name` defaults to the database's stem.

@@ -101,8 +101,10 @@ jobs:
       # release assets from GitHub, the weights from the model registry at a
       # pinned revision, each checked against its published digest), and runs
       # tier 1 profiled: exact against the retail answer key, and matching the
-      # committed tests/role-corpus/RESULTS.md. DOVETAIL_REQUIRE_PROFILED turns
-      # a skip into a failure, so this step cannot pass without the profile.
+      # committed tests/role-corpus/RESULTS.md; and the pinned release does
+      # not yet type nested values in place, as unpicking's leaf typing assumes.
+      # DOVETAIL_REQUIRE_PROFILED turns a skip into a failure, so this step
+      # cannot pass without the profile.
       # Its test binary was built by `test` with default features, so after the
       # no-default-features steps little or nothing recompiles.
       - name: role eval, tier 1 profiled
@@ -112,6 +114,7 @@ jobs:
           scripts/fetch-finetype.sh "$RUNNER_TEMP/finetype" > "$RUNNER_TEMP/finetype.env"
           source "$RUNNER_TEMP/finetype.env"
           cargo test -p dovetail-core --test role_eval_harness tier1_
+          cargo test -p dovetail-core --test unpick_run the_pinned_finetype
 
       # The DuckDB extension, a workspace of its own because it calls the
       # DuckDB that loads it instead of building one in. Linted, built and

@@ -29,7 +29,8 @@ pub(super) fn join_key(r: &Relationship) -> JoinKey<'_> {
 /// - Relationship names stay unique: the analyst's keep theirs, and a proposed join that
 ///   shares a name takes a suffix (`_<to columns>`, then a counter).
 /// - Proposed relationships matching `base.meta.rejected` are dropped.
-/// - `meta.rejected` and `meta.skipped_sources` are the base's.
+/// - `meta.rejected`, `meta.skipped_sources` and `meta.rejected_extractions` are the
+///   base's. Discovery has already kept each rejected extraction nested.
 ///
 /// The proposal's order stands; elements only the base has are appended in base order.
 pub fn carry(mut proposal: Model, base: &Model) -> Model {
@@ -92,5 +93,6 @@ pub fn carry(mut proposal: Model, base: &Model) -> Model {
 
     proposal.meta.rejected = base.meta.rejected.clone();
     proposal.meta.skipped_sources = base.meta.skipped_sources.clone();
+    proposal.meta.rejected_extractions = base.meta.rejected_extractions.clone();
     proposal
 }

@@ -1,0 +1,248 @@
+{
+ "meta": {
+  "total": 40,
+  "next": "x"
+ },
+ "results": [
+  {
+   "id": 1,
+   "name": "item 1",
+   "price": 1.5,
+   "in_stock": true
+  },
+  {
+   "id": 2,
+   "name": "item 2",
+   "price": 3.0,
+   "in_stock": true
+  },
+  {
+   "id": 3,
+   "name": "item 3",
+   "price": 4.5,
+   "in_stock": false
+  },
+  {
+   "id": 4,
+   "name": "item 4",
+   "price": 6.0,
+   "in_stock": true
+  },
+  {
+   "id": 5,
+   "name": "item 5",
+   "price": 7.5,
+   "in_stock": true
+  },
+  {
+   "id": 6,
+   "name": "item 6",
+   "price": 9.0,
+   "in_stock": false
+  },
+  {
+   "id": 7,
+   "name": "item 7",
+   "price": 10.5,
+   "in_stock": true
+  },
+  {
+   "id": 8,
+   "name": "item 8",
+   "price": 12.0,
+   "in_stock": true
+  },
+  {
+   "id": 9,
+   "name": "item 9",
+   "price": 13.5,
+   "in_stock": false
+  },
+  {
+   "id": 10,
+   "name": "item 10",
+   "price": 15.0,
+   "in_stock": true
+  },
+  {
+   "id": 11,
+   "name": "item 11",
+   "price": 16.5,
+   "in_stock": true
+  },
+  {
+   "id": 12,
+   "name": "item 12",
+   "price": 18.0,
+   "in_stock": false
+  },
+  {
+   "id": 13,
+   "name": "item 13",
+   "price": 19.5,
+   "in_stock": true
+  },
+  {
+   "id": 14,
+   "name": "item 14",
+   "price": 21.0,
+   "in_stock": true
+  },
+  {
+   "id": 15,
+   "name": "item 15",
+   "price": 22.5,
+   "in_stock": false
+  },
+  {
+   "id": 16,
+   "name": "item 16",
+   "price": 24.0,
+   "in_stock": true
+  },
+  {
+   "id": 17,
+   "name": "item 17",
+   "price": 25.5,
+   "in_stock": true
+  },
+  {
+   "id": 18,
+   "name": "item 18",
+   "price": 27.0,
+   "in_stock": false
+  },
+  {
+   "id": 19,
+   "name": "item 19",
+   "price": 28.5,
+   "in_stock": true
+  },
+  {
+   "id": 20,
+   "name": "item 20",
+   "price": 30.0,
+   "in_stock": true
+  },
+  {
+   "id": 21,
+   "name": "item 21",
+   "price": 31.5,
+   "in_stock": false
+  },
+  {
+   "id": 22,
+   "name": "item 22",
+   "price": 33.0,
+   "in_stock": true
+  },
+  {
+   "id": 23,
+   "name": "item 23",
+   "price": 34.5,
+   "in_stock": true
+  },
+  {
+   "id": 24,
+   "name": "item 24",
+   "price": 36.0,
+   "in_stock": false
+  },
+  {
+   "id": 25,
+   "name": "item 25",
+   "price": 37.5,
+   "in_stock": true
+  },
+  {
+   "id": 26,
+   "name": "item 26",
+   "price": 39.0,
+   "in_stock": true
+  },
+  {
+   "id": 27,
+   "name": "item 27",
+   "price": 40.5,
+   "in_stock": false
+  },
+  {
+   "id": 28,
+   "name": "item 28",
+   "price": 42.0,
+   "in_stock": true
+  },
+  {
+   "id": 29,
+   "name": "item 29",
+   "price": 43.5,
+   "in_stock": true
+  },
+  {
+   "id": 30,
+   "name": "item 30",
+   "price": 45.0,
+   "in_stock": false
+  },
+  {
+   "id": 31,
+   "name": "item 31",
+   "price": 46.5,
+   "in_stock": true
+  },
+  {
+   "id": 32,
+   "name": "item 32",
+   "price": 48.0,
+   "in_stock": true
+  },
+  {
+   "id": 33,
+   "name": "item 33",
+   "price": 49.5,
+   "in_stock": false
+  },
+  {
+   "id": 34,
+   "name": "item 34",
+   "price": 51.0,
+   "in_stock": true
+  },
+  {
+   "id": 35,
+   "name": "item 35",
+   "price": 52.5,
+   "in_stock": true
+  },
+  {
+   "id": 36,
+   "name": "item 36",
+   "price": 54.0,
+   "in_stock": false
+  },
+  {
+   "id": 37,
+   "name": "item 37",
+   "price": 55.5,
+   "in_stock": true
+  },
+  {
+   "id": 38,
+   "name": "item 38",
+   "price": 57.0,
+   "in_stock": true
+  },
+  {
+   "id": 39,
+   "name": "item 39",
+   "price": 58.5,
+   "in_stock": false
+  },
+  {
+   "id": 40,
+   "name": "item 40",
+   "price": 60.0,
+   "in_stock": true
+  }
+ ]
+}

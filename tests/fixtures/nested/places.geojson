@@ -1,0 +1,80 @@
+{
+ "type": "FeatureCollection",
+ "features": [
+  {
+   "type": "Feature",
+   "id": 1,
+   "properties": {
+    "name": "North Pier",
+    "category": "harbour"
+   },
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     151.2,
+     -33.85
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "id": 2,
+   "properties": {
+    "name": "Hill Park",
+    "category": "park"
+   },
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     151.1,
+     -33.8
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "id": 3,
+   "properties": {
+    "name": "Old Mill",
+    "category": "museum"
+   },
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     150.9,
+     -33.7
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "id": 4,
+   "properties": {
+    "name": "Bay Market",
+    "category": "market"
+   },
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     151.25,
+     -33.9
+    ]
+   }
+  },
+  {
+   "type": "Feature",
+   "id": 5,
+   "properties": {
+    "name": "Ridge Lookout",
+    "category": "lookout"
+   },
+   "geometry": {
+    "type": "Point",
+    "coordinates": [
+     150.8,
+     -33.6
+    ]
+   }
+  }
+ ]
+}

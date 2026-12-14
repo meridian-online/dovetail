@@ -146,8 +146,9 @@ fn self_reference_needs_a_self_pointer_name() {
 }
 
 #[test]
-fn table_evidence_writes_without_extensions() {
-    // Writing the evidence must not need an extension DuckDB would fetch.
+fn table_evidence_loads_no_extension_beyond_the_built_in_ones() {
+    // JSON and parquet are compiled into the engine; writing table evidence
+    // must not load any other extension (autoinstall and autoload are off).
     let sql = "CREATE TABLE employees AS SELECT CAST(i AS INTEGER) AS employee_id,
                    'Name ' || i AS last_name,
                    CASE WHEN i = 1 THEN NULL ELSE 1 END AS reports_to,
@@ -188,18 +189,20 @@ fn table_evidence_writes_without_extensions() {
         )
         .unwrap();
     assert_eq!(empty_key, "[]");
-    // The guard means something only while JSON is not built in.
-    let json_loaded: bool = s
+    let mut stmt = s
         .conn()
-        .query_row(
-            "SELECT coalesce(bool_or(loaded), false) FROM duckdb_extensions()
-             WHERE extension_name = 'json'",
-            [],
-            |r| r.get(0),
+        .prepare(
+            "SELECT extension_name FROM duckdb_extensions()
+             WHERE loaded AND install_mode <> 'STATICALLY_LINKED' ORDER BY 1",
         )
         .unwrap();
+    let offenders: Vec<String> = stmt
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert!(
-        !json_loaded,
-        "json is loaded, so this test no longer guards it"
+        offenders.is_empty(),
+        "extensions loaded beyond the built-in ones: {offenders:?}"
     );
 }

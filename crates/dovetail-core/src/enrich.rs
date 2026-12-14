@@ -350,14 +350,16 @@ pub struct EnrichRun {
 }
 
 /// Attach `db` read-only with `typing`, then run [`enrich_session`] across
-/// `lakes`.
+/// `lakes`. The session keeps DuckDB's extension autoinstall and autoload
+/// defaults ([`Session::attach_for_lakes`]), so a lake that needs an
+/// extension loaded on demand still attaches.
 pub fn enrich_path(
     db: &Path,
     lakes: &[LakeSpec],
     options: &EnrichOptions,
     typing: TypingRequest,
 ) -> Result<EnrichRun, EnrichError> {
-    let session = Session::attach(db, typing)?;
+    let session = Session::attach_for_lakes(db, typing)?;
     enrich_session(&session, lakes, options)
 }
 

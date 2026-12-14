@@ -1,0 +1,143 @@
+{
+  "name": "nested-orders",
+  "source": "A shop's order export as an explorer would have loaded it: customers, products and orders with nested line items, tags, attributes, billing contacts, related skus and a note. Built by build.sql; the answer's tables are built from them by answer.sql.",
+  "tables": {
+    "customers": {
+      "role": "entity",
+      "why": "One row per customer; orders point at it.",
+      "from": [
+        "build.sql"
+      ],
+      "path": "[*]",
+      "unpicks": {
+        "table": "customers"
+      },
+      "key": [
+        "customer_id"
+      ]
+    },
+    "products": {
+      "role": "entity",
+      "why": "One row per product keyed by sku; line items and related skus point at it.",
+      "from": [
+        "build.sql"
+      ],
+      "path": "[*]",
+      "unpicks": {
+        "table": "products"
+      },
+      "key": [
+        "sku"
+      ]
+    },
+    "orders": {
+      "role": "event",
+      "why": "One row per order, stamped with placed_at, pointing at its customer.",
+      "from": [
+        "build.sql"
+      ],
+      "path": "[*]",
+      "unpicks": {
+        "table": "orders"
+      },
+      "key": [
+        "order_id"
+      ],
+      "points_at": [
+        {
+          "column": "customer_id",
+          "table": "customers"
+        }
+      ]
+    },
+    "orders_line_items": {
+      "role": "bridge",
+      "why": "Order to product, hidden in the line_items list: a place in the order's list with the quantity and price, keyed by the order and the 1-based position.",
+      "from": [
+        "build.sql"
+      ],
+      "path": "[*].line_items[*]",
+      "unpicks": {
+        "table": "orders",
+        "paths": [
+          "line_items"
+        ]
+      },
+      "key": [
+        "order_id",
+        "position"
+      ],
+      "points_at": [
+        {
+          "column": "order_id",
+          "table": "orders"
+        },
+        {
+          "column": "sku",
+          "table": "products"
+        }
+      ]
+    },
+    "orders_related_skus": {
+      "role": "bridge",
+      "why": "Order to the products it is related to, hidden in a list of bare skus with no identity of its own, keyed by the pair.",
+      "from": [
+        "build.sql"
+      ],
+      "path": "[*].related_skus[*]",
+      "unpicks": {
+        "table": "orders",
+        "paths": [
+          "related_skus"
+        ]
+      },
+      "key": [
+        "order_id",
+        "related_sku"
+      ],
+      "points_at": [
+        {
+          "column": "order_id",
+          "table": "orders"
+        },
+        {
+          "column": "related_sku",
+          "table": "products"
+        }
+      ]
+    }
+  },
+  "folds": [],
+  "combinations": [],
+  "kept_nested": [
+    {
+      "table": "orders",
+      "column": "shipping_address",
+      "kept_as": "struct",
+      "why": "A named group: street, city and postcode, always read together."
+    },
+    {
+      "table": "orders",
+      "column": "tags",
+      "kept_as": "list",
+      "why": "Free words with no identity and no table to point at."
+    }
+  ],
+  "simplified": [
+    {
+      "table": "orders",
+      "column": "attributes",
+      "action": "repack_struct"
+    },
+    {
+      "table": "orders",
+      "column": "billing_contacts",
+      "action": "collapse_singleton"
+    },
+    {
+      "table": "orders",
+      "column": "note",
+      "action": "unwrap_text"
+    }
+  ]
+}

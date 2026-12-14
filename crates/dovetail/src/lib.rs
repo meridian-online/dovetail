@@ -6,7 +6,9 @@
 //! `dovetail survey <paths...>` discovers how to load each file: it detects the
 //! format and row-level structure, reports which fallback-ladder rung it chose
 //! and why, and prints the emitted standalone load. Under-confident
-//! detections route to suggest-and-confirm rather than emit blind.
+//! detections route to suggest-and-confirm rather than emit blind. A nested
+//! or wrapped file is landed through DuckDB first, and the report prints the
+//! landing's steps.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -35,7 +37,8 @@ COMMANDS:
                                   datapackage.json descriptor.
     jaq <program> <file>          Run a jq program through embedded jaq,
                                   emitting NDJSON (true passthrough).
-    relate <db> [--out <path>]    Discover and verify foreign keys across a
+    relate <db> [--out <path>] [--no-unpick]
+                                  Discover and verify foreign keys across a
                                   loaded DuckDB; auto-accept the provable ones
                                   and write foreignKeys into the descriptor.
     model --db <duckdb> --pass <sample|full> --out <file>
@@ -90,8 +93,24 @@ structure, emits a standalone .sql load plus a datapackage.json descriptor, and
 reports which fallback-ladder rung it chose and why. Under-confident detections
 are surfaced for confirmation rather than emitted blind.
 
+A JSON, NDJSON, GeoJSON or Parquet file with a nested column or a wrapper is
+landed through DuckDB first: a bounded probe (at most 10,000 rows, nothing
+installed) reads it, unwraps a .json envelope's list of objects into rows with
+the rest in a header struct (a document holding two such lists lands as its one
+row, and says why), re-reads an exploded struct with map_inference_threshold = 1
+(which applies to the whole file), and reads a discriminated payload as JSON
+cast to VARIANT. The load itself infers over every row, so the table may hold
+columns the descriptor does not list, or a column of another type; the .sql
+header says so, and says when the probe had to skip rows it could not read.
+The report prints one line per step and note, and the emitted .sql names
+dovetail's and DuckDB's versions, each step and note. Flat files load as
+before; one the probe cannot read gains one line saying so. XML is held for
+confirmation: it needs DuckDB's community webbed extension, which no release
+pins.
+
 ARGS:
-    <paths...>                One or more input files (csv, tsv, parquet, ndjson, json).
+    <paths...>                One or more input files (csv, tsv, parquet, ndjson,
+                              json, geojson; xml is held).
 
 OPTIONS:
     --nominations <file>       A declaration file naming a column's type by file
@@ -143,12 +162,13 @@ fn run_survey_cmd(args: Vec<String>) -> ExitCode {
     run_survey(&paths, nominations.as_ref())
 }
 
-/// `dovetail relate <duckdb-path>` — read a loaded DuckDB, discover and verify
-/// candidate foreign keys, report accepted + to-review edges (rejected noise is
-/// suppressed), print constraint DDL for the auto-accepted edges, then each
-/// table's role, the folds and the combinations.
+/// `dovetail relate <duckdb-path>`: read a loaded DuckDB, unpick its nested
+/// columns, discover and verify candidate foreign keys, report accepted +
+/// to-review edges (rejected noise is suppressed), print the views of the
+/// proposed tables and constraint DDL for the auto-accepted edges, then each
+/// table's role, the folds, the combinations and the nested decisions.
 const RELATE_HELP: &str = "\
-dovetail relate <duckdb-path> [--out <datapackage.json>]
+dovetail relate <duckdb-path> [--out <datapackage.json>] [--no-unpick]
 
 Discover how the tables in a loaded DuckDB relate. Reads the database (read-only
 discovery), scores candidate foreign keys on naming, value overlap and parent
@@ -159,45 +179,124 @@ status and constraint DDL for the accepted edges, then what each table is for
 (entity, event, reference, bridge, snapshot or unclear), the lookups that fold
 into the one table using them, and the tables that combine into one dataset.
 
+A table with nested columns (STRUCT, LIST, MAP, JSON or VARIANT) is unpicked
+first: each nested column is extracted into a table of its own, neatened in
+place or kept nested, and the tables it proposes are related and scored with
+the rest. The report then lists each nested column's decision, and the printed
+SQL makes each proposed table as a view over the file's own tables before the
+constraints; a join of a proposed table is a comment, not a constraint. A table
+of the file that unpicking rewrote, or replaced by an envelope's rows, is
+printed as a commented query, since a view of that name would hide the
+explorer's table. Only the views block is meant to run as it is: the
+constraints are ALTER TABLE ... ADD FOREIGN KEY, which DuckDB does not accept.
+If unpicking fails outright, the tables are related as they landed and a
+warning says why.
+
 ARGS:
     <duckdb-path>           A DuckDB database the explorer has already loaded.
 
 OPTIONS:
     --out <path>            Also write a datapackage.json with the discovered
-                           foreignKeys inside each resource's Table Schema.
+                           foreignKeys inside each resource's Table Schema. A
+                           table unpicking made has no path into the file; it
+                           carries the SQL that makes it in x-dovetailDerived.
+    --no-unpick             Leave nested columns as they landed and relate the
+                           file's tables as they are.
+
+Warnings go to stderr, each line prefixed `dovetail relate: warning:`.
 ";
 
+/// Names a failure for `dovetail relate`'s unpicking to plant (`stop`,
+/// `stop-later` or `fail`), so a test of the binary can see how it reports
+/// one. Read only by a debug build: a release build never looks at it.
+pub const UNPICK_FAULT_ENV: &str = "DOVETAIL_UNPICK_FAULT";
+
+/// The failure [`UNPICK_FAULT_ENV`] plants, in a debug build; a value that
+/// names none is an error naming the ones it can.
+#[cfg(debug_assertions)]
+fn planted_fault() -> Result<Option<dovetail_core::unpick_run::Fault>, String> {
+    use dovetail_core::unpick_run::Fault;
+    match std::env::var(UNPICK_FAULT_ENV) {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Ok(name) => Fault::parse(&name).map(Some).ok_or_else(|| {
+            format!("{UNPICK_FAULT_ENV} is {name:?}; it takes `stop`, `stop-later` or `fail`")
+        }),
+        Err(e) => Err(format!(
+            "{UNPICK_FAULT_ENV}: {e}; it takes `stop`, `stop-later` or `fail`"
+        )),
+    }
+}
+
+/// A release build plants no failure, whatever the environment holds.
+#[cfg(not(debug_assertions))]
+fn planted_fault() -> Result<Option<dovetail_core::unpick_run::Fault>, String> {
+    Ok(None)
+}
+
+const RELATE_USAGE: &str =
+    "usage: dovetail relate <duckdb-path> [--out <datapackage.json>] [--no-unpick]";
+
 fn run_relate(args: Vec<String>) -> ExitCode {
-    use dovetail_core::evidence::Session;
     use dovetail_core::finetype_ext::TypingRequest;
     use dovetail_core::relate::{constraint_ddl, EdgeStatus};
-    use dovetail_core::roles::{run_parts, run_roles};
+    use dovetail_core::roles::Attached;
+    use dovetail_core::unpick_run::UnpickOptions;
     if wants_help(&args) {
         print!("{RELATE_HELP}");
         return ExitCode::SUCCESS;
     }
-    // dovetail relate <duckdb-path> [--out <datapackage.json>]
-    let (db, out) = match args.as_slice() {
-        [d] => (d.as_str(), None),
-        [d, flag, path] if flag == "--out" => (d.as_str(), Some(path.as_str())),
-        _ => {
-            eprintln!("usage: dovetail relate <duckdb-path> [--out <datapackage.json>]");
-            return ExitCode::from(2);
+    // dovetail relate <duckdb-path> [--out <datapackage.json>] [--no-unpick]
+    let (mut db, mut out, mut unpick) = (None, None, true);
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--out" => match iter.next() {
+                Some(path) if out.is_none() => out = Some(path.as_str()),
+                _ => {
+                    eprintln!("{RELATE_USAGE}");
+                    return ExitCode::from(2);
+                }
+            },
+            "--no-unpick" => unpick = false,
+            d if db.is_none() && !d.starts_with("--") => db = Some(d),
+            _ => {
+                eprintln!("{RELATE_USAGE}");
+                return ExitCode::from(2);
+            }
         }
+    }
+    let Some(db) = db else {
+        eprintln!("{RELATE_USAGE}");
+        return ExitCode::from(2);
     };
     // One session and one typing: the descriptor and the roles read the same
     // column evidence. The descriptor and join summary are out before the
     // roles are scored, so a roles failure leaves them in place.
-    let parts = match Session::attach(std::path::Path::new(db), TypingRequest::Best)
-        .and_then(|s| run_parts(&s).map(|p| (s, p)))
-    {
-        Ok(r) => r,
-        Err(e) => {
-            eprintln!("dovetail relate: {db}: {e}");
-            return ExitCode::FAILURE;
+    let fault = match planted_fault() {
+        Ok(fault) => fault,
+        Err(why) => {
+            eprintln!("dovetail relate: {why}");
+            return ExitCode::from(2);
         }
     };
-    let (session, parts) = parts;
+    let opts = UnpickOptions {
+        fault,
+        ..UnpickOptions::default()
+    };
+    let parts =
+        match Attached::open_with(std::path::Path::new(db), TypingRequest::Best, unpick, &opts)
+            .and_then(|a| a.parts().map(|p| (a, p)))
+        {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("dovetail relate: {db}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+    let (attached, parts) = parts;
+    for w in attached.unpick.warnings() {
+        eprintln!("dovetail relate: warning: {w}");
+    }
     let run = &parts.relate;
     let edges = &run.edges;
 
@@ -232,10 +331,18 @@ fn run_relate(args: Vec<String>) -> ExitCode {
         );
     }
     eprintln!("\ndovetail relate: {accepted_n} accepted, {review_n} to review");
-    if accepted_n > 0 {
-        println!("\n{}", constraint_ddl(edges).trim_end());
+    let derived = &attached.derived;
+    if !derived.is_empty() {
+        println!("\n{}", derived.views_sql().trim_end());
     }
-    match run_roles(&session, parts) {
+    if accepted_n > 0 {
+        let ddl = match derived.is_empty() {
+            true => constraint_ddl(edges),
+            false => derived.constraint_ddl(edges),
+        };
+        println!("\n{}", ddl.trim_end());
+    }
+    match attached.roles(parts) {
         Ok(model) => println!("\n{}", model.render_summary().trim_end()),
         Err(e) => {
             eprintln!("dovetail relate: {db}: scoring table roles: {e}");
@@ -349,11 +456,12 @@ fn run_survey(paths: &[PathBuf], nominations: Option<&Nominations>) -> ExitCode 
     }
 }
 
-const MODEL_USAGE: &str = "usage: dovetail model --db <duckdb> --pass <sample|full> --out <file> [--packages <dir>] [--base <file>] [--verify <file>] [--name <name>]";
+const MODEL_USAGE: &str = "usage: dovetail model --db <duckdb> --pass <sample|full> --out <file> [--packages <dir>] [--base <file>] [--verify <file>] [--name <name>] [--no-unpick]";
 
 const MODEL_HELP: &str = "\
 dovetail model --db <duckdb> --pass <sample|full> --out <file>
                [--packages <dir>] [--base <file>] [--verify <file>] [--name <name>]
+               [--no-unpick]
 
 Write an Ossie semantic model of the tables in a loaded DuckDB: its datasets and
 their fields, the joins between them, what each table is for, and the evidence
@@ -362,6 +470,12 @@ behind each decision. The database is only read.
 The sample pass discovers on a sample of each table and proposes the model. The
 full pass checks that proposal against every row, rewriting only grades and
 evidence; without a usable --verify it discovers afresh on the full data.
+
+A table with nested columns (STRUCT, LIST, MAP, JSON or VARIANT) is unpicked
+first: each nested column is extracted into a dataset of its own, neatened in
+place or kept nested, and the model says which. A proposed dataset's source is
+its query over the database's own tables. Extractions the --base model rejects
+stay nested, and its explorer's extracted datasets are measured with the rest.
 
 OPTIONS:
     --db <duckdb>           The DuckDB holding the tables.
@@ -376,6 +490,8 @@ OPTIONS:
     --verify <file>         For the full pass, the sample pass's model to check.
     --name <name>           The model's name. Defaults to the database file's
                             name without its extension.
+    --no-unpick             Leave nested columns as they landed and model the
+                            database's tables as they are.
 
 Warnings go to stderr, each line prefixed `dovetail model:`.
 ";
@@ -396,9 +512,14 @@ fn run_model_cmd(args: Vec<String>) -> ExitCode {
 
     let (mut db, mut pass, mut out) = (None, None, None);
     let (mut packages, mut base, mut verify, mut name) = (None, None, None, None);
+    let mut unpick = true;
     let mut args = args.into_iter();
     while let Some(flag) = args.next() {
         let slot = match flag.as_str() {
+            "--no-unpick" => {
+                unpick = false;
+                continue;
+            }
             "--db" => &mut db,
             "--pass" => &mut pass,
             "--out" => &mut out,
@@ -464,6 +585,7 @@ fn run_model_cmd(args: Vec<String>) -> ExitCode {
         verify: verify.map(PathBuf::from),
         name,
         typing: TypingRequest::Best,
+        unpick,
     };
     let (model, warnings) = match run_model(&req) {
         Ok(r) => r,

@@ -322,6 +322,15 @@ fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), 
     Ok(())
 }
 
+/// Whether the loaded FineType extension types a nested value in place:
+/// `ft_detail` binds over a `STRUCT`. The pinned release takes `VARCHAR` only,
+/// so this is false for it, and false when no extension is loaded. Binding is
+/// all it tries, so nothing runs.
+pub fn nested_support(conn: &duckdb::Connection) -> bool {
+    conn.prepare("SELECT ft_detail(x) FROM (SELECT {'a': 'x'} AS x)")
+        .is_ok()
+}
+
 /// `ft_detail` types five email addresses with a label ending `.email`.
 fn probe(conn: &duckdb::Connection) -> Result<(), String> {
     let expected = "expected ft_detail over five email addresses to give a label ending `.email`";

@@ -816,3 +816,17 @@ Tables and databases that could not be loaded or scored, and why.
 
 - gittables/return_on_invested_capital/HNP.parquet (floor): 1726 columns, more than the 1000 a lone table is scored with
 - gittables/return_on_invested_capital/HNP.parquet (profiled): 1726 columns, more than the 1000 a lone table is scored with
+
+# Nested baseline
+
+brewtrend landed by survey, unpicked with the proposer's weights as built (not tuned against this set) and scored against `nested/brewtrend.json`. Written by the `nested_corpus_eval` test's `brewtrend_baseline` with `DOVETAIL_UPDATE_RESULTS=1`; Homebrew publishes only the current day's files, so a later fetch may move the counts.
+
+The test asserts that every landing and derived SQL ran, that unpicking ran to the end, that at least one proposed table matched the key and that nothing the scorer can see is over-split; precision, recall and the rest are recorded, not asserted, since the key's own grouping caps precision.
+
+Kept retained is a lower bound. The scorer finds a kept column by the key's table name, so it cannot see one split inside a second-round table whose proposed name differs from the key's, and it never checks the kept columns of a key table no proposal matches. In this run, the tables made in a second round that the key does not have are `cask_language_variations_artifacts` (from `cask_language_variations.artifacts`).
+
+Stamp: fetched 2026-12-13, floor typing, dovetail 9805678
+
+| set | tables P / R | F | kept retained | simplified | keys | pointers | roles | extra | missed | over-split |
+|---|---|---|---|---|---|---|---|---|---|---|
+| brewtrend | 0.67 / 0.70 | 0.68 | 26/26 | 0/0 | 12/14 | 16/19 | 11/14 | cask_language_variations_artifacts, formula_build_dependency, formula_head_dependency, formula_open, formula_patched, formula_uses_from_macos, formula_uses_from_macos_bounds | cask_install, cask_rename, formula_dependency, formula_install, formula_versioned, formula_vulnerability | - |

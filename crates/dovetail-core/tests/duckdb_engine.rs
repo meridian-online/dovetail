@@ -61,3 +61,49 @@ fn the_release_extension_reports_the_pinned_version() {
 
     assert_eq!(version, format!("finetype {}", pinned_finetype_version()));
 }
+
+/// A discovery session, as landing's probe, never installs or autoloads an
+/// extension.
+#[test]
+fn a_discovery_session_installs_and_autoloads_nothing() {
+    use dovetail_core::evidence::Session;
+    use dovetail_core::finetype_ext::TypingRequest;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.duckdb");
+    duckdb::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE t AS SELECT 1 AS id;")
+        .unwrap();
+    let settings = |s: &Session| -> Vec<bool> {
+        ["autoinstall_known_extensions", "autoload_known_extensions"]
+            .iter()
+            .map(|setting| {
+                s.conn()
+                    .query_row(&format!("SELECT current_setting('{setting}')"), [], |r| {
+                        r.get(0)
+                    })
+                    .unwrap()
+            })
+            .collect()
+    };
+    // What a plain in-memory DuckDB has: the defaults an enrich session keeps.
+    let defaults: Vec<bool> = ["autoinstall_known_extensions", "autoload_known_extensions"]
+        .iter()
+        .map(|setting| {
+            duckdb::Connection::open_in_memory()
+                .unwrap()
+                .query_row(&format!("SELECT current_setting('{setting}')"), [], |r| {
+                    r.get(0)
+                })
+                .unwrap()
+        })
+        .collect();
+    assert!(defaults.iter().any(|&on| on), "{defaults:?}");
+    let relate = Session::attach(&path, TypingRequest::Floor).unwrap();
+    assert_eq!(settings(&relate), [false, false]);
+    let built =
+        Session::from_sql("CREATE TABLE t AS SELECT 1 AS id;", TypingRequest::Floor).unwrap();
+    assert_eq!(settings(&built), [false, false]);
+    let enrich = Session::attach_for_lakes(&path, TypingRequest::Floor).unwrap();
+    assert_eq!(settings(&enrich), defaults);
+}

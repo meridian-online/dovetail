@@ -7,6 +7,7 @@
 
 pub mod combine;
 pub mod datapackage;
+pub mod derived;
 pub mod detect;
 pub mod emit;
 pub mod enrich;
@@ -14,7 +15,11 @@ pub mod eval;
 pub mod evidence;
 pub mod finetype_ext;
 pub mod identifiers;
+pub mod landing;
+pub mod nested_eval;
+pub mod nested_evidence;
 pub mod nested_key;
+pub mod nested_type;
 pub mod nominations;
 pub mod ossie;
 pub mod packages;
@@ -28,6 +33,9 @@ pub mod structure;
 pub mod survey;
 pub mod transform;
 pub mod typing;
+pub mod unpick;
+pub mod unpick_run;
+pub mod unpick_sql;
 
 pub use detect::{Detector, SampledInput, ShapeHeuristicDetector};
 pub use nominations::{Nomination, Nominations};

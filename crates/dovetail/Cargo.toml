@@ -26,8 +26,9 @@ dovetail-core = { path = "../dovetail-core", default-features = false }
 anyhow = { workspace = true }
 # The CLI builds DuckDB in; dovetail-core leaves that to whatever links it.
 # Keep this spec in step with the pin in dovetail-core, or two libduckdb
-# builds get linked.
-duckdb = { version = "=1.20001.0", features = ["bundled"] }
+# builds get linked. The json and parquet extensions are compiled in, so
+# reading nested files installs nothing at run time.
+duckdb = { version = "=1.20001.0", features = ["bundled", "json", "parquet"] }
 serde_json = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]

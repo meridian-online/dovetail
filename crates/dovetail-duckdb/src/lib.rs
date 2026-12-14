@@ -9,10 +9,11 @@
 //! ```
 //!
 //! Each function takes one argument, the path of a DuckDB file, as the CLI
-//! does. The run attaches that file read-only to a private in-memory DuckDB and
-//! types its columns through FineType's extension when
-//! `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` name the pinned
-//! release, else by the model-free floor. It does not take an attached
+//! does. The run attaches that file read-only to a private in-memory DuckDB,
+//! unpicks its nested columns as `dovetail relate` does, and types its
+//! columns through FineType's extension when `DOVETAIL_FINETYPE_EXTENSION`
+//! and `FINETYPE_MODEL_DIR` name the pinned release, else by the model-free
+//! floor. It does not take an attached
 //! database's name: a table function has no connection to the database that
 //! called it, and the database handle DuckDB gives an extension is valid only
 //! while the extension loads.
@@ -59,6 +60,7 @@ function!(Relate, "dovetail_relate");
 function!(Roles, "dovetail_roles");
 function!(Folds, "dovetail_folds");
 function!(Combinations, "dovetail_combinations");
+function!(Unpick, "dovetail_unpick");
 
 struct DovetailFunction<N>(PhantomData<N>);
 
@@ -321,6 +323,7 @@ fn register(con: &duckdb::Connection) -> duckdb::Result<()> {
     con.register_table_function::<DovetailFunction<Roles>>(Roles::NAME)?;
     con.register_table_function::<DovetailFunction<Folds>>(Folds::NAME)?;
     con.register_table_function::<DovetailFunction<Combinations>>(Combinations::NAME)?;
+    con.register_table_function::<DovetailFunction<Unpick>>(Unpick::NAME)?;
     con.register_table_function::<EnrichFunction>("dovetail_enrich")?;
     Ok(())
 }

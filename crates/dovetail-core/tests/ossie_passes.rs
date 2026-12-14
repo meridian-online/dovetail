@@ -295,6 +295,7 @@ fn request(db: &Path, pass: Verified, verify: Option<PathBuf>) -> ModelRequest {
         verify,
         name: "retail".to_string(),
         typing: TypingRequest::Floor,
+        unpick: true,
     }
 }
 

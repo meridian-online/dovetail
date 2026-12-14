@@ -5,16 +5,26 @@
 //! evidence, cardinality, grade and warning, a dataset's row count, and a key the full
 //! data does not bear out.
 //! Nothing is moved, renamed, added or removed, so the analyst's view stays as it was.
+//!
+//! A table unpicking made, or rewrote, is read through its `source`; each pointer
+//! unpicking measured is measured again as one; and each neatening that rests on the
+//! sample (a list collapsed to its one element, a key-value list repacked into a
+//! struct) is checked on every row, with a warning when the full data does not bear
+//! it out.
 
 use std::collections::BTreeMap;
 
 use super::project::cardinality;
-use super::{Dataset, DecidedBy, Grade, Model, Relationship, Verified};
+use super::run::{bind, create_view, in_passes, Binding};
+use super::{Dataset, DecidedBy, Grade, Model, Relationship, SimplifiedColumn, Verified};
 use crate::evidence::{
-    self, edge_evidence_with, is_audit_name, ColumnEvidence, EdgeEvidence, EvidenceError, Pass,
+    self, edge_evidence_known, is_audit_name, ColumnEvidence, EdgeEvidence, EvidenceError, Pass,
     Session, FULL_PREFIX, VIEW_PREFIX,
 };
-use crate::relate::{edge_from_evidence, quote, Edge, EdgeStatus, CONF_HIGH};
+use crate::nested_type::{parse_type, NestedType};
+use crate::relate::{edge_from_evidence, quote, ColumnRef, Edge, EdgeStatus, Unpicked, CONF_HIGH};
+use crate::unpick::SimplifyKind;
+use crate::unpick_sql::{repack_duplicates_sql, repack_extras_sql, repack_keys_sql};
 
 /// Verify `proposal` on the full data `session` reads: an unsampled session built by
 /// [`Session::over`] over the run's source tables.
@@ -27,7 +37,17 @@ use crate::relate::{edge_from_evidence, quote, Edge, EdgeStatus, CONF_HIGH};
 /// `primary_key` whose columns repeat or are empty on the full data is removed, with a
 /// sentence saying so added to `role_evidence`.
 ///
-/// A combined dataset is read through its `source` query, run over the session's tables.
+/// A combined dataset is read through its `source` query, run over the session's tables,
+/// and so is a dataset unpicking made or rewrote, run over the database's tables
+/// (each name bound to the database's table of that name). Such a dataset whose key
+/// does not hold also gains a `warnings` entry saying so. A join out of a table unpicking made carries what unpicking knew of
+/// it (`unpicked`) into its measurement, as the sample pass did. Each collapsed list
+/// whose rows hold more than one element on the full data, each key-value list
+/// repacked into a struct whose keys go beyond the struct's fields or repeat within
+/// a row, and each repacked into a map whose keys repeat within a row,
+/// gets a `warning` on its `simplified_columns` entry; one in a table unpicking made
+/// is not checked, and its dataset's `warnings` say so.
+///
 /// An element that cannot be measured keeps its sample figures: a join among them is
 /// graded `possible` with a warning saying why, and a dataset says why in its
 /// `role_evidence`. Everything else, and every element the analyst decided, is returned
@@ -47,6 +67,9 @@ pub fn verify_full(mut proposal: Model, session: &Session) -> Model {
             d.meta
                 .role_evidence
                 .push(format!("not checked on the full data: {why}"));
+        }
+        if !d.meta.simplified_columns.is_empty() {
+            check_neatenings(d, relations.get(&d.name), session);
         }
     }
     // Each field's FineType label, by dataset and column: the proposal's typing.
@@ -84,15 +107,32 @@ struct Relation {
 
 /// Each dataset the session can read: a source table as the session holds it, and a
 /// combined dataset as a view over its `source`, created now, or why that view could not
-/// be made.
+/// be made. The explorer's datasets are made last, and may read one another and the
+/// tables unpicking made in any order: one is retried while another pass makes one
+/// ([`in_passes`]), so only one that never binds keeps its error.
 fn relations(proposal: &Model, session: &Session) -> BTreeMap<String, Result<Relation, String>> {
     let mut out = BTreeMap::new();
+    let explorers: Vec<&Dataset> = proposal
+        .datasets
+        .iter()
+        .filter(|d| d.meta.combination.is_none() && d.meta.decided_by != DecidedBy::Dovetail)
+        .filter(|d| from_source(d, session))
+        .collect();
     for d in &proposal.datasets {
+        if explorers.iter().any(|e| std::ptr::eq(*e, d)) {
+            continue;
+        }
         if let Some(c) = &d.meta.combination {
             let relation = combined_view(session, &d.name, &d.source, &c.parts).map(|sql| {
                 let mut dataset = evidence::Dataset::view(&d.name);
                 dataset.parts = c.parts.clone();
                 Relation { sql, dataset }
+            });
+            out.insert(d.name.clone(), relation);
+        } else if from_source(d, session) {
+            let relation = source_view(session, &d.name, &d.source).map(|sql| Relation {
+                sql,
+                dataset: evidence::Dataset::view(&d.name),
             });
             out.insert(d.name.clone(), relation);
         } else if session.full_relation(&d.name).is_some() {
@@ -106,7 +146,277 @@ fn relations(proposal: &Model, session: &Session) -> BTreeMap<String, Result<Rel
             );
         }
     }
+    let made = in_passes(&explorers, |d| source_view(session, &d.name, &d.source));
+    for (d, made) in explorers.iter().zip(made) {
+        let relation = made.map(|sql| Relation {
+            sql,
+            dataset: evidence::Dataset::view(&d.name),
+        });
+        out.insert(d.name.clone(), relation);
+    }
     out
+}
+
+/// Whether `d` is read through its `source` rather than as a table of the run: it was
+/// extracted from another dataset, or dovetail decided it and its source is not the
+/// table's own name.
+fn from_source(d: &Dataset, session: &Session) -> bool {
+    if d.meta.extracted_from.is_some() {
+        return true;
+    }
+    if d.meta.decided_by != DecidedBy::Dovetail {
+        return false;
+    }
+    match session
+        .full_relation(&d.name)
+        .and_then(|r| r.strip_prefix(FULL_PREFIX))
+    {
+        Some(quoted) => d.source != quoted && d.source != unquote(quoted),
+        None => false,
+    }
+}
+
+/// A quoted identifier's name.
+fn unquote(quoted: &str) -> String {
+    quoted
+        .strip_prefix('"')
+        .and_then(|q| q.strip_suffix('"'))
+        .map_or_else(|| quoted.to_string(), |q| q.replace("\"\"", "\""))
+}
+
+/// Create a view named `name` in the session over `source`, a query naming the
+/// database's tables as the database does. Returns the view's relation, or why it
+/// could not be made.
+fn source_view(session: &Session, name: &str, source: &str) -> Result<String, String> {
+    let bound = bind(session, source, Binding::File)
+        .map_err(|e| format!("its source cannot be read: {e}"))?;
+    let view = format!("{VIEW_PREFIX}{}", quote(name));
+    create_view(session, &view, &bound.sql)
+        .map_err(|e| format!("its source does not run as one query: {e}"))?;
+    Ok(view)
+}
+
+/// Check each of `d`'s neatenings that rests on its sample against the full data of
+/// the table it was made from, and set its `warning` when they disagree. `relation`
+/// is where `d` itself is read, which holds the repacked struct's fields. A dataset
+/// that is no table of the run was neatened in a table unpicking made, which the full
+/// data does not hold as such: its dataset says so instead.
+fn check_neatenings(
+    d: &mut Dataset,
+    relation: Option<&Result<Relation, String>>,
+    session: &Session,
+) {
+    let collapse = SimplifyKind::CollapseSingleton.as_str();
+    let repack = SimplifyKind::RepackStruct.as_str();
+    let repack_map = SimplifyKind::RepackMap.as_str();
+    let checked =
+        |s: &SimplifiedColumn| s.action == collapse || s.action == repack || s.action == repack_map;
+    let table = match session.full_relation(&d.name) {
+        Some(table) if d.meta.extracted_from.is_none() => table.to_string(),
+        _ => {
+            for s in d.meta.simplified_columns.iter().filter(|s| checked(s)) {
+                d.meta.warnings.push(format!(
+                    "{} was not checked on the full data: it was neatened in a table \
+                     unpicking made",
+                    s.column
+                ));
+            }
+            return;
+        }
+    };
+    let view = relation
+        .and_then(|r| r.as_ref().ok())
+        .map(|r| r.sql.clone());
+    let mut unchecked = Vec::new();
+    for s in d.meta.simplified_columns.iter_mut().filter(|s| checked(s)) {
+        let found = if s.action == collapse {
+            longer_lists(session, &table, &s.column)
+        } else if s.action == repack_map {
+            repeated_keys(session, &table, &s.column)
+        } else {
+            repack_drift(session, &table, view.as_deref(), &s.column)
+        };
+        match found {
+            Ok(found) => s.warning = found,
+            Err(e) => unchecked.push(format!(
+                "{} was not checked on the full data: {e}",
+                s.column
+            )),
+        }
+    }
+    d.meta.warnings.extend(unchecked);
+}
+
+/// The column path `path`, dotted, as its parts.
+fn segments(path: &str) -> Vec<String> {
+    path.split('.').map(str::to_string).collect()
+}
+
+/// The type at `path` in `relation`: its first part a column, the rest fields.
+fn type_at(session: &Session, relation: &str, path: &[String]) -> Result<NestedType, String> {
+    let column: String = session
+        .conn()
+        .query_row(
+            &format!("SELECT column_type FROM (DESCRIBE {relation}) WHERE column_name = ?"),
+            [&path[0]],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("{relation} has no column {}: {e}", path[0]))?;
+    let mut ty = parse_type(&column)?;
+    for field in &path[1..] {
+        ty = match ty {
+            NestedType::Struct(fields) => fields
+                .into_iter()
+                .find(|(n, _)| n == field)
+                .map(|(_, t)| t)
+                .ok_or_else(|| format!("no field {field}"))?,
+            other => return Err(format!("{} has no field {field}", other.to_sql())),
+        };
+    }
+    Ok(ty)
+}
+
+/// For a list collapsed to its one element: how many rows of `table` hold more than
+/// one, as a warning, or `None` when none does.
+fn longer_lists(session: &Session, table: &str, column: &str) -> Result<Option<String>, String> {
+    let path: Vec<String> = segments(column).iter().map(|p| quote(p)).collect();
+    let n: i64 = session
+        .conn()
+        .query_row(
+            &format!(
+                "SELECT count(*) FROM {table} WHERE len({}) > 1",
+                path.join(".")
+            ),
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    Ok((n > 0).then(|| {
+        let verb = if n == 1 { "holds" } else { "hold" };
+        format!(
+            "{} {verb} more than one element on the full data",
+            rows_of(n)
+        )
+    }))
+}
+
+/// For a key-value list repacked into a struct: the keys of `table`'s full data the
+/// struct in `view` has no field for, and the rows whose list names a key twice, as
+/// a warning, or `None` when there are neither.
+fn repack_drift(
+    session: &Session,
+    table: &str,
+    view: Option<&str>,
+    column: &str,
+) -> Result<Option<String>, String> {
+    let path = segments(column);
+    let ty = type_at(session, table, &path)?;
+    let view = view.ok_or("its dataset cannot be read")?;
+    let fields: Vec<String> = match type_at(session, view, &path)? {
+        NestedType::Struct(fields) => fields.into_iter().map(|(n, _)| n).collect(),
+        other => return Err(format!("it is a {}, not a struct", other.to_sql())),
+    };
+    let name = "dovetail_repacked";
+    let render = |sql: crate::unpick_sql::Template| sql.render(&|_| table.to_string());
+    let keys_sql = render(repack_keys_sql(name, &path, &ty)?);
+    let mut stmt = session
+        .conn()
+        .prepare(&keys_sql)
+        .map_err(|e| e.to_string())?;
+    let keys: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(0))
+        .and_then(|rows| rows.collect())
+        .map_err(|e| e.to_string())?;
+    let beyond: Vec<String> = keys.into_iter().filter(|k| !fields.contains(k)).collect();
+    let repeated = repeated_rows(session, table, &path, &ty)?;
+    let mut found = Vec::new();
+    if !beyond.is_empty() {
+        let (noun, pronoun) = match beyond.len() {
+            1 => ("key", "it"),
+            _ => ("keys", "them"),
+        };
+        found.push(format!(
+            "the full data holds {} {noun} beyond the sampled set: {}; a MAP would hold {pronoun}",
+            beyond.len(),
+            beyond
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    found.extend(repeat_warning(repeated));
+    found.extend(extras_warning(session, table, &path, &ty)?);
+    Ok((!found.is_empty()).then(|| found.join("; ")))
+}
+
+/// For a key-value list repacked into a map: the rows whose list names a key
+/// twice, as a warning, or `None` when there are none.
+fn repeated_keys(session: &Session, table: &str, column: &str) -> Result<Option<String>, String> {
+    let path = segments(column);
+    let ty = type_at(session, table, &path)?;
+    let found: Vec<String> = repeat_warning(repeated_rows(session, table, &path, &ty)?)
+        .into_iter()
+        .chain(extras_warning(session, table, &path, &ty)?)
+        .collect();
+    Ok((!found.is_empty()).then(|| found.join("; ")))
+}
+
+/// For a repacked key-value list whose structs carry fields beyond the key
+/// and the value: the rows of the full data filling them, which the repack
+/// dropped, as a warning, or `None` when none is filled.
+fn extras_warning(
+    session: &Session,
+    table: &str,
+    path: &[String],
+    ty: &NestedType,
+) -> Result<Option<String>, String> {
+    let Some((sql, extras)) = repack_extras_sql("dovetail_repacked", path, ty)? else {
+        return Ok(None);
+    };
+    let counts: Vec<i64> = session
+        .conn()
+        .query_row(&sql.render(&|_| table.to_string()), [], |r| {
+            (0..extras.len()).map(|i| r.get(i)).collect()
+        })
+        .map_err(|e| e.to_string())?;
+    let filled: Vec<(String, i64)> = extras
+        .into_iter()
+        .zip(counts)
+        .filter(|(_, n)| *n > 0)
+        .collect();
+    Ok((!filled.is_empty()).then(|| {
+        format!(
+            "on the full data, beyond the key and the value, {}, which the repack dropped",
+            crate::unpick_run::filled_text(&filled)
+        )
+    }))
+}
+
+/// How many rows of `table` hold a key-value list at `path` whose key repeats.
+fn repeated_rows(
+    session: &Session,
+    table: &str,
+    path: &[String],
+    ty: &NestedType,
+) -> Result<i64, String> {
+    let sql = repack_duplicates_sql("dovetail_repacked", path, ty)?.render(&|_| table.to_string());
+    session
+        .conn()
+        .query_row(&sql, [], |r| r.get(0))
+        .map_err(|e| e.to_string())
+}
+
+/// The warning for `repeated` rows repeating a key, when there are any.
+fn repeat_warning(repeated: i64) -> Option<String> {
+    (repeated > 0).then(|| {
+        let verb = if repeated == 1 { "repeats" } else { "repeat" };
+        format!(
+            "{} {verb} a key within one list on the full data; the first value was kept",
+            rows_of(repeated)
+        )
+    })
 }
 
 /// Create a view named `name` in the session over a combined dataset's `source`, each
@@ -129,10 +439,8 @@ fn combined_view(
         sql = sql.replace(&format!("FROM {relation}"), &format!("FROM {held}"));
     }
     let view = format!("{VIEW_PREFIX}{}", quote(name));
-    session
-        .conn()
-        .execute_batch(&format!("CREATE OR REPLACE VIEW {view} AS {sql}"))
-        .map_err(|e| format!("its source does not run: {e}"))?;
+    create_view(session, &view, &sql)
+        .map_err(|e| format!("its source does not run as one query: {e}"))?;
     Ok(view)
 }
 
@@ -191,6 +499,13 @@ fn verify_dataset(d: &mut Dataset, relation: &str, session: &Session) -> Result<
         ));
     }
     if !failed.is_empty() {
+        if d.meta.extracted_from.is_some() {
+            d.meta.warnings.push(format!(
+                "its key ({}) does not hold on the full data, so it has none: {}",
+                d.primary_key.join(", "),
+                failed.join("; ")
+            ));
+        }
         d.meta.role_evidence.extend(failed);
         d.primary_key.clear();
     }
@@ -228,13 +543,27 @@ fn measure(
     // Only `from` pointing at `to` is measured: the other way round would group the
     // many side's whole column for nothing.
     let reverse = |child: &str, parent: &str| child == r.to && parent == r.from;
-    let measured = edge_evidence_with(
+    // What unpicking knew of the join, as the sample pass measured it.
+    let unpicked = match r.meta.evidence.unpicked.as_deref() {
+        Some("parent") => Some(Unpicked::Parent),
+        Some("target") => Some(Unpicked::Target),
+        _ => None,
+    };
+    let known = |child: &ColumnRef, parent: &ColumnRef| {
+        let this = child.table == r.from
+            && child.column == *from_column
+            && parent.table == r.to
+            && parent.column == *to_column;
+        unpicked.filter(|_| this)
+    };
+    let measured = edge_evidence_known(
         session,
         &cols,
         &[from.dataset.clone(), to.dataset.clone()],
         Pass::Combined,
         &reverse,
         Vec::new(),
+        &known,
     )
     .map_err(|e| e.to_string())?;
     measured

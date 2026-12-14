@@ -3,6 +3,7 @@
 Each directory holds a deterministic `build.sql` and an `answer-key.json` that says what role every table should get. Later tests score dovetail's role calls against the key.
 
 - `retail/` is a small retail business at realistic size, using Brightfield's stand-in column names. Its tables cover every role but `bridge`, plus three pairs that combine: a partition (`suppliers_north`/`suppliers_south`), and two snapshots (`price_list_2024`/`price_list_2025`, `members_2024`/`members_2025`).
+- `nested-orders/` is a small shop whose orders carry one nested column of each kind: a list of structs with identity (`line_items`), a list of bare keys (`related_skus`), a struct and a list of free words that stay nested (`shipping_address`, `tags`), and three that are neatened in place (`attributes` as key and value pairs, `billing_contacts` always one element, `note` wrapping its text). `build.sql` loads them as an explorer would, `answer.sql` builds the answer's tables from them, and `answer-key.json` is a nested key (see `tests/role-corpus/nested/`): roles, keys, pointers, where each table is unpicked from, and what is kept or simplified. It has no folds or combinations.
 
 ## Answer-key format
 

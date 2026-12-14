@@ -1,0 +1,233 @@
+version: 0.2.0.dev0
+name: nested-orders
+datasets:
+- name: customers
+  source: customers
+  primary_key:
+  - customer_id
+  fields:
+  - name: customer_id
+    expression:
+      sql: customer_id
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: name
+    expression:
+      sql: name
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: email
+    expression:
+      sql: email
+    datatype: String
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"finetype":"identity.person.email","decided_by":"dovetail"}'
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"role":"entity","role_evidence":["typing: floor (floor requested)","customer_id unique across 40 rows; pointed at by orders","label columns: name","attribute columns: email","entity 1.00, ahead of reference 0.20"],"role_scores":{"entity":1.0,"event":0.0,"reference":0.2,"bridge":0.0,"snapshot":0.0,"unclear":0.0},"excluded":false,"decided_by":"dovetail","source_file":"","rows":40}'
+- name: orders
+  source: 'SELECT "order_id", "customer_id", "placed_at", "shipping_address", "tags", CASE WHEN len("attributes") > 0 THEN struct_pack("channel" := list_extract(list_transform(list_filter("attributes", lambda "dovetail_x": CAST("dovetail_x"."key" AS VARCHAR) = ''channel''), lambda "dovetail_x": "dovetail_x"."value"), 1), "colour" := list_extract(list_transform(list_filter("attributes", lambda "dovetail_x": CAST("dovetail_x"."key" AS VARCHAR) = ''colour''), lambda "dovetail_x": "dovetail_x"."value"), 1), "gift" := list_extract(list_transform(list_filter("attributes", lambda "dovetail_x": CAST("dovetail_x"."key" AS VARCHAR) = ''gift''), lambda "dovetail_x": "dovetail_x"."value"), 1), "promo" := list_extract(list_transform(list_filter("attributes", lambda "dovetail_x": CAST("dovetail_x"."key" AS VARCHAR) = ''promo''), lambda "dovetail_x": "dovetail_x"."value"), 1), "size" := list_extract(list_transform(list_filter("attributes", lambda "dovetail_x": CAST("dovetail_x"."key" AS VARCHAR) = ''size''), lambda "dovetail_x": "dovetail_x"."value"), 1), "source" := list_extract(list_transform(list_filter("attributes", lambda "dovetail_x": CAST("dovetail_x"."key" AS VARCHAR) = ''source''), lambda "dovetail_x": "dovetail_x"."value"), 1)) END AS "attributes", "billing_contacts"[1] AS "billing_contacts", "note"."#text" AS "note" FROM "orders" AS "dovetail_parent"'
+  primary_key:
+  - order_id
+  fields:
+  - name: order_id
+    expression:
+      sql: order_id
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: customer_id
+    expression:
+      sql: customer_id
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: placed_at
+    expression:
+      sql: placed_at
+    datatype: Date
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"finetype":"datetime.date.iso","decided_by":"dovetail"}'
+    dimension:
+      is_time: true
+  - name: shipping_address
+    expression:
+      sql: shipping_address
+    datatype: Opaque
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"finetype":"container.object.json","decided_by":"dovetail"}'
+  - name: tags
+    expression:
+      sql: tags
+    datatype: Opaque
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"finetype":"container.object.json_array","decided_by":"dovetail"}'
+  - name: attributes
+    expression:
+      sql: attributes
+    datatype: Opaque
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"finetype":"container.object.json","decided_by":"dovetail"}'
+  - name: billing_contacts
+    expression:
+      sql: billing_contacts
+    datatype: Opaque
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"finetype":"container.object.json","decided_by":"dovetail","nested_types":{"email":"identity.person.email"}}'
+  - name: note
+    expression:
+      sql: note
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"role":"event","role_evidence":["typing: floor (floor requested)","order_id unique across 200 rows; pointed at by orders_line_items, orders_related_skus","customer_id points at customers.customer_id; 40 distinct values across 200 rows, values repeat","placed_at is a time column, 100% filled, 200 distinct, varies within a parent","attribute columns: placed_at, shipping_address, tags, attributes, billing_contacts, note","event 1.00, ahead of entity 0.35"],"role_scores":{"entity":0.35,"event":1.0,"reference":0.0,"bridge":0.0,"snapshot":0.0,"unclear":0.0},"excluded":false,"decided_by":"dovetail","source_file":"","rows":200,"kept_nested":[{"column":"shipping_address","kept_as":"struct","reason":"a struct of named attributes (street, city, postcode)"},{"column":"tags","kept_as":"list","reason":"its values are no table''s keys: a bag of codes"}],"simplified_columns":[{"column":"attributes","action":"repack_struct","sql":"CASE WHEN len(\"attributes\") > 0 THEN struct_pack(\"channel\" := list_extract(list_transform(list_filter(\"attributes\", lambda \"dovetail_x\": CAST(\"dovetail_x\".\"key\" AS VARCHAR) = ''channel''), lambda \"dovetail_x\": \"dovetail_x\".\"value\"), 1), \"colour\" := list_extract(list_transform(list_filter(\"attributes\", lambda \"dovetail_x\": CAST(\"dovetail_x\".\"key\" AS VARCHAR) = ''colour''), lambda \"dovetail_x\": \"dovetail_x\".\"value\"), 1), \"gift\" := list_extract(list_transform(list_filter(\"attributes\", lambda \"dovetail_x\": CAST(\"dovetail_x\".\"key\" AS VARCHAR) = ''gift''), lambda \"dovetail_x\": \"dovetail_x\".\"value\"), 1), \"promo\" := list_extract(list_transform(list_filter(\"attributes\", lambda \"dovetail_x\": CAST(\"dovetail_x\".\"key\" AS VARCHAR) = ''promo''), lambda \"dovetail_x\": \"dovetail_x\".\"value\"), 1), \"size\" := list_extract(list_transform(list_filter(\"attributes\", lambda \"dovetail_x\": CAST(\"dovetail_x\".\"key\" AS VARCHAR) = ''size''), lambda \"dovetail_x\": \"dovetail_x\".\"value\"), 1), \"source\" := list_extract(list_transform(list_filter(\"attributes\", lambda \"dovetail_x\": CAST(\"dovetail_x\".\"key\" AS VARCHAR) = ''source''), lambda \"dovetail_x\": \"dovetail_x\".\"value\"), 1)) END","reason":"6 distinct keys, at most 1 per key in a row, 100% reused across rows: repack into a struct"},{"column":"billing_contacts","action":"collapse_singleton","sql":"\"billing_contacts\"[1]","reason":"always one record: collapse the list to it"},{"column":"note","action":"unwrap_text","sql":"\"note\".\"#text\"","reason":"unwrap its #text field in place"}]}'
+- name: orders_line_items
+  source: SELECT "order_id", "position", "dovetail_element"."sku" AS "sku", "dovetail_element"."qty" AS "qty", "dovetail_element"."unit_price" AS "unit_price" FROM (SELECT "order_id", generate_subscripts("line_items", 1) AS "position", unnest("line_items") AS "dovetail_element" FROM "orders" AS "dovetail_parent") AS "dovetail_rows" WHERE "dovetail_element" IS NOT NULL
+  primary_key:
+  - order_id
+  - position
+  fields:
+  - name: order_id
+    expression:
+      sql: order_id
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: position
+    expression:
+      sql: '"position"'
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: sku
+    expression:
+      sql: sku
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: qty
+    expression:
+      sql: qty
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: unit_price
+    expression:
+      sql: unit_price
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"role":"bridge","role_evidence":["typing: floor (floor requested)","order_id, position unique across 626 rows","order_id points at orders.order_id; 200 distinct values across 626 rows, values repeat","sku points at products.sku; 25 distinct values across 626 rows, values repeat","attribute columns: qty, unit_price","bridge 1.00, ahead of entity 0.75"],"role_scores":{"entity":0.75,"event":0.2,"reference":0.0,"bridge":1.0,"snapshot":0.0,"unclear":0.0},"excluded":false,"decided_by":"dovetail","source_file":"","rows":626,"extracted_from":{"dataset":"orders","column_path":["line_items"],"kind":"list_of_records"},"extraction_evidence":["extract orders_line_items as a list_of_records table: extracting scores 0.80, at least 0.2 ahead of keeping (0.35) and neatening (0.00)","its elements are records of 3 fields","up to 5 elements in a row, 3 at the median","sku points at products.sku (100% of its values)"],"extraction_scores":{"extract":0.8,"simplify":0.0,"keep":0.35}}'
+- name: orders_related_skus
+  source: SELECT DISTINCT "order_id", "related_sku" FROM (SELECT "order_id", unnest("related_skus") AS "related_sku" FROM "orders" AS "dovetail_parent") AS "dovetail_rows" WHERE "related_sku" IS NOT NULL
+  primary_key:
+  - order_id
+  - related_sku
+  fields:
+  - name: order_id
+    expression:
+      sql: order_id
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: related_sku
+    expression:
+      sql: related_sku
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"role":"bridge","role_evidence":["typing: floor (floor requested)","order_id, related_sku unique across 301 rows","order_id points at orders.order_id; 153 distinct values across 301 rows, values repeat","related_sku points at products.sku; 25 distinct values across 301 rows, values repeat","bridge 1.00, ahead of entity 0.55"],"role_scores":{"entity":0.55,"event":0.2,"reference":0.0,"bridge":1.0,"snapshot":0.0,"unclear":0.0},"excluded":false,"decided_by":"dovetail","source_file":"","rows":301,"extracted_from":{"dataset":"orders","column_path":["related_skus"],"kind":"list_of_keys"},"extraction_evidence":["extract orders_related_skus as a list_of_keys table: extracting scores 0.90, at least 0.2 ahead of keeping (0.35) and neatening (0.00)","100% of its 25 distinct values are products.sku","up to 3 elements in a row, 2 at the median"],"extraction_scores":{"extract":0.9,"simplify":0.0,"keep":0.35}}'
+- name: products
+  source: products
+  primary_key:
+  - sku
+  fields:
+  - name: sku
+    expression:
+      sql: sku
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: title
+    expression:
+      sql: title
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: price
+    expression:
+      sql: price
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"role":"entity","role_evidence":["typing: floor (floor requested)","sku unique across 25 rows; pointed at by orders_line_items, orders_related_skus","label columns: title","attribute columns: price","entity 1.00, ahead of reference 0.20"],"role_scores":{"entity":1.0,"event":0.0,"reference":0.2,"bridge":0.0,"snapshot":0.0,"unclear":0.0},"excluded":false,"decided_by":"dovetail","source_file":"","rows":25}'
+relationships:
+- name: orders_customers
+  from: orders
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - customer_id
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"grade":"likely","evidence":{"value_overlap":1.0,"orphans":0,"child_rows":200,"types_agree":true,"name_similarity":0.9},"cardinality":"N:1","verified":"sample","decided_by":"dovetail"}'
+- name: orders_line_items_orders
+  from: orders_line_items
+  to: orders
+  from_columns:
+  - order_id
+  to_columns:
+  - order_id
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"grade":"likely","evidence":{"value_overlap":1.0,"orphans":0,"child_rows":626,"types_agree":true,"name_similarity":0.9,"unpicked":"parent"},"cardinality":"N:1","verified":"sample","decided_by":"dovetail"}'
+- name: orders_line_items_products
+  from: orders_line_items
+  to: products
+  from_columns:
+  - sku
+  to_columns:
+  - sku
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"grade":"likely","evidence":{"value_overlap":1.0,"orphans":0,"child_rows":626,"types_agree":true,"name_similarity":0.7,"unpicked":"target"},"cardinality":"N:1","verified":"sample","decided_by":"dovetail"}'
+- name: orders_related_skus_orders
+  from: orders_related_skus
+  to: orders
+  from_columns:
+  - order_id
+  to_columns:
+  - order_id
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"grade":"likely","evidence":{"value_overlap":1.0,"orphans":0,"child_rows":301,"types_agree":true,"name_similarity":0.9,"unpicked":"parent"},"cardinality":"N:1","verified":"sample","decided_by":"dovetail"}'
+- name: orders_related_skus_products
+  from: orders_related_skus
+  to: products
+  from_columns:
+  - related_sku
+  to_columns:
+  - sku
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"grade":"likely","evidence":{"value_overlap":1.0,"orphans":0,"child_rows":301,"types_agree":true,"name_similarity":0.0,"unpicked":"target"},"cardinality":"N:1","verified":"sample","decided_by":"dovetail"}'
+custom_extensions:
+- vendor_name: MERIDIAN
+  data: '{"generator":"dovetail VERSION","pass":"sample","typing":{"source":"floor"},"sample_rows":50000}'

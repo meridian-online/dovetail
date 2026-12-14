@@ -10,7 +10,10 @@ use dovetail_core::evidence::{
     column_evidence, edge_evidence, Dataset, EdgeEvidence, Pass, Session,
 };
 use dovetail_core::finetype_ext::TypingRequest;
-use dovetail_core::relate::{discover, edge_from_evidence, run_session, ColumnRef, EdgeStatus};
+use dovetail_core::relate::{
+    discover, edge_from_evidence, run_session, ColumnRef, EdgeStatus, Unpicked, CONF_HIGH,
+    UNPICKED_TARGET,
+};
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -141,6 +144,7 @@ fn edge_from_evidence_is_pure() {
         parent_key_shaped: false,
         parent_duplicates: 0,
         parent_full_total: 5,
+        unpicked: None,
     };
     let edge = edge_from_evidence(&e);
     assert_eq!(edge.status, EdgeStatus::Accepted);
@@ -235,6 +239,7 @@ fn credit_candidate(parent_label: Option<&str>, shaped: bool) -> EdgeEvidence {
         parent_key_shaped: shaped,
         parent_duplicates: 0,
         parent_full_total: 25,
+        unpicked: None,
     }
 }
 
@@ -384,4 +389,145 @@ fn moderately_spread_integer_keys_are_key_shaped() {
     let e = untyped_exact_name("CAST(100 + i * 3 AS INTEGER)");
     assert!(e.parent_key_shaped);
     assert_eq!(edge_from_evidence(&e).status, EdgeStatus::Accepted);
+}
+
+/// `orders_related_skus.related_sku -> products.sku` as relate measures it:
+/// names that share nothing, no typing, every distinct value matched once
+/// `overlap` of them are found.
+fn related_sku(overlap: i64, unpicked: Option<Unpicked>) -> EdgeEvidence {
+    EdgeEvidence {
+        child: col("orders_related_skus", "related_sku"),
+        parent: col("products", "sku"),
+        child_total: 301,
+        child_distinct: 25,
+        parent_total: 25,
+        parent_distinct: 25,
+        overlap_distinct: overlap,
+        orphan_count: if overlap == 25 {
+            0
+        } else {
+            301 * (25 - overlap) / 25
+        },
+        name_similarity: 0.0,
+        semantic_similarity: 0.0,
+        child_label: None,
+        parent_label: None,
+        parent_key_shaped: false,
+        parent_duplicates: 0,
+        parent_full_total: 25,
+        unpicked,
+    }
+}
+
+#[test]
+fn a_column_unpicked_from_a_list_of_keys_is_accepted_on_full_overlap() {
+    let without = edge_from_evidence(&related_sku(25, None));
+    assert_eq!(without.status, EdgeStatus::Rejected);
+    let with = edge_from_evidence(&related_sku(25, Some(Unpicked::Target)));
+    assert_eq!(with.status, EdgeStatus::Accepted, "{}", with.reason);
+    assert!((with.confidence - (without.confidence + UNPICKED_TARGET)).abs() < 1e-9);
+    assert!(with
+        .reason
+        .ends_with("unpicked from a list of products.sku values"));
+    // The term alone, at full overlap, reaches the threshold.
+    const { assert!(UNPICKED_TARGET >= CONF_HIGH) };
+    // The other evidence is as measured.
+    assert_eq!(with.evidence.name_similarity, 0.0);
+    assert_eq!(with.evidence.value_overlap, 1.0);
+    assert_eq!(with.evidence.unpicked, Some(Unpicked::Target));
+    let fk = serde_json::to_value(with.to_foreign_key()).unwrap();
+    assert_eq!(fk["x-dovetailEvidence"]["unpicked"], "target");
+}
+
+#[test]
+fn lower_overlap_is_graded_down_not_accepted() {
+    // 20 of 25 is the proposer's 0.80 floor.
+    let full = edge_from_evidence(&related_sku(25, Some(Unpicked::Target)));
+    let floor = edge_from_evidence(&related_sku(20, Some(Unpicked::Target)));
+    assert!(floor.confidence < full.confidence);
+    assert_ne!(floor.status, EdgeStatus::Accepted, "{}", floor.reason);
+}
+
+#[test]
+fn an_edge_unpicking_did_not_find_scores_as_before() {
+    let e = credit_candidate(None, true);
+    let scored = edge_from_evidence(&e);
+    // The same measurements with the term: only confidence and reason move.
+    let mut known = e.clone();
+    known.unpicked = Some(Unpicked::Target);
+    let with = edge_from_evidence(&known);
+    assert_eq!(scored.evidence.unpicked, None);
+    assert_eq!(with.evidence.unpicked, Some(Unpicked::Target));
+    assert_eq!(
+        scored.evidence.name_similarity,
+        with.evidence.name_similarity
+    );
+    assert_eq!(scored.evidence.value_overlap, with.evidence.value_overlap);
+    assert_eq!(
+        scored.evidence.parent_key_likeness,
+        with.evidence.parent_key_likeness
+    );
+    assert_eq!(
+        scored.verification.orphan_count,
+        with.verification.orphan_count
+    );
+    assert_eq!(
+        scored.verification.child_total,
+        with.verification.child_total
+    );
+    assert_eq!(
+        scored.verification.parent_unique,
+        with.verification.parent_unique
+    );
+    assert!(with.confidence > scored.confidence);
+    assert_ne!(scored.reason, with.reason);
+    assert!(!scored.reason.contains("unpicked"), "{}", scored.reason);
+    let fk = serde_json::to_value(scored.to_foreign_key()).unwrap();
+    assert!(fk["x-dovetailEvidence"].get("unpicked").is_none());
+    // The confidence formula is untouched: (0.5 * 0.7 + 0.5 * 1.0) * likeness.
+    assert!(
+        (scored.confidence - 0.85 * scored.evidence.parent_key_likeness).abs() < 1e-9,
+        "{}",
+        scored.confidence
+    );
+}
+
+#[test]
+fn a_parent_pointer_is_accepted_by_construction() {
+    let mut e = related_sku(25, Some(Unpicked::Parent));
+    e.child = col("orders_line_items", "order_id");
+    e.parent = col("orders", "order_id");
+    let edge = edge_from_evidence(&e);
+    assert_eq!(edge.status, EdgeStatus::Accepted);
+    assert_eq!(edge.confidence, 1.0);
+    assert!(
+        edge.reason.starts_with("unpicked from orders"),
+        "{}",
+        edge.reason
+    );
+    // The measured evidence stays as measured.
+    assert_eq!(edge.evidence.name_similarity, 0.0);
+    assert_eq!(edge.verification.child_total, 301);
+}
+
+#[test]
+fn a_parent_pointer_to_a_key_that_repeats_is_graded_as_any_join() {
+    let mut e = related_sku(25, Some(Unpicked::Parent));
+    e.child = col("orders_line_items", "order_id");
+    e.parent = col("orders", "order_id");
+    e.name_similarity = 1.0;
+    e.parent_total = 26;
+    e.parent_duplicates = 1;
+    e.parent_full_total = 26;
+    let edge = edge_from_evidence(&e);
+    assert!(!edge.verification.parent_unique);
+    assert_ne!(edge.status, EdgeStatus::Accepted, "{}", edge.reason);
+    assert!(edge.confidence < 1.0, "{}", edge.confidence);
+    assert!(
+        edge.reason
+            .ends_with("; unpicked from orders, but its key order_id is not unique"),
+        "{}",
+        edge.reason
+    );
+    assert_eq!(edge.evidence.unpicked, Some(Unpicked::Parent));
 }

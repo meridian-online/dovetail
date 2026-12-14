@@ -20,6 +20,15 @@ pub struct Pointer {
     pub table: String,
 }
 
+/// Where a table's rows are unpicked from, for a scorer: the landed table and
+/// the column paths. An empty `paths` is the landed table itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Unpicks {
+    pub table: String,
+    #[serde(default)]
+    pub paths: Vec<String>,
+}
+
 /// Where a table's rows come from and what identifies them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NestedTable {
@@ -31,6 +40,9 @@ pub struct NestedTable {
     pub key: Vec<String>,
     #[serde(default)]
     pub points_at: Vec<Pointer>,
+    /// The landed table and column paths the rows are unpicked from.
+    #[serde(default)]
+    pub unpicks: Option<Unpicks>,
 }
 
 /// How a nested column is kept rather than unpicked into a table.
@@ -40,6 +52,19 @@ pub enum KeptAs {
     Struct,
     List,
     Map,
+    Variant,
+}
+
+impl KeptAs {
+    /// Its name as the answer keys spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KeptAs::Struct => "struct",
+            KeptAs::List => "list",
+            KeptAs::Map => "map",
+            KeptAs::Variant => "variant",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,6 +75,16 @@ pub struct KeptNested {
     pub why: String,
 }
 
+/// A column neatened in place rather than unpicked or kept as it landed.
+/// `action` is one of `unwrap_struct`, `unwrap_text`, `collapse_singleton`,
+/// `repack_struct`, `repack_map`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Simplified {
+    pub table: String,
+    pub column: String,
+    pub action: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NestedKey {
     pub name: String,
@@ -57,6 +92,8 @@ pub struct NestedKey {
     pub tables: BTreeMap<String, NestedTable>,
     #[serde(default)]
     pub kept_nested: Vec<KeptNested>,
+    #[serde(default)]
+    pub simplified: Vec<Simplified>,
 }
 
 /// Read a nested key. Table names are lower-cased, as role keys' are.
@@ -80,6 +117,14 @@ pub fn load_nested_key(path: &Path) -> Result<NestedKey, String> {
     key.tables = tables;
     for k in &mut key.kept_nested {
         k.table = k.table.to_lowercase();
+    }
+    for s in &mut key.simplified {
+        s.table = s.table.to_lowercase();
+    }
+    for t in key.tables.values_mut() {
+        if let Some(u) = &mut t.unpicks {
+            u.table = u.table.to_lowercase();
+        }
     }
     Ok(key)
 }
@@ -118,8 +163,9 @@ pub fn created_tables(sql: &str) -> BTreeSet<String> {
 
 /// What is wrong with a nested key on its own terms, needing no data: every
 /// table has files, a key, and pointers at tables of the key with a one-column
-/// key; every kept column names a table of the key; and the tables are
-/// exactly those the role tables list and the SQL creates.
+/// key; every kept or simplified column names a table of the key; every
+/// table is unpicked from a table of the key (a root, from itself); and the
+/// tables are exactly those the role tables list and the SQL creates.
 pub fn consistency_problems(
     key: &NestedKey,
     role_tables: &BTreeSet<String>,
@@ -146,12 +192,29 @@ pub fn consistency_problems(
                 Some(_) => {}
             }
         }
+        if let Some(u) = &t.unpicks {
+            let own_root = u.paths.is_empty() && u.table == *name;
+            if !own_root && !key.tables.contains_key(&u.table) {
+                problems.push(format!(
+                    "`{name}` unpicks `{}`, not a table of the key",
+                    u.table
+                ));
+            }
+        }
     }
     for k in &key.kept_nested {
         if !key.tables.contains_key(&k.table) {
             problems.push(format!(
                 "kept `{}.{}`: no such table in the key",
                 k.table, k.column
+            ));
+        }
+    }
+    for s in &key.simplified {
+        if !key.tables.contains_key(&s.table) {
+            problems.push(format!(
+                "simplified `{}.{}`: no such table in the key",
+                s.table, s.column
             ));
         }
     }
@@ -189,6 +252,7 @@ mod tests {
                     table: t.to_string(),
                 })
                 .collect(),
+            unpicks: None,
         }
     }
 
@@ -234,6 +298,7 @@ mod tests {
                 kept_as: KeptAs::List,
                 why: "plain".into(),
             }],
+            simplified: Vec::new(),
         };
         let names = set(&["parent", "child"]);
         assert_eq!(
@@ -257,6 +322,7 @@ mod tests {
                 kept_as: KeptAs::Map,
                 why: "x".into(),
             }],
+            simplified: Vec::new(),
         };
         let problems = consistency_problems(
             &key,
@@ -271,6 +337,43 @@ mod tests {
             "`extra_role` has a role but no source or key",
             "`child` is not built by the SQL",
             "the SQL builds `extra_sql`, which the key does not list",
+        ] {
+            assert!(
+                problems.iter().any(|p| p == expected),
+                "missing `{expected}` in {problems:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn where_a_table_is_unpicked_from_must_be_a_table_of_the_key() {
+        let mut child = table(&["id", "n"], &[("id", "parent")]);
+        child.unpicks = Some(Unpicks {
+            table: "ghost".into(),
+            paths: vec!["items".into()],
+        });
+        let mut parent = table(&["id"], &[]);
+        parent.unpicks = Some(Unpicks {
+            table: "elsewhere".into(),
+            paths: Vec::new(),
+        });
+        let key = NestedKey {
+            name: "t".into(),
+            source: "s".into(),
+            tables: BTreeMap::from([("parent".into(), parent), ("child".into(), child)]),
+            kept_nested: Vec::new(),
+            simplified: vec![Simplified {
+                table: "nowhere".into(),
+                column: "c".into(),
+                action: "unwrap_text".into(),
+            }],
+        };
+        let names = set(&["parent", "child"]);
+        let problems = consistency_problems(&key, &names, &names);
+        for expected in [
+            "`child` unpicks `ghost`, not a table of the key",
+            "`parent` unpicks `elsewhere`, not a table of the key",
+            "simplified `nowhere.c`: no such table in the key",
         ] {
             assert!(
                 problems.iter().any(|p| p == expected),

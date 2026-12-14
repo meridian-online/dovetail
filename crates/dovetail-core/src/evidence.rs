@@ -142,9 +142,124 @@ pub enum EvidenceError {
     Session(String),
 }
 
+/// How a session's queries name the relations unpicking moved aside: the
+/// relation a rewritten table was read from before, which its new view and
+/// its children read. A schema of `src` other than `main`, so nothing lists
+/// it as a table, and in `src` so one transaction holds the whole rewrite.
+pub(crate) const BASE_SCHEMA: &str = "src.unpick_base";
+
+/// How a session with full relations names a derived relation's view over
+/// the full data.
+pub(crate) const DERIVED_FULL_SCHEMA: &str = "src.unpick_full";
+
+/// What a session has derived in `src`: kept apart so a failed rewrite can
+/// put it back as it was.
+#[derive(Debug, Clone, Default)]
+struct Derivations {
+    /// The query behind each view of `src.main` the session made, by name.
+    view_sources: BTreeMap<String, String>,
+    /// Where each relation moved aside is read from now, by its name.
+    bases: BTreeMap<String, String>,
+    /// Its full data, for a session with full relations.
+    base_full: BTreeMap<String, String>,
+    /// The names taken in [`BASE_SCHEMA`].
+    base_names: BTreeSet<String>,
+    /// The relations of `src.main` [`Session::define_derived`] made.
+    derived: BTreeSet<String>,
+    /// The query behind each derived relation's view over the full data.
+    full_sources: BTreeMap<String, String>,
+    /// What unpicking found of each table it proposed, by name.
+    shapes: BTreeMap<String, DerivedShape>,
+    /// Each `src` relation whose rows are a table of the attached file's,
+    /// so it can be numbered by that table's `rowid`, by name.
+    file_rows: BTreeMap<String, FileRows>,
+}
+
+/// Where a `src` relation's rows come from in the attached file, so they can
+/// be numbered by its `rowid` with no copy.
+#[derive(Debug, Clone)]
+struct FileRows {
+    /// The file's table, qualified.
+    table: String,
+    /// The table's columns the relation leaves out, quoted.
+    exclude: Vec<String>,
+    /// For a sampled relation (a copy), the table pairing each of its rows'
+    /// `rowid` (`sample_row`) with the file table's (`file_row`).
+    map: Option<String>,
+}
+
+/// The schema holding each sampled table's rows' places in the file.
+const SAMPLE_ROWS_SCHEMA: &str = "memory.sample_rows";
+
+/// The column a sample is drawn with, holding each row's place in the file,
+/// and dropped from the copy; suffixed `_2`, `_3` while the table has a
+/// column of that name.
+const FILE_ROW: &str = "dovetail_file_row";
+
+/// How [`Session::move_to_base`] numbers a relation's rows as
+/// [`crate::unpick::PARENT_ROW`].
+pub(crate) enum Numbering<'a> {
+    /// By the `rowid` of the file table the rows are, read in place; only
+    /// for a relation [`Session::numbers_by_rowid`].
+    Rowid,
+    /// By this template's query (as [`crate::unpick_sql::numbered_sql`]
+    /// gives), held once as a table.
+    Held(&'a crate::unpick_sql::Template),
+}
+
+/// ` EXCLUDE (a, b)`, or nothing for no columns.
+fn exclude(columns: &[String]) -> String {
+    if columns.is_empty() {
+        String::new()
+    } else {
+        format!(" EXCLUDE ({})", columns.join(", "))
+    }
+}
+
+/// Whether `name` is a table of the attached file (`"full".main`) whose
+/// `rowid` reads its row id: a table, not a view, with no column of its own
+/// named `rowid` in any case, which would shadow it.
+pub(crate) fn has_file_rowid(conn: &Connection, name: &str) -> Result<bool, EvidenceError> {
+    Ok(conn.query_row(
+        "SELECT count(*) > 0 FROM duckdb_tables() t \
+         WHERE t.database_name = 'full' AND t.schema_name = 'main' AND t.table_name = ? \
+           AND NOT EXISTS (SELECT 1 FROM duckdb_columns() c \
+                           WHERE c.database_name = 'full' AND c.schema_name = 'main' \
+                             AND c.table_name = t.table_name AND lower(c.column_name) = 'rowid')",
+        [name],
+        |r| r.get(0),
+    )?)
+}
+
+/// What unpicking found of a table it proposed: its key, checked on its rows,
+/// and the pointers it measured.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DerivedShape {
+    /// The key, checked on the table's rows; empty when none held.
+    pub key: Vec<String>,
+    /// Each pointer, sorted by column: to the parent first, then each target.
+    pub pointers: Vec<KnownPointer>,
+}
+
+/// A pointer unpicking measured from a table it proposed: a parent pointer
+/// to its parent's key, or a target to the key of the table its values lie
+/// in. Relationship discovery measures every one as a candidate, whatever its
+/// names, and grades it like any other.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct KnownPointer {
+    pub child: ColumnRef,
+    pub parent: ColumnRef,
+    /// Whether it points at the table it was unpicked from.
+    pub to_parent: bool,
+}
+
 /// An in-memory DuckDB with the analyst's database attached as `src`.
 pub struct Session {
     conn: Connection,
+    /// Whether `src` is the attached file itself, which nothing may be
+    /// derived beside.
+    src_is_file: bool,
+    derivations: Derivations,
     /// Which typing labels this session's columns.
     pub typing: TypingSource,
     /// The attached database's path, or `:memory:` for one built in memory.
@@ -175,25 +290,98 @@ pub enum SessionTyping {
 pub type LabelKey = (String, String, String);
 
 impl Session {
-    /// Attach the DuckDB file at `db_path` read-only.
+    /// Attach the DuckDB file at `db_path` read-only, for discovery: the
+    /// session installs and autoloads no extension.
     pub fn attach(db_path: &Path, typing: TypingRequest) -> Result<Session, EvidenceError> {
+        Session::attach_with(db_path, typing, true)
+    }
+
+    /// As [`Session::attach`], but DuckDB's extension autoinstall and
+    /// autoload keep their defaults, for a session that attaches DuckLake
+    /// catalogues: a lake whose metadata is in SQLite or Postgres, or whose
+    /// data files are on `https` or S3, needs DuckDB to load that extension
+    /// on demand.
+    pub fn attach_for_lakes(
+        db_path: &Path,
+        typing: TypingRequest,
+    ) -> Result<Session, EvidenceError> {
+        Session::attach_with(db_path, typing, false)
+    }
+
+    fn attach_with(
+        db_path: &Path,
+        typing: TypingRequest,
+        discovery: bool,
+    ) -> Result<Session, EvidenceError> {
         let path = db_path.to_str().ok_or_else(|| {
             EvidenceError::Session(format!(
                 "the database path {} is not valid UTF-8",
                 db_path.display()
             ))
         })?;
-        let conn = open()?;
+        let conn = open(discovery)?;
         conn.execute_batch(&format!(
             "ATTACH '{}' AS src (READ_ONLY)",
             path.replace('\'', "''")
         ))?;
-        Ok(Self::with_typing(conn, typing, path))
+        let mut session = Self::with_typing(conn, typing, path);
+        session.src_is_file = true;
+        Ok(session)
+    }
+
+    /// As [`Session::attach`], but `src` is an in-memory catalogue of one view
+    /// per table of the file, which is attached read-only as `"full"`, so
+    /// views can be added beside them.
+    pub fn attach_unpicked(
+        db_path: &Path,
+        typing: TypingRequest,
+    ) -> Result<Session, EvidenceError> {
+        Session::attach(db_path, typing)?.into_unpicked()
+    }
+
+    /// This session, its file attached as `"full"` and `src` made an
+    /// in-memory catalogue of one view per table and view of the file's
+    /// `main` schema, each selecting all of it. Typing already loaded stays.
+    /// A session whose `src` is not the file is returned as it is.
+    pub(crate) fn into_unpicked(mut self) -> Result<Session, EvidenceError> {
+        if !self.src_is_file {
+            return Ok(self);
+        }
+        let mut names: Vec<String> = list_columns(&self.conn, "src")?
+            .into_iter()
+            .map(|c| c.table)
+            .collect();
+        names.dedup();
+        self.conn.execute_batch(&format!(
+            "DETACH src; ATTACH '{}' AS \"full\" (READ_ONLY); ATTACH ':memory:' AS src;",
+            self.source.replace('\'', "''")
+        ))?;
+        for name in names {
+            let table = format!("{FULL_PREFIX}{}", quote(&name));
+            let select = format!("SELECT * FROM {table}");
+            self.conn.execute_batch(&format!(
+                "CREATE VIEW {SESSION_PREFIX}{} AS {select}",
+                quote(&name)
+            ))?;
+            if has_file_rowid(&self.conn, &name)? {
+                self.derivations.file_rows.insert(
+                    name.clone(),
+                    FileRows {
+                        table,
+                        exclude: Vec::new(),
+                        map: None,
+                    },
+                );
+            }
+            self.derivations.view_sources.insert(name, select);
+        }
+        self.src_is_file = false;
+        Ok(self)
     }
 
     /// Build `src` in memory by running `build_sql` inside it.
     pub fn from_sql(build_sql: &str, typing: TypingRequest) -> Result<Session, EvidenceError> {
-        let conn = open()?;
+        let conn = open(true)?;
         conn.execute_batch("ATTACH ':memory:' AS src; USE src;")?;
         conn.execute_batch(build_sql)?;
         conn.execute_batch("USE memory;")?;
@@ -224,7 +412,7 @@ impl Session {
                 db.display()
             ))
         })?;
-        let conn = open()?;
+        let conn = open(true)?;
         conn.execute_batch(&format!(
             "ATTACH '{}' AS \"full\" (READ_ONLY); ATTACH ':memory:' AS src;",
             path.replace('\'', "''")
@@ -232,6 +420,8 @@ impl Session {
         let full = list_columns(&conn, "full")?;
         let mut full_relations = BTreeMap::new();
         let mut full_rows = BTreeMap::new();
+        let mut view_sources = BTreeMap::new();
+        let mut file_rows = BTreeMap::new();
         for t in tables {
             let present: Vec<String> = full
                 .iter()
@@ -247,7 +437,47 @@ impl Session {
             let target = format!("{SESSION_PREFIX}{}", quote(&t.name));
             let rows: i64 =
                 conn.query_row(&format!("SELECT count(*) FROM {from}"), [], |r| r.get(0))?;
+            // Only a table that may be unpicked (one holding a nested
+            // column) is numbered by its rows' places in the file; any other
+            // is read and sampled exactly as it always was, with no query
+            // beyond those.
+            let own: Vec<&ListedColumn> = full.iter().filter(|c| c.table == t.relation).collect();
+            let nested = own.iter().any(|c| {
+                crate::nested_type::parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested())
+            });
+            let in_file = nested && has_file_rowid(&conn, &t.relation)?;
+            let mut map = None;
             match sample {
+                Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) && in_file => {
+                    // The sample is drawn with each row's place in the file,
+                    // kept beside it, so it numbers its rows as the file does.
+                    let place = format!("{SAMPLE_ROWS_SCHEMA}.{}", quote(&t.name));
+                    let mut file_row = FILE_ROW.to_string();
+                    let mut k = 2;
+                    while own.iter().any(|c| c.column.eq_ignore_ascii_case(&file_row)) {
+                        file_row = format!("{FILE_ROW}_{k}");
+                        k += 1;
+                    }
+                    let mut drop = present.clone();
+                    drop.push(quote(&file_row));
+                    with_one_thread(&conn, |conn| {
+                        conn.execute_batch(&format!(
+                            "CREATE TEMP TABLE dovetail_sample AS \
+                             SELECT rowid AS {fr}, * FROM {from} \
+                             USING SAMPLE reservoir({n} ROWS) REPEATABLE (42); \
+                             CREATE TABLE {target} AS \
+                             SELECT * EXCLUDE ({drop}) FROM dovetail_sample ORDER BY rowid; \
+                             CREATE SCHEMA IF NOT EXISTS {SAMPLE_ROWS_SCHEMA}; \
+                             CREATE TABLE {place} AS \
+                             SELECT rowid AS sample_row, {fr} AS file_row FROM dovetail_sample; \
+                             DROP TABLE dovetail_sample;",
+                            fr = quote(&file_row),
+                            drop = drop.join(", ")
+                        ))?;
+                        Ok(())
+                    })?;
+                    map = Some(place);
+                }
                 Some(n) if rows > i64::try_from(n).unwrap_or(i64::MAX) => {
                     with_one_thread(&conn, |conn| {
                         conn.execute_batch(&format!(
@@ -258,7 +488,26 @@ impl Session {
                     })?
                 }
                 Some(_) => conn.execute_batch(&format!("CREATE TABLE {target} AS {select}"))?,
-                None => conn.execute_batch(&format!("CREATE VIEW {target} AS {select}"))?,
+                None => {
+                    conn.execute_batch(&format!("CREATE VIEW {target} AS {select}"))?;
+                    view_sources.insert(t.name.clone(), select);
+                }
+            }
+            // A sample is numbered through its map; a view, or a whole copy,
+            // holds the file table's rows, so it is numbered by reading them.
+            // A sample drawn without a map has no numbering of the file's.
+            let unmapped_sample = sample
+                .is_some_and(|n| rows > i64::try_from(n).unwrap_or(i64::MAX))
+                && map.is_none();
+            if in_file && !unmapped_sample {
+                file_rows.insert(
+                    t.name.clone(),
+                    FileRows {
+                        table: from.clone(),
+                        exclude: present.clone(),
+                        map,
+                    },
+                );
             }
             full_relations.insert(t.name.clone(), from);
             full_rows.insert(t.name.clone(), rows);
@@ -267,6 +516,8 @@ impl Session {
             SessionTyping::Request(request) => Self::with_typing(conn, request, path),
             SessionTyping::Packages => Session {
                 conn,
+                src_is_file: false,
+                derivations: Derivations::default(),
                 typing: TypingSource::Packages,
                 source: path.to_string(),
                 known_labels: BTreeMap::new(),
@@ -290,6 +541,8 @@ impl Session {
         session.full_relations = full_relations;
         session.full_rows = full_rows;
         session.sample = sample;
+        session.derivations.view_sources = view_sources;
+        session.derivations.file_rows = file_rows;
         Ok(session)
     }
 
@@ -333,6 +586,8 @@ impl Session {
         let typing = finetype_ext::load(&conn, typing);
         Session {
             conn,
+            src_is_file: false,
+            derivations: Derivations::default(),
             typing,
             source: source.to_string(),
             known_labels: BTreeMap::new(),
@@ -343,11 +598,318 @@ impl Session {
     }
 }
 
+impl Session {
+    /// Whether the `src` relation `name` is one unpicking derived: a table
+    /// it proposed or a parent it rewrote (see [`crate::unpick_run::apply`]).
+    pub fn is_derived(&self, name: &str) -> bool {
+        self.derivations.derived.contains(name)
+    }
+
+    /// Where the session holds the rows of its table `name` as they were before
+    /// unpicking rewrote it: the relation moved aside, or the `src` relation.
+    pub(crate) fn held_relation(&self, name: &str) -> String {
+        self.derivations
+            .bases
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| format!("{SESSION_PREFIX}{}", quote(name)))
+    }
+
+    /// Whether the `src` relation `name` is the rows of a table of the
+    /// attached file, or a sample of them, so [`Numbering::Rowid`] numbers it
+    /// by that table's `rowid`, reproducibly and with no copy of the file.
+    pub(crate) fn numbers_by_rowid(&self, name: &str) -> bool {
+        self.derivations.file_rows.contains_key(name)
+    }
+
+    /// What unpicking found of the table `name` it proposed; `None` for any
+    /// other table, a parent it rewrote included.
+    pub fn derived_shape(&self, name: &str) -> Option<&DerivedShape> {
+        self.derivations.shapes.get(name)
+    }
+
+    /// Each pointer unpicking measured that relate takes as evidence, with
+    /// what it knew: a table's one parent pointer as [`relate::Unpicked::Parent`]
+    /// (a parent key of several columns is no single-column edge, so its
+    /// pointers are left to discovery), and each target as
+    /// [`relate::Unpicked::Target`]. Empty for a session it did not touch.
+    pub fn known_edges(&self) -> BTreeMap<(ColumnRef, ColumnRef), relate::Unpicked> {
+        let mut out = BTreeMap::new();
+        for shape in self.derivations.shapes.values() {
+            let parents = shape.pointers.iter().filter(|p| p.to_parent).count();
+            for p in &shape.pointers {
+                let kind = match (p.to_parent, parents) {
+                    (true, 1) => relate::Unpicked::Parent,
+                    (true, _) => continue,
+                    (false, _) => relate::Unpicked::Target,
+                };
+                out.insert((p.child.clone(), p.parent.clone()), kind);
+            }
+        }
+        out
+    }
+
+    /// Every pointer unpicking measured, by table then column; empty for a
+    /// session it did not touch.
+    pub fn known_pointers(&self) -> Vec<&KnownPointer> {
+        self.derivations
+            .shapes
+            .values()
+            .flat_map(|d| &d.pointers)
+            .collect()
+    }
+
+    /// Record what unpicking found of the table `name` it proposed. Part of
+    /// the rewrite, so a failed one forgets it.
+    pub(crate) fn record_shape(&mut self, name: &str, shape: DerivedShape) {
+        self.derivations.shapes.insert(name.to_string(), shape);
+    }
+
+    /// Forget what unpicking found of the relation `name` (case ignored),
+    /// once something else stands under that name: its shape, and every
+    /// pointer into it, so its key and joins are discovered afresh.
+    pub(crate) fn forget_shape(&mut self, name: &str) {
+        let shapes = &mut self.derivations.shapes;
+        shapes.retain(|n, _| !n.eq_ignore_ascii_case(name));
+        for shape in shapes.values_mut() {
+            shape
+                .pointers
+                .retain(|p| !p.parent.table.eq_ignore_ascii_case(name));
+        }
+    }
+
+    pub(crate) fn refuse_file(&self) -> Result<(), EvidenceError> {
+        if self.src_is_file {
+            return Err(EvidenceError::Session(format!(
+                "{} is attached as src itself, so nothing can be derived beside its tables; \
+                 attach it with Session::attach_unpicked",
+                self.source
+            )));
+        }
+        Ok(())
+    }
+
+    /// Run `body` as one transaction over `src`: when it fails, every
+    /// relation it made or moved is put back and the session's record of
+    /// them restored, so `src` is never left half rewritten. `body` must not
+    /// write outside `src`, since one transaction writes one database, and
+    /// must not run a statement expected to fail, since DuckDB then aborts
+    /// the transaction.
+    pub(crate) fn rewrite<T>(
+        &mut self,
+        body: impl FnOnce(&mut Session) -> Result<T, EvidenceError>,
+    ) -> Result<T, EvidenceError> {
+        self.refuse_file()?;
+        let saved = (
+            self.derivations.clone(),
+            self.full_relations.clone(),
+            self.full_rows.clone(),
+        );
+        self.conn.execute_batch("BEGIN TRANSACTION")?;
+        let result = body(self).and_then(|v| {
+            self.conn.execute_batch("COMMIT")?;
+            Ok(v)
+        });
+        if result.is_err() {
+            // A failed COMMIT has already ended the transaction; ROLLBACK
+            // then has nothing to undo and its error says only that.
+            let _ = self.conn.execute_batch("ROLLBACK");
+            (self.derivations, self.full_relations, self.full_rows) = saved;
+        }
+        result
+    }
+
+    /// Move the `src` relation `name` aside into [`BASE_SCHEMA`], so a view
+    /// of that name can read it: a view the session made is recreated there
+    /// from its query, any other relation copied as a table, and the original
+    /// dropped. With `numbered`, the rows are numbered as
+    /// [`crate::unpick::PARENT_ROW`] first. [`Numbering::Rowid`] numbers a
+    /// table of the attached file by its `rowid` in a view, with no copy, and
+    /// a sample of one through the places it was drawn with, so the sample
+    /// and the full data carry the same numbers. [`Numbering::Held`] copies
+    /// the query's rows into a table, held once so every reader sees one
+    /// numbering; its full data, for a session with full relations, is the
+    /// same query over the full relation, numbered afresh by each reader, so
+    /// that numbering is not reproducible.
+    pub(crate) fn move_to_base(
+        &mut self,
+        name: &str,
+        numbered: Option<Numbering>,
+    ) -> Result<(), EvidenceError> {
+        self.refuse_file()?;
+        let current = format!("{SESSION_PREFIX}{}", quote(name));
+        let is_view: bool = self.conn.query_row(
+            "SELECT count(*) > 0 FROM duckdb_views() \
+             WHERE database_name = 'src' AND schema_name = 'main' AND view_name = ?",
+            [name],
+            |r| r.get(0),
+        )?;
+        let mut base_name = name.to_string();
+        let mut n = 2;
+        while self
+            .derivations
+            .base_names
+            .contains(&base_name.to_lowercase())
+        {
+            base_name = format!("{name}_{n}");
+            n += 1;
+        }
+        let base = format!("{BASE_SCHEMA}.{}", quote(&base_name));
+        let source = self.derivations.view_sources.get(name).cloned();
+        let file = self.derivations.file_rows.get(name).cloned();
+        let pr = quote(crate::unpick::PARENT_ROW);
+        let create = match (&numbered, &source, &file) {
+            (Some(Numbering::Rowid), _, Some(f)) => match &f.map {
+                None => format!(
+                    "CREATE VIEW {base} AS SELECT rowid AS {pr}, *{} FROM {}",
+                    exclude(&f.exclude),
+                    f.table
+                ),
+                Some(map) => format!(
+                    "CREATE TABLE {base} AS SELECT m.file_row AS {pr}, s.* \
+                     FROM {current} s JOIN {map} m ON s.rowid = m.sample_row \
+                     ORDER BY m.sample_row"
+                ),
+            },
+            (Some(Numbering::Rowid), _, None) => {
+                return Err(EvidenceError::Session(format!(
+                    "{name} is not a table of the attached file, so it has no rowid to number by"
+                )))
+            }
+            (Some(Numbering::Held(t)), _, _) => {
+                format!("CREATE TABLE {base} AS {}", t.render(&|_| current.clone()))
+            }
+            (None, Some(select), _) if is_view => format!("CREATE VIEW {base} AS {select}"),
+            (None, _, _) => format!("CREATE TABLE {base} AS SELECT * FROM {current}"),
+        };
+        let drop = if is_view { "DROP VIEW" } else { "DROP TABLE" };
+        self.conn.execute_batch(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {BASE_SCHEMA}; {create}; {drop} {current};"
+        ))?;
+        self.derivations.base_names.insert(base_name.to_lowercase());
+        self.derivations.view_sources.remove(name);
+        self.derivations.file_rows.remove(name);
+        self.derivations.bases.insert(name.to_string(), base);
+        // A derived relation's full view is replaced with the new one, so what
+        // moves aside is its query.
+        let full = match self.derivations.full_sources.get(name) {
+            Some(select) => Some(format!("({select})")),
+            None => self.full_relations.get(name).cloned(),
+        };
+        if let Some(full) = full {
+            let full = match (&numbered, &file) {
+                (Some(Numbering::Rowid), Some(f)) => {
+                    format!(
+                        "(SELECT rowid AS {pr}, *{} FROM {})",
+                        exclude(&f.exclude),
+                        f.table
+                    )
+                }
+                (Some(Numbering::Held(t)), _) => format!("({})", t.render(&|_| full.clone())),
+                // Refused above: a relation with no file rows has no rowid.
+                (Some(Numbering::Rowid), None) | (None, _) => full,
+            };
+            self.derivations.base_full.insert(name.to_string(), full);
+        }
+        Ok(())
+    }
+
+    /// Replace or add the `src` relation `name` with the query `sql` renders
+    /// to: once over the session's own relations, and for a session with full
+    /// relations once over those, which becomes `name`'s full relation and full
+    /// row count. Refuses a session whose `src` is the attached file.
+    ///
+    /// A name in `sql` reads the relation [`Session::move_to_base`] moved
+    /// aside under that name when there is one, else the `src` relation of
+    /// that name. A relation of `src` named `name` that the session did not
+    /// derive itself is refused rather than replaced: it must be moved aside
+    /// first.
+    pub(crate) fn define_derived(
+        &mut self,
+        name: &str,
+        sql: &crate::unpick_sql::Template,
+    ) -> Result<(), EvidenceError> {
+        self.refuse_file()?;
+        let exists: bool = self.conn.query_row(
+            "SELECT count(*) > 0 FROM information_schema.tables \
+             WHERE table_catalog = 'src' AND table_schema = 'main' AND lower(table_name) = lower(?)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if exists && !self.derivations.derived.contains(name) {
+            return Err(EvidenceError::Session(format!(
+                "{name} is a relation of src the session did not derive; \
+                 move it aside before deriving one of that name"
+            )));
+        }
+        let bases = &self.derivations.bases;
+        let select = sql.render(&|t| {
+            bases
+                .get(t)
+                .cloned()
+                .unwrap_or_else(|| format!("{SESSION_PREFIX}{}", quote(t)))
+        });
+        self.conn.execute_batch(&format!(
+            "CREATE OR REPLACE VIEW {SESSION_PREFIX}{} AS {select}",
+            quote(name)
+        ))?;
+        self.derivations
+            .view_sources
+            .insert(name.to_string(), select);
+        self.derivations.derived.insert(name.to_string());
+        if self.full_relations.is_empty() {
+            return Ok(());
+        }
+        let mut full = BTreeMap::new();
+        for t in sql.tables() {
+            let relation = self
+                .derivations
+                .base_full
+                .get(&t)
+                .or_else(|| self.full_relations.get(&t))
+                .ok_or_else(|| {
+                    EvidenceError::Session(format!(
+                        "{name} reads {t}, which has no full relation in this session"
+                    ))
+                })?;
+            full.insert(t, relation.clone());
+        }
+        let full_select = sql.render(&|t| full[t].clone());
+        let relation = format!("{DERIVED_FULL_SCHEMA}.{}", quote(name));
+        self.conn.execute_batch(&format!(
+            "CREATE SCHEMA IF NOT EXISTS {DERIVED_FULL_SCHEMA}; \
+             CREATE OR REPLACE VIEW {relation} AS {full_select}"
+        ))?;
+        let rows: i64 =
+            self.conn
+                .query_row(&format!("SELECT count(*) FROM {relation}"), [], |r| {
+                    r.get(0)
+                })?;
+        self.full_relations.insert(name.to_string(), relation);
+        self.full_rows.insert(name.to_string(), rows);
+        self.derivations
+            .full_sources
+            .insert(name.to_string(), full_select);
+        Ok(())
+    }
+}
+
 /// FineType's release extension is unsigned, and DuckDB fixes that setting
-/// when the database opens.
-fn open() -> Result<Connection, EvidenceError> {
+/// when the database opens. A `discovery` session (relate's and model's)
+/// never installs or autoloads an extension, as landing's probe does not:
+/// FineType's is loaded from its explicit path, which neither setting
+/// governs. An enrich session keeps DuckDB's defaults, since attaching a
+/// lake may need an extension loaded on demand.
+fn open(discovery: bool) -> Result<Connection, EvidenceError> {
     let config = duckdb::Config::default().allow_unsigned_extensions()?;
-    Ok(Connection::open_in_memory_with_flags(config)?)
+    let conn = Connection::open_in_memory_with_flags(config)?;
+    if discovery {
+        conn.execute_batch(
+            "SET autoinstall_known_extensions = false;
+             SET autoload_known_extensions = false;",
+        )?;
+    }
+    Ok(conn)
 }
 
 /// One column of the analyst's database, measured and typed.
@@ -629,7 +1191,7 @@ pub(crate) fn profile_labels(
 /// Run `body` with `SET threads = 1`, so the sample FineType's profile takes
 /// does not depend on how DuckDB split the scan, and restore the thread count
 /// afterwards whether or not `body` succeeded.
-fn with_one_thread<T>(
+pub(crate) fn with_one_thread<T>(
     conn: &Connection,
     body: impl FnOnce(&Connection) -> Result<T, EvidenceError>,
 ) -> Result<T, EvidenceError> {
@@ -722,6 +1284,10 @@ pub struct EdgeEvidence {
     /// measures a source table, or a combination over its parts' full tables,
     /// on its full rows, so this is `parent_total`.
     pub parent_full_total: i64,
+    /// What unpicking knew of the pair, for a pointer it measured (see
+    /// [`KnownPointer`]); `None` otherwise. Not written to
+    /// `memory.edge_evidence`.
+    pub unpicked: Option<relate::Unpicked>,
 }
 
 /// Which run a set of edge evidence rows belongs to, kept apart in
@@ -873,6 +1439,25 @@ pub fn edge_evidence_with(
     skip: &dyn Fn(&str, &str) -> bool,
     reused: Vec<EdgeEvidence>,
 ) -> Result<Vec<EdgeEvidence>, EvidenceError> {
+    let known = s.known_edges();
+    let known = |child: &ColumnRef, parent: &ColumnRef| {
+        known.get(&(child.clone(), parent.clone())).copied()
+    };
+    edge_evidence_known(s, cols, datasets, pass, skip, reused, &known)
+}
+
+/// [`edge_evidence_with`], with what unpicking knew of each pair given by
+/// `known` rather than read from the session: for a pass that reads a
+/// proposal's tables from their sources, not from an unpicked session.
+pub(crate) fn edge_evidence_known(
+    s: &Session,
+    cols: &[ColumnEvidence],
+    datasets: &[Dataset],
+    pass: Pass,
+    skip: &dyn Fn(&str, &str) -> bool,
+    reused: Vec<EdgeEvidence>,
+    known: &dyn Fn(&ColumnRef, &ColumnRef) -> Option<relate::Unpicked>,
+) -> Result<Vec<EdgeEvidence>, EvidenceError> {
     let tables = dataset_names(datasets)?;
     // A combination's views over its parts' full tables, which only a sampled
     // session makes.
@@ -900,7 +1485,15 @@ pub fn edge_evidence_with(
                 .then(|| format!("{FULL_VIEW_PREFIX}{}", quote(&d.name))),
         }
     };
-    let mut edges = measure_edges(s.conn(), &relation_of(datasets), &full, cols, &tables, skip)?;
+    let mut edges = measure_edges(
+        s.conn(),
+        &relation_of(datasets),
+        &full,
+        cols,
+        &tables,
+        skip,
+        known,
+    )?;
     if !reused.is_empty() {
         let position: std::collections::BTreeMap<(&str, &str), usize> = cols
             .iter()
@@ -922,7 +1515,8 @@ pub fn edge_evidence_with(
 
 /// The candidate joins among `tables`, measured, in child then parent column
 /// order. A pair is a candidate when its columns sit in different tables,
-/// share a type family, the child has a non-null value, and the pair's name or
+/// neither is nested, they share a type family, the child has a non-null
+/// value, and the pair's name or
 /// semantic similarity reaches 0.3. Totals and distincts come from `cols`;
 /// one query per child column measures overlap and orphans against all its
 /// candidate parents. `relation` renders a table name as the relation to read;
@@ -930,6 +1524,14 @@ pub fn edge_evidence_with(
 /// is the relation holding the whole of a table the rows were sampled from; a
 /// parent it names is measured there (its non-null rows, distinct values and
 /// duplicated values, and which child values it holds), not in `relation`.
+///
+/// A pair `known(child, parent)` names (a pointer unpicking measured, see
+/// [`KnownPointer`]) carries what unpicking knew of it into its evidence, and
+/// is a candidate whatever its names or typing, so long as
+/// its type families agree, since values of different families are not
+/// compared, and `skip` does not name it: in the combined pass `skip` names
+/// the pairs measured already. It is then measured and graded like any other.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn measure_edges(
     conn: &Connection,
     relation: &dyn Fn(&str) -> String,
@@ -937,9 +1539,17 @@ pub(crate) fn measure_edges(
     cols: &[ColumnEvidence],
     tables: &[String],
     skip: &dyn Fn(&str, &str) -> bool,
+    known: &dyn Fn(&ColumnRef, &ColumnRef) -> Option<relate::Unpicked>,
 ) -> Result<Vec<EdgeEvidence>, EvidenceError> {
-    let in_scope: Vec<&ColumnEvidence> =
-        cols.iter().filter(|c| tables.contains(&c.table)).collect();
+    // A nested column holds no key: its values are lists, structs or documents,
+    // which neither point at a row nor are pointed at.
+    let in_scope: Vec<&ColumnEvidence> = cols
+        .iter()
+        .filter(|c| {
+            tables.contains(&c.table)
+                && !crate::nested_type::parse_type(&c.duckdb_type).is_ok_and(|t| t.is_nested())
+        })
+        .collect();
     let mut edges = Vec::new();
     // Each parent column's key shape, measured at most once.
     let mut shapes: std::collections::BTreeMap<(String, String), bool> = Default::default();
@@ -959,6 +1569,8 @@ pub(crate) fn measure_edges(
                 continue;
             }
             let parent_ref = column_ref(parent);
+            let unpicked = known(&child_ref, &parent_ref);
+            let forced = unpicked.is_some();
             let name = relate::name_similarity(&child_ref, &parent_ref);
             let semantic = relate::semantic_similarity(
                 &child_ref,
@@ -969,10 +1581,10 @@ pub(crate) fn measure_edges(
             // Shared identifier typing is a second way past spelling, so a pair
             // whose names share nothing and whose types share everything is
             // still measured.
-            if name.max(semantic) < 0.3 {
+            if !forced && name.max(semantic) < 0.3 {
                 continue;
             }
-            candidates.push((*parent, parent_ref, name, semantic));
+            candidates.push((*parent, parent_ref, name, semantic, unpicked));
         }
         if candidates.is_empty() {
             continue;
@@ -991,7 +1603,7 @@ pub(crate) fn measure_edges(
         let counts = stmt
             .query_map([], |r| Ok((r.get::<_, i64>(1)?, r.get::<_, i64>(2)?)))?
             .collect::<duckdb::Result<Vec<_>>>()?;
-        for ((parent, parent_ref, name, semantic), (overlap, orphans)) in
+        for ((parent, parent_ref, name, semantic, unpicked), (overlap, orphans)) in
             candidates.into_iter().zip(counts)
         {
             let key = (parent.table.clone(), parent.column.clone());
@@ -1024,6 +1636,7 @@ pub(crate) fn measure_edges(
                 parent_key_shaped: false,
                 parent_duplicates: counts.duplicates,
                 parent_full_total: counts.full_total,
+                unpicked,
             };
             // One SELECT, and only for a pair the cheaper conditions leave
             // undecided.

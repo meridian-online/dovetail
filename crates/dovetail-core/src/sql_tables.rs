@@ -4,21 +4,23 @@
 //! The extension in `crates/dovetail-duckdb` only copies these into DuckDB's
 //! vectors; what each function returns is decided here, from the same run the
 //! `relate` command makes, so the extension and the CLI cannot drift apart.
-//! [`Analysis::run`] attaches the database read-only, measures and types its
-//! columns once, and scores the roles; each `*_table` method reads one part of
-//! that run.
+//! [`Analysis::run`] attaches the database read-only, unpicks its nested
+//! columns, measures and types its columns once, and scores the roles; each
+//! `*_table` method reads one part of that run.
 
 use std::path::Path;
 
 use crate::combine::Combination;
+use crate::derived::DerivedRelations;
 use crate::enrich::{
     enrich_path, EnrichError, EnrichOptions, EnrichRun, EnrichSuggestion, LakeSpec,
 };
-use crate::evidence::{ColumnEvidence, EvidenceError, Session};
+use crate::evidence::{ColumnEvidence, EvidenceError};
 use crate::finetype_ext::{TypingRequest, TypingSource};
 use crate::relate::Edge;
 use crate::role_key::{CombinationKind, Role};
-use crate::roles::{run_parts, run_roles, Fold, RoleCall, RoleModel};
+use crate::roles::{Attached, Fold, RoleCall, RoleModel};
+use crate::unpick::{Action, Decision};
 
 /// A column's SQL type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,23 +58,46 @@ pub const FUNCTIONS: &[&str] = &[
     "dovetail_roles",
     "dovetail_folds",
     "dovetail_combinations",
+    "dovetail_unpick",
 ];
 
-/// One run over a database: its columns' evidence and its role model.
+/// One run over a database: its columns' evidence, its role model, and what
+/// of it the file does not hold as it is.
 pub struct Analysis {
     pub columns: Vec<ColumnEvidence>,
     pub model: RoleModel,
+    pub derived: DerivedRelations,
 }
 
 impl Analysis {
-    /// Attach the DuckDB file at `db` read-only and run `relate` and the role
-    /// scoring over it, as `dovetail relate` does.
+    /// Attach the DuckDB file at `db` read-only, unpick its nested columns,
+    /// and run `relate` and the role scoring over it, as `dovetail relate`
+    /// and [`crate::roles::run_path`] do.
     pub fn run(db: &Path, typing: TypingRequest) -> Result<Analysis, EvidenceError> {
-        let session = Session::attach(db, typing)?;
-        let parts = run_parts(&session)?;
+        Analysis::run_with(db, typing, true)
+    }
+
+    /// [`Analysis::run`], unpicking only when `unpick` is true, as
+    /// `dovetail relate --no-unpick` turns it off.
+    pub fn run_with(
+        db: &Path,
+        typing: TypingRequest,
+        unpick: bool,
+    ) -> Result<Analysis, EvidenceError> {
+        Analysis::from_attached(Attached::open(db, typing, unpick)?)
+    }
+
+    /// The run over a file already attached (and unpicked, or fallen back to
+    /// its tables as they landed; see [`Attached::open_with`]).
+    pub fn from_attached(attached: Attached) -> Result<Analysis, EvidenceError> {
+        let parts = attached.parts()?;
         let columns = parts.columns.clone();
-        let model = run_roles(&session, parts)?;
-        Ok(Analysis { columns, model })
+        let model = attached.roles(parts)?;
+        Ok(Analysis {
+            columns,
+            model,
+            derived: attached.derived,
+        })
     }
 
     /// The table the function `name` returns, or `None` for a name not in
@@ -84,12 +109,14 @@ impl Analysis {
             "dovetail_roles" => self.roles_table(),
             "dovetail_folds" => self.folds_table(),
             "dovetail_combinations" => self.combinations_table(),
+            "dovetail_unpick" => self.unpick_table(),
             _ => return None,
         })
     }
 
-    /// One row per column of the analyst's tables: what was measured, and the
-    /// FineType label when the typing gave one.
+    /// One row per column of the tables the run read: what was measured, the
+    /// FineType label when the typing gave one, and whether its table is not
+    /// as the file holds it ([`DerivedRelations::relation`]).
     pub fn columns_table(&self) -> SqlTable {
         use SqlType::*;
         SqlTable {
@@ -103,6 +130,7 @@ impl Analysis {
                 ("finetype", Varchar),
                 ("audit_name", Boolean),
                 ("typing", Varchar),
+                ("derived", Boolean),
             ],
             rows: self
                 .columns
@@ -118,17 +146,19 @@ impl Analysis {
                         opt_text(c.label.as_deref()),
                         Cell::Boolean(c.audit_name),
                         text(&typing_name(&self.model.typing)),
+                        Cell::Boolean(self.derived.relation(&c.table)),
                     ]
                 })
                 .collect(),
         }
     }
 
-    /// One row per candidate join between the analyst's own tables, every
+    /// One row per candidate join between the tables the run read, every
     /// status included: the joins `dovetail relate` reports and writes to the
-    /// descriptor's `foreignKeys`.
+    /// descriptor's `foreignKeys`. `derived` is true when either end's table
+    /// is not as the file holds it.
     pub fn relate_table(&self) -> SqlTable {
-        edges_table(&self.model.relate.edges)
+        edges_table(&self.model.relate.edges, &self.derived)
     }
 
     /// One row per dataset, after combining: its role, every role's score, and
@@ -191,9 +221,94 @@ impl Analysis {
                 .collect(),
         }
     }
+
+    /// One row per nested column decision of the run, every round, sorted
+    /// by table and path: what was done with it, each action's score, the
+    /// evidence, and the SQL of what it made (the proposed table's query over
+    /// the file's own tables, or the expression neatening the column).
+    /// Empty when nothing was unpicked. Each of the run's warnings (it was
+    /// given up, stopped short, or could not type or record what it found)
+    /// follows the decisions as one status row: `action` `failed`, the
+    /// warning as `evidence`, every other cell NULL; so a failed run is not
+    /// mistaken for a file with no nested column, nor a run that stopped
+    /// short for a whole one.
+    pub fn unpick_table(&self) -> SqlTable {
+        use SqlType::*;
+        SqlTable {
+            columns: vec![
+                ("table_name", Varchar),
+                ("column_path", Varchar),
+                ("duckdb_type", Varchar),
+                ("action", Varchar),
+                ("proposed_table", Varchar),
+                ("kind", Varchar),
+                ("score", Double),
+                ("extract_score", Double),
+                ("simplify_score", Double),
+                ("keep_score", Double),
+                ("evidence", VarcharList),
+                ("sql", Varchar),
+                ("typing", Varchar),
+            ],
+            rows: self
+                .model
+                .unpick
+                .decisions
+                .iter()
+                .enumerate()
+                .map(|(i, d)| self.unpick_row(i, d))
+                .chain(self.model.unpick.warnings().into_iter().map(status_row))
+                .collect(),
+        }
+    }
+
+    /// The row of the run's decision `d`, at `index` among its decisions.
+    /// The SQL is the one [`DerivedRelations::of`] read for it, which errs
+    /// rather than leave a decision that made something without its SQL.
+    fn unpick_row(&self, index: usize, d: &Decision) -> Vec<Cell> {
+        let proposed = d
+            .extraction
+            .as_ref()
+            .filter(|_| d.action == Action::ExtractTable);
+        let (kind, score) = match d.action {
+            Action::ExtractTable => (proposed.map(|x| x.kind.as_str()), d.scores.extract),
+            Action::SimplifyOrRepack => (d.simplify.map(|k| k.as_str()), d.scores.simplify),
+            Action::KeepNested => (d.kept_as.map(|k| k.as_str()), d.scores.keep),
+        };
+        let sql = self.derived.decision_sql(index);
+        // The leaves' typing, or `untyped` when typing them failed.
+        let typing = match &self.model.unpick.leaves_not_typed {
+            Some(_) => "untyped",
+            None => self.model.unpick.typing.as_str(),
+        };
+        vec![
+            text(&d.table),
+            text(&d.column_path),
+            text(&d.duckdb_type),
+            text(d.action.as_str()),
+            opt_text(proposed.map(|x| x.name.as_str())),
+            opt_text(kind),
+            Cell::Double(score),
+            Cell::Double(d.scores.extract),
+            Cell::Double(d.scores.simplify),
+            Cell::Double(d.scores.keep),
+            Cell::VarcharList(d.evidence.clone()),
+            opt_text(sql),
+            text(typing),
+        ]
+    }
 }
 
-fn edges_table(edges: &[Edge]) -> SqlTable {
+/// A `dovetail_unpick` status row: `action` `failed`, `warning` as its one
+/// piece of evidence, every other cell NULL.
+fn status_row(warning: String) -> Vec<Cell> {
+    let mut row = vec![Cell::Null; 13];
+    row[3] = text("failed");
+    row[10] = Cell::VarcharList(vec![warning]);
+    row
+}
+
+fn edges_table(edges: &[Edge], derived: &DerivedRelations) -> SqlTable {
     use SqlType::*;
     SqlTable {
         columns: vec![
@@ -214,6 +329,7 @@ fn edges_table(edges: &[Edge]) -> SqlTable {
             ("child_rows", Bigint),
             ("parent_unique", Boolean),
             ("reason", Varchar),
+            ("derived", Boolean),
         ],
         rows: edges
             .iter()
@@ -236,6 +352,7 @@ fn edges_table(edges: &[Edge]) -> SqlTable {
                     Cell::Bigint(e.verification.child_total),
                     Cell::Boolean(e.verification.parent_unique),
                     text(&e.reason),
+                    Cell::Boolean(derived.edge(e)),
                 ]
             })
             .collect(),
@@ -432,6 +549,13 @@ mod tests {
             assert_eq!(
                 serde_json::to_value(kind).unwrap(),
                 serde_json::Value::from(kind_name(kind))
+            );
+        }
+        use crate::nested_key::KeptAs;
+        for kept in [KeptAs::Struct, KeptAs::List, KeptAs::Map, KeptAs::Variant] {
+            assert_eq!(
+                serde_json::to_value(kept).unwrap(),
+                serde_json::Value::from(kept.as_str())
             );
         }
     }
