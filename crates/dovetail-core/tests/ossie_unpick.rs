@@ -560,6 +560,99 @@ fn an_explorers_dataset_reading_one_that_sorts_after_it_is_measured() {
     }
 }
 
+/// Two explorer datasets of the same shape (`active_tags` beside `orders_tags`),
+/// and an explorer dataset of the same shape as a table unpicking made
+/// (`active_line_items` beside `orders_line_items`), are never combined: each
+/// stays its own dataset with its own joins in the sample pass, and the full
+/// pass verifies that proposal without warning.
+#[test]
+fn two_same_shaped_explorer_datasets_are_not_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = nested_orders_db(dir.path());
+    let active_tags = explorer_of(
+        "active_tags",
+        "SELECT order_id, tag FROM orders_tags WHERE tag <> ''",
+        "orders",
+        "tags",
+        &["order_id", "tag"],
+    );
+    let orders_tags = orders_tags();
+    let active_line_items = explorer_of(
+        "active_line_items",
+        "SELECT order_id, position, sku, qty, unit_price FROM orders_line_items WHERE qty > 0",
+        "orders",
+        "line_items",
+        &["order_id", "position", "sku", "qty", "unit_price"],
+    );
+    let base = base_with(
+        Vec::new(),
+        vec![
+            active_tags.clone(),
+            orders_tags.clone(),
+            active_line_items.clone(),
+        ],
+    );
+    let base_path = save(dir.path(), "base.ossie.yaml", &base);
+
+    let (sample, warnings) = run(&ModelRequest {
+        base: Some(base_path.clone()),
+        ..request(&db, Verified::Sample)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let proposal = save(dir.path(), "sample.ossie.yaml", &sample);
+
+    let (full, warnings) = run(&ModelRequest {
+        base: Some(base_path.clone()),
+        verify: Some(proposal),
+        ..request(&db, Verified::Full)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(full.meta.sample_rows, sample.meta.sample_rows);
+
+    let (fresh, warnings) = run(&ModelRequest {
+        base: Some(base_path),
+        ..request(&db, Verified::Full)
+    });
+    assert!(warnings.is_empty(), "{warnings:?}");
+
+    for m in [&sample, &full, &fresh] {
+        assert!(
+            m.datasets.iter().all(|d| d.meta.combination.is_none()),
+            "{:?}: unexpected combination in {:?}",
+            m.meta.pass,
+            names(m)
+        );
+        assert_eq!(dataset(m, "active_tags"), &active_tags);
+        assert_eq!(dataset(m, "orders_tags"), &orders_tags);
+        assert_eq!(dataset(m, "active_line_items"), &active_line_items);
+        for name in [
+            "active_tags",
+            "orders_tags",
+            "active_line_items",
+            "orders_line_items",
+        ] {
+            let join = m
+                .relationships
+                .iter()
+                .find(|r| r.from == name && r.to == "orders")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "{:?}: no join from {name} to orders in {:?}",
+                        m.meta.pass, m.relationships
+                    )
+                });
+            assert_eq!(join.meta.verified, m.meta.pass.unwrap());
+            assert!(
+                join.meta.warning.is_none(),
+                "{:?} {}: {:?}",
+                m.meta.pass,
+                join.name,
+                join.meta.warning
+            );
+        }
+    }
+}
+
 #[test]
 fn the_full_pass_verifies_an_unpicked_proposal() {
     let dir = tempfile::tempdir().unwrap();

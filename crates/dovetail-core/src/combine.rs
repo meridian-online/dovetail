@@ -316,8 +316,13 @@ pub fn find_combinations(
         by_table.entry(c.table.as_str()).or_default().push(c);
     }
     // Every way a table's name can lose one token, keyed with its columns.
+    // Relations kept apart (such as an explorer's datasets) stay in `by_table`
+    // so `unique_name` still avoids their names, but never join a group.
     let mut groups: BTreeMap<GroupKey, Vec<(&str, Token)>> = BTreeMap::new();
     for (&table, tcols) in &by_table {
+        if !s.may_combine(table) {
+            continue;
+        }
         let mut signature: Vec<(String, &'static str)> = tcols
             .iter()
             .map(|x| (x.column.clone(), type_family(&x.duckdb_type)))
