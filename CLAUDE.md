@@ -40,7 +40,8 @@ brightfield (insight — interactive visualisation).
   to keep, reports each decision, and prints a view for each proposed table
   ahead of the constraints; `--no-unpick` measures the tables as they are.
   Read `docs/nested-unpicking.md` before changing how nested columns are
-  measured, proposed or rewritten.
+  measured, proposed or rewritten. Read `docs/foreign-key-discovery.md` before
+  changing relationship scoring, key-label rules, or dirty-join tolerances.
 - `dovetail model --db <duckdb> --pass sample|full --out <file>` — write one
   Apache Ossie model across a DuckDB's tables: datasets, keys, typed fields,
   and relationships, with each table's role and each join's grade and evidence
