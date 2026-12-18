@@ -12,7 +12,7 @@ use serde_json::{json, Map, Value};
 use super::{
     Combination, Dataset, DatasetMeta, Datatype, DecidedBy, Evidence, Expression, ExtractedFrom,
     Field, FieldMeta, Grade, KeptNestedColumn, Model, ModelMeta, Relationship, RelationshipMeta,
-    Role, SimplifiedColumn, Typing, Verified, OSSIE_VERSION,
+    Role, SimplifiedColumn, Typing, Verified, LINEAGE, OSSIE_VERSION,
 };
 use crate::combine::{self, view_column_evidence, CombinationKind};
 use crate::derived::DerivedRelations;
@@ -60,8 +60,9 @@ struct Column {
 /// A dataset's `source` is the table's relation as the analyst's database names it
 /// (`raw_customers`, quoted only where SQL needs it), never the session's `"full".main.`
 /// attachment, which exists only inside dovetail. A combination's `source` is its query
-/// with each `src` name replaced by that quoted relation, so it runs against the
-/// analyst's database alone.
+/// with each `src` name replaced by that quoted relation and each arm carrying whichever
+/// [`LINEAGE`] columns that relation holds, so it runs against the analyst's database
+/// alone and keeps row lineage.
 ///
 /// When unpicking ran (`model.unpick`), each table it proposed is a dataset too,
 /// whose `source` is its query over the analyst's relations, named the same way, with
@@ -90,6 +91,7 @@ pub fn project(
         counted,
         reserved: reserved_words(session)?,
         derived: DerivedRelations::of(session, &model.unpick)?,
+        lineage: lineage_columns(session)?,
     };
 
     let in_combination: BTreeMap<&str, &combine::Combination> = model
@@ -180,6 +182,9 @@ struct Context<'a> {
     reserved: BTreeSet<String>,
     /// What unpicking made, as the analyst's database makes it.
     derived: DerivedRelations,
+    /// Which of [`LINEAGE`] each table in the attached database (`"full"`) holds, in
+    /// [`LINEAGE`] order, keyed by the database's table name.
+    lineage: BTreeMap<String, Vec<&'static str>>,
 }
 
 impl Context<'_> {
@@ -445,12 +450,21 @@ impl Context<'_> {
     }
 
     /// The combination's query with each `src` name written as the part's relation in
-    /// the analyst's database.
+    /// the analyst's database, carrying through whichever [`LINEAGE`] columns that
+    /// relation holds so combined rows keep their load lineage.
     fn combined_source(&self, c: &combine::Combination) -> String {
-        c.source_over(|p| {
-            let relation = self.table_of(p).map_or(p, |t| t.relation.as_str());
-            Some(quote(relation))
-        })
+        c.source_over_carrying(
+            |p| {
+                let relation = self.table_of(p).map_or(p, |t| t.relation.as_str());
+                Some(quote(relation))
+            },
+            |p| {
+                self.table_of(p)
+                    .and_then(|t| self.lineage.get(&t.relation))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+            },
+        )
         .unwrap_or_else(|| c.source_sql.clone())
     }
 
@@ -791,6 +805,28 @@ fn simple(name: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// Which of [`LINEAGE`] each table in the attached database (`"full"`) holds, in
+/// [`LINEAGE`] order, keyed by the database's table name.
+fn lineage_columns(s: &Session) -> Result<BTreeMap<String, Vec<&'static str>>, EvidenceError> {
+    let mut by_table: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for c in list_columns(s.conn(), "full")? {
+        if LINEAGE.contains(&c.column.as_str()) {
+            by_table.entry(c.table).or_default().insert(c.column);
+        }
+    }
+    Ok(by_table
+        .into_iter()
+        .map(|(table, present)| {
+            let ordered = LINEAGE
+                .iter()
+                .copied()
+                .filter(|l| present.contains(*l))
+                .collect();
+            (table, ordered)
+        })
+        .collect())
 }
 
 /// DuckDB's keywords that cannot stand bare as a name (every category but `unreserved`), read from the session's own engine so the list is the one

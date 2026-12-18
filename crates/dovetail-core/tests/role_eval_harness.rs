@@ -70,6 +70,7 @@ fn hand_model() -> RoleModel {
             parts: vec!["suppliers_north".into(), "suppliers_south".into()],
             kind: CombinationKind::Partition,
             token_column: None,
+            columns: vec![],
             source_sql: String::new(),
             key: vec![],
             evidence: vec![],

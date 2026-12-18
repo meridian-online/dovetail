@@ -37,7 +37,7 @@ use crate::unpick_sql::{repack_duplicates_sql, repack_extras_sql, repack_keys_sq
 /// `primary_key` whose columns repeat or are empty on the full data is removed, with a
 /// sentence saying so added to `role_evidence`.
 ///
-/// A combined dataset is read through its `source` query, run over the session's tables,
+/// A combined dataset is read through its `source` query, run over the database's tables,
 /// and so is a dataset unpicking made or rewrote, run over the database's tables
 /// (each name bound to the database's table of that name). Such a dataset whose key
 /// does not hold also gains a `warnings` entry saying so. A join out of a table unpicking made carries what unpicking knew of
@@ -420,9 +420,9 @@ fn repeat_warning(repeated: i64) -> Option<String> {
 }
 
 /// Create a view named `name` in the session over a combined dataset's `source`, each
-/// part's table read as the session holds it, without its lineage columns. The query
-/// names each part's table as `FROM "<relation>"`, as the projection writes it. Returns
-/// the view's relation, or why it could not be made.
+/// part's table read from the attached database so any lineage columns the query carries
+/// bind cleanly. The query names each part's table as `FROM "<relation>"`, as the
+/// projection writes it. Returns the view's relation, or why it could not be made.
 fn combined_view(
     session: &Session,
     name: &str,
@@ -431,12 +431,13 @@ fn combined_view(
 ) -> Result<String, String> {
     let mut sql = source.to_string();
     for p in parts {
-        let relation = session
+        let full = session
             .full_relation(p)
-            .and_then(|r| r.strip_prefix(FULL_PREFIX))
             .ok_or_else(|| format!("its part {p} is no table of this run"))?;
-        let held = evidence::Dataset::source(p).relation_sql();
-        sql = sql.replace(&format!("FROM {relation}"), &format!("FROM {held}"));
+        let relation = full
+            .strip_prefix(FULL_PREFIX)
+            .ok_or_else(|| format!("its part {p} is no table of this run"))?;
+        sql = sql.replace(&format!("FROM {relation}"), &format!("FROM {full}"));
     }
     let view = format!("{VIEW_PREFIX}{}", quote(name));
     create_view(session, &view, &sql)

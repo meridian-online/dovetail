@@ -920,3 +920,45 @@ fn full_pass_does_not_verify_a_full_pass_model() {
     );
     assert_eq!(layout(&again), layout(&first));
 }
+
+#[test]
+fn full_pass_verifies_a_combined_source_without_lineage_columns() {
+    // An earlier sample proposal whose combined queries omit lineage columns still
+    // verifies cleanly on the full pass.
+    let dir = tempfile::tempdir().unwrap();
+    let db = build_raw_retail_db(dir.path());
+    let (mut sample, _) = retail_sample(dir.path(), &db);
+    for d in &mut sample.datasets {
+        if d.meta.combination.is_some() {
+            d.source = d.source.replace(
+                "\"__source_file\", \"__source_part\", \"__source_row\", ",
+                "",
+            );
+            assert!(!d.source.contains("__source_"), "{}", d.source);
+        }
+    }
+    let path = dir.path().join("legacy-sample.ossie.yaml");
+    std::fs::write(&path, write(&sample)).unwrap();
+    let (full, warnings) = run_model(&request(&db, Verified::Full, Some(path))).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(
+        full.relationships.iter().all(|r| r.meta.warning.is_none()),
+        "{:#?}",
+        full.relationships
+    );
+    for d in full
+        .datasets
+        .iter()
+        .filter(|d| d.meta.combination.is_some())
+    {
+        assert!(
+            d.meta
+                .role_evidence
+                .iter()
+                .all(|e| !e.contains("not checked on the full data")),
+            "{}: {:?}",
+            d.name,
+            d.meta.role_evidence
+        );
+    }
+}

@@ -502,3 +502,154 @@ fn a_unique_child_column_with_nulls_is_one_to_one() {
         .expect("kids point at parents");
     assert_eq!(r.meta.cardinality, "1:1");
 }
+
+#[test]
+fn combined_sources_carry_lineage_columns_through_each_arm() {
+    let dir = tempfile::tempdir().unwrap();
+    let (m, db) = retail(dir.path());
+    let conn = duckdb::Connection::open_with_flags(
+        &db,
+        duckdb::Config::default()
+            .access_mode(duckdb::AccessMode::ReadOnly)
+            .unwrap(),
+    )
+    .unwrap();
+    for (name, expected_files) in [
+        ("suppliers", ["suppliers_north.csv", "suppliers_south.csv"]),
+        ("price_list", ["price_list_2024.csv", "price_list_2025.csv"]),
+        ("members", ["members_2024.csv", "members_2025.csv"]),
+    ] {
+        let d = dataset(&m, name);
+        // Lineage columns are carried by the source query, never declared as fields.
+        assert!(
+            d.fields.iter().all(|f| !f.name.starts_with("__source_")),
+            "{name}: {:?}",
+            d.fields.iter().map(|f| &f.name).collect::<Vec<_>>()
+        );
+        // Running the query directly, and under Brightfield's UNION ALL BY NAME wrapper,
+        // populates __source_file and __source_row for every row of every part.
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT __source_file, count(*), min(__source_row), max(__source_row) \
+                 FROM (SELECT NULL::VARCHAR AS \"__source_file\", NULL::VARCHAR AS \"__source_part\", \
+                 NULL::BIGINT AS \"__source_row\" WHERE false \
+                 UNION ALL BY NAME SELECT * FROM ({})) \
+                 GROUP BY __source_file ORDER BY __source_file",
+                d.source
+            ))
+            .unwrap();
+        type LineageGroup = (Option<String>, i64, Option<i64>, Option<i64>);
+        let groups: Vec<LineageGroup> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        let files: Vec<&str> = groups
+            .iter()
+            .map(|(f, _, _, _)| f.as_deref().expect("non-null __source_file"))
+            .collect();
+        assert_eq!(files, expected_files, "{name}: {}", d.source);
+        for (_, count, min_row, max_row) in &groups {
+            assert_eq!(*min_row, Some(1), "{name}");
+            assert_eq!(*max_row, Some(*count), "{name}");
+        }
+    }
+}
+
+#[test]
+fn duplicate_combination_source_carries_lineage_from_its_kept_part() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = build_raw_db_from(
+        dir.path(),
+        "CREATE TABLE colour_2024 AS SELECT i AS colour_id, 'colour ' || i AS label FROM range(1, 9) t(i);
+         CREATE TABLE colour_2025 AS SELECT * FROM colour_2024;",
+    );
+    let tables = vec![
+        table("colour_2024", "raw_colour_2024"),
+        table("colour_2025", "raw_colour_2025"),
+    ];
+    let (_, m) = project_plain(&db, &tables, SessionTyping::Request(TypingRequest::Floor));
+    let d = dataset(&m, "colour");
+    assert_eq!(d.meta.combination.as_ref().unwrap().kind, "duplicate");
+    let conn = duckdb::Connection::open(&db).unwrap();
+    let (rows, non_null_file, non_null_row): (i64, i64, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT count(*), count(__source_file), count(__source_row) FROM ({})",
+                d.source
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, non_null_file, non_null_row), (8, 8, 8));
+}
+
+#[test]
+fn combined_source_carries_only_the_lineage_columns_each_part_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    // Plain tables with no lineage columns at all.
+    let plain_db = db_from(
+        dir.path(),
+        "CREATE TABLE sales_2024 AS SELECT i AS sale_id, i * 10 AS amount FROM range(1, 21) t(i);
+         CREATE TABLE sales_2025 AS SELECT i + 20 AS sale_id, i * 12 AS amount FROM range(1, 21) t(i);",
+    );
+    let plain_tables = vec![
+        table("sales_2024", "sales_2024"),
+        table("sales_2025", "sales_2025"),
+    ];
+    let (_, m) = project_plain(
+        &plain_db,
+        &plain_tables,
+        SessionTyping::Request(TypingRequest::Floor),
+    );
+    let d = dataset(&m, "sales");
+    assert!(!d.source.contains("__source_"), "{}", d.source);
+    let conn = duckdb::Connection::open(&plain_db).unwrap();
+    let rows: i64 = conn
+        .query_row(&format!("SELECT count(*) FROM ({})", d.source), [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(rows, 40);
+
+    // Mixed parts: one part holds __source_file and __source_row (no __source_part),
+    // the other holds no lineage columns at all.
+    let mixed_dir = dir.path().join("mixed");
+    std::fs::create_dir_all(&mixed_dir).unwrap();
+    let mixed_db = db_from(
+        &mixed_dir,
+        "CREATE TABLE orders_2024 AS
+             SELECT 'orders_2024.csv' AS __source_file, CAST(i AS BIGINT) AS __source_row,
+                    i AS order_id, i * 5 AS total
+             FROM range(1, 21) t(i);
+         CREATE TABLE orders_2025 AS
+             SELECT i + 20 AS order_id, i * 6 AS total
+             FROM range(1, 21) t(i);",
+    );
+    let mixed_tables = vec![
+        table("orders_2024", "orders_2024"),
+        table("orders_2025", "orders_2025"),
+    ];
+    let (_, m) = project_plain(
+        &mixed_db,
+        &mixed_tables,
+        SessionTyping::Request(TypingRequest::Floor),
+    );
+    let d = dataset(&m, "orders");
+    assert!(d.source.contains("__source_file"), "{}", d.source);
+    assert!(d.source.contains("__source_row"), "{}", d.source);
+    assert!(!d.source.contains("__source_part"), "{}", d.source);
+    let conn = duckdb::Connection::open(&mixed_db).unwrap();
+    let (rows, filled_file, filled_row): (i64, i64, i64) = conn
+        .query_row(
+            &format!(
+                "SELECT count(*), count(__source_file), count(__source_row) FROM ({})",
+                d.source
+            ),
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((rows, filled_file, filled_row), (40, 20, 20));
+}
