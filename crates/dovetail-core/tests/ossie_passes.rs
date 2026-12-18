@@ -1022,3 +1022,49 @@ fn an_explorers_source_dataset_is_not_combined() {
         }
     }
 }
+
+#[test]
+fn full_pass_discovers_afresh_when_the_explorer_splits_a_combination() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = build_raw_retail_db(dir.path());
+    // Sample pass ran before the explorer kept price_list_2024 apart.
+    let (sample, sample_path) = retail_sample(dir.path(), &db);
+    assert!(sample.datasets.iter().any(|d| d.name == "price_list"));
+
+    let mut base = sample;
+    base.datasets.retain(|d| d.name != "price_list");
+    let part = base
+        .datasets
+        .iter_mut()
+        .find(|d| d.name == "price_list_2024")
+        .unwrap();
+    part.meta.decided_by = DecidedBy::Analyst;
+    part.meta.combined_into = None;
+    let kept = part.clone();
+    let base_path = dir.path().join("model.ossie.yaml");
+    std::fs::write(&base_path, write(&base)).unwrap();
+
+    let (full, warnings) = run_model(&ModelRequest {
+        base: Some(base_path),
+        ..request(&db, Verified::Full, Some(sample_path))
+    })
+    .unwrap();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("discovering afresh") && w.contains("price_list_2024")),
+        "{warnings:?}"
+    );
+    assert_eq!(full.meta.sample_rows, None);
+    assert!(full.datasets.iter().all(|d| d.name != "price_list"));
+    assert_eq!(dataset_of(&full, "price_list_2024"), kept);
+    assert_eq!(
+        dataset_of(&full, "price_list_2025").meta.combined_into,
+        None
+    );
+    for name in ["price_list_2024", "price_list_2025"] {
+        let j = join_of(&full, name, "products");
+        assert_eq!(j.meta.verified, Verified::Full);
+        assert_eq!(j.meta.warning, None);
+    }
+}

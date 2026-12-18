@@ -527,7 +527,9 @@ pub(super) fn bind(
 /// A dataset dovetail decided that unpicking made is a table of the run when the
 /// datasets its `extracted_from` names lead to one. The proposal's rejected
 /// extractions must be the current base's, since an extraction rejected or allowed
-/// since changes which tables there are.
+/// since changes which tables there are. A dovetail-decided combination that combines
+/// a dataset the current `base` holds as explorer-decided is also stale, since an
+/// explorer's dataset is never combined.
 fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<Model, String> {
     let model = read_model(path).map_err(|e| e.to_string())?;
     if !model.meta.generator.starts_with("dovetail ") {
@@ -554,6 +556,12 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
     if let Some(missing) = run.difference(&plain).next() {
         return Err(stale(format!("it has no dataset {missing}")));
     }
+    let kept_apart: BTreeSet<String> = base
+        .map_or(&[][..], |b| b.datasets.as_slice())
+        .iter()
+        .filter(|d| d.meta.decided_by == DecidedBy::Analyst)
+        .map(|d| d.name.to_ascii_lowercase())
+        .collect();
     for d in &model.datasets {
         let decided = d.meta.decided_by == DecidedBy::Dovetail;
         match &d.meta.combination {
@@ -569,6 +577,18 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
                         "its dataset {} combines {p}, no table of this run",
                         d.name
                     )));
+                }
+                if decided {
+                    if let Some(p) = c
+                        .parts
+                        .iter()
+                        .find(|p| kept_apart.contains(&p.to_ascii_lowercase()))
+                    {
+                        return Err(stale(format!(
+                            "its dataset {} combines {p}, which the explorer decided",
+                            d.name
+                        )));
+                    }
                 }
             }
             None => {}
