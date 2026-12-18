@@ -229,6 +229,14 @@ fn discover(
         }
         false => Default::default(),
     };
+    // An explorer's datasets are carried as written and never combined.
+    for d in base
+        .map_or(&[][..], |b| b.datasets.as_slice())
+        .iter()
+        .filter(|d| d.meta.decided_by == DecidedBy::Analyst)
+    {
+        session.keep_apart(&d.name);
+    }
     let explorers: Vec<&Dataset> = base
         .map_or(&[][..], |b| b.datasets.as_slice())
         .iter()

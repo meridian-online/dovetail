@@ -274,6 +274,9 @@ pub struct Session {
     full_rows: BTreeMap<String, i64>,
     /// The sample size [`Session::over`] was asked for.
     sample: Option<u64>,
+    /// Relations (lower-cased) that must never join a combination:
+    /// explorer-decided datasets carried from a base model.
+    kept_apart: BTreeSet<String>,
 }
 
 /// How a session built by [`Session::over`] labels its columns.
@@ -524,6 +527,7 @@ impl Session {
                 full_relations: BTreeMap::new(),
                 full_rows: BTreeMap::new(),
                 sample: None,
+                kept_apart: BTreeSet::new(),
             },
         };
         if typing == SessionTyping::Packages {
@@ -594,6 +598,7 @@ impl Session {
             full_relations: BTreeMap::new(),
             full_rows: BTreeMap::new(),
             sample: None,
+            kept_apart: BTreeSet::new(),
         }
     }
 }
@@ -676,6 +681,17 @@ impl Session {
                 .pointers
                 .retain(|p| !p.parent.table.eq_ignore_ascii_case(name));
         }
+    }
+
+    /// Keep the relation `name` (case ignored) out of any combination: an
+    /// explorer-decided dataset is carried as written and never combined.
+    pub(crate) fn keep_apart(&mut self, name: &str) {
+        self.kept_apart.insert(name.to_ascii_lowercase());
+    }
+
+    /// Whether the relation `name` may join a combination.
+    pub(crate) fn may_combine(&self, name: &str) -> bool {
+        !self.kept_apart.contains(&name.to_ascii_lowercase())
     }
 
     pub(crate) fn refuse_file(&self) -> Result<(), EvidenceError> {
