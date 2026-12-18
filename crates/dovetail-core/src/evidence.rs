@@ -1140,7 +1140,7 @@ pub(crate) fn profile_sql(prefix: &str, table: &str, columns: &[&str]) -> String
         .iter()
         .map(|c| {
             format!(
-                "struct_extract(ft_profile(CAST({} AS VARCHAR), '{}'), 'type')",
+                "struct_extract(finetype_profile(CAST({} AS VARCHAR), '{}'), 'type')",
                 quote(c),
                 c.replace('\'', "''")
             )

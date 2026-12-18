@@ -11,18 +11,18 @@
 //! `scripts/fetch-finetype.sh` fetches both files and prints the two variables.
 //!
 //! The extension's answers, as FineType's `crates/finetype-duckdb` defines them
-//! at the pinned tag:
+//! at the pinned release:
 //!
-//! - `ft_version()` is `VARCHAR` `finetype <version>`, the crate version with no
-//!   leading `v`.
-//! - `ft_detail(col)` is an aggregate returning a `VARCHAR` holding a JSON
+//! - `finetype_version()` is `VARCHAR` `finetype <version>`, the crate version
+//!   with no leading `v`.
+//! - `finetype_detail(col)` is an aggregate returning a `VARCHAR` holding a JSON
 //!   object: `type` (the label, such as `identity.person.email`), `confidence`,
 //!   `duckdb_type`, `samples`, `votes` (an object of up to five labels to their
 //!   vote shares), and `disambiguation` when a rule decided. A group with
 //!   nothing to classify is `{"type":"unknown",...,"samples":0}`, and a failed
 //!   classification (a model that would not load, say) is the same with an
 //!   `error` key naming why.
-//! - `ft_profile(col)` is the same classification as
+//! - `finetype_profile(col)` is the same classification as
 //!   `STRUCT(type, confidence, duckdb_type)`.
 //!
 //! The extension loads its model once per process, on its first
@@ -46,18 +46,18 @@ const MODEL_FILES: &[&str] = &["model.safetensors", "label_map.json", "config.js
 const LOAD_NAME: &str = "finetype.duckdb_extension";
 
 /// Five addresses the extension must type as an email.
-const PROBE_SQL: &str = "SELECT ft_detail(v) FROM (VALUES \
+const PROBE_SQL: &str = "SELECT finetype_detail(v) FROM (VALUES \
      ('alice@example.com'), ('bob.smith@example.org'), ('carol@mail.example.net'), \
      ('dave_92@example.co.uk'), ('erin+news@example.com')) AS probe(v)";
 
-/// The finetype tag the workspace pins, such as `v0.6.64`.
+/// The finetype release tag the workspace pins, such as `v0.6.69`.
 pub fn finetype_tag() -> &'static str {
     env!("DOVETAIL_FINETYPE_TAG")
 }
 
-/// The finetype commit `Cargo.lock` resolved the pinned tag to, which is what
-/// dovetail's in-process finetype crates were built from; `unknown` when the
-/// build had no lock file.
+/// The finetype commit the workspace pins on `finetype-core` and
+/// `finetype-model`, which is what dovetail's in-process finetype crates were
+/// built from.
 pub fn finetype_commit() -> &'static str {
     env!("DOVETAIL_FINETYPE_COMMIT")
 }
@@ -77,7 +77,7 @@ pub enum TypingRequest {
 pub enum TypingSource {
     /// The pinned extension loaded and passed the known-answer probe.
     Profiled {
-        /// What `ft_version()` reported, such as `finetype 0.6.64`.
+        /// What `finetype_version()` reported, such as `finetype 0.6.69`.
         extension_version: String,
         /// SHA-256 over the model directory, as [`load`] describes. The
         /// extension keeps the first model it loads for the life of the
@@ -97,9 +97,9 @@ pub enum TypingSource {
 /// With [`TypingRequest::Best`], in order: the extension file and the model
 /// directory must exist, the model directory must hold the extension's model
 /// files, the connection must allow unsigned extensions, the file must load,
-/// `ft_version()` must be the pinned tag's version, and `ft_detail` must type
-/// five email addresses with a label ending `.email`. The first that fails is
-/// the floor's reason.
+/// `finetype_version()` must be the pinned tag's version, and
+/// `finetype_detail` must type five email addresses with a label ending
+/// `.email`. The first that fails is the floor's reason.
 ///
 /// The release extension is unsigned, and DuckDB refuses `SET
 /// allow_unsigned_extensions` once a database is running, so `conn` must have
@@ -161,9 +161,11 @@ fn load_best(conn: &duckdb::Connection) -> Result<TypingSource, String> {
     })?;
 
     let reported: String = conn
-        .query_row("SELECT ft_version()", [], |row| row.get(0))
+        .query_row("SELECT finetype_version()", [], |row| row.get(0))
         .map_err(|e| {
-            format!("expected ft_version() to answer after loading the extension; it failed: {e}")
+            format!(
+                "expected finetype_version() to answer after loading the extension; it failed: {e}"
+            )
         })?;
     check_version(tag, &reported)?;
 
@@ -262,7 +264,7 @@ fn check_version(tag: &str, reported: &str) -> Result<(), String> {
     let expected = tag.strip_prefix('v').unwrap_or(tag);
     let Some(version) = reported.strip_prefix("finetype ") else {
         return Err(format!(
-            "expected ft_version() to report `finetype {expected}` (the pinned tag {tag}); found `{reported}`, \
+            "expected finetype_version() to report `finetype {expected}` (the pinned tag {tag}); found `{reported}`, \
              which is not of the form `finetype <version>`"
         ));
     };
@@ -270,7 +272,7 @@ fn check_version(tag: &str, reported: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "expected ft_version() to report `finetype {expected}` (the pinned tag {tag}); found `{reported}`"
+            "expected finetype_version() to report `finetype {expected}` (the pinned tag {tag}); found `{reported}`"
         ))
     }
 }
@@ -323,17 +325,18 @@ fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), 
 }
 
 /// Whether the loaded FineType extension types a nested value in place:
-/// `ft_detail` binds over a `STRUCT`. The pinned release takes `VARCHAR` only,
-/// so this is false for it, and false when no extension is loaded. Binding is
-/// all it tries, so nothing runs.
+/// `finetype_detail` binds over a `STRUCT`. The pinned release takes `VARCHAR`
+/// only, so this is false for it, and false when no extension is loaded.
+/// Binding is all it tries, so nothing runs.
 pub fn nested_support(conn: &duckdb::Connection) -> bool {
-    conn.prepare("SELECT ft_detail(x) FROM (SELECT {'a': 'x'} AS x)")
+    conn.prepare("SELECT finetype_detail(x) FROM (SELECT {'a': 'x'} AS x)")
         .is_ok()
 }
 
-/// `ft_detail` types five email addresses with a label ending `.email`.
+/// `finetype_detail` types five email addresses with a label ending `.email`.
 fn probe(conn: &duckdb::Connection) -> Result<(), String> {
-    let expected = "expected ft_detail over five email addresses to give a label ending `.email`";
+    let expected =
+        "expected finetype_detail over five email addresses to give a label ending `.email`";
     let detail: String = conn
         .query_row(PROBE_SQL, [], |row| row.get(0))
         .map_err(|e| format!("{expected}; the query failed: {e}"))?;

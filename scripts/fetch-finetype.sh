@@ -16,12 +16,14 @@
 #
 # and prints the two `export` lines that point dovetail at them.
 #
-# THE TAG is the one the root Cargo.toml pins finetype-core to, which is what
-# `finetype_tag()` embeds at build time; the extension is the release asset
+# THE TAG and MODEL_REVISION come from `[workspace.metadata.finetype]` in the
+# root Cargo.toml, paired with the commit `rev` pinned on `finetype-core` and
+# `finetype-model` under `[workspace.dependencies]` (which `finetype_tag()` and
+# `finetype_commit()` embed at build time). The extension is the release asset
 # for this machine's platform, checked against the `.sha256` published beside
 # it. The release's `finetype-model.json` names the model.
 #
-# THE MODEL comes from FineType's model registry on HuggingFace, at a pinned
+# THE MODEL comes from FineType's model registry on HuggingFace, at the pinned
 # revision, because the release does not attach the weights. Each file is
 # checked against the digest the registry lists for it at that revision (sha256
 # for LFS files, the git blob id for the rest). That catches a truncated or
@@ -30,16 +32,13 @@
 #
 # The model directory's layout is the one FineType's extension loads from
 # FINETYPE_MODEL_DIR: the model's own files, with the registry's shared
-# `model2vec/` encoder beside them, and `validation_snapshot.json`. The registry
-# revision below does not carry the snapshot, so it is taken from the finetype
-# repository at the pinned tag (`models/<model>/validation_snapshot.json`).
+# `model2vec/` encoder beside them, and `validation_snapshot.json`. When the
+# registry revision does not carry the snapshot, it is taken from the finetype
+# repository at the pinned commit (`models/<model>/validation_snapshot.json`).
 #
 # Needs curl, python3, and shasum or sha256sum.
 set -euo pipefail
 
-# The model registry revision Brightfield pins in its packaging/finetype-pin.env
-# (FINETYPE_MODEL_REVISION). It carries the model v0.6.64 names, m2v8m-s43.
-MODEL_REVISION=94cda10a60c3e2eedb831d295c1db091836540c2
 MODEL_REPO="meridian-online/finetype-model"
 FINETYPE_REPO="meridian-online/finetype"
 
@@ -54,8 +53,68 @@ command -v python3 >/dev/null 2>&1 || fail "python3 is required to read the rele
 
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 MANIFEST="${HERE}/../Cargo.toml"
-TAG=$(sed -n 's/^finetype-core = .*tag = "\([^"]*\)".*/\1/p' "$MANIFEST")
-[ -n "$TAG" ] || fail "could not read finetype-core's tag from ${MANIFEST}"
+PIN_LINES=$(python3 -I - "$MANIFEST" <<'PY'
+import re, sys
+
+def strip_comment(line: str) -> str:
+    in_q = False
+    esc = False
+    for i, ch in enumerate(line):
+        if esc:
+            esc = False
+            continue
+        if ch == "\\" and in_q:
+            esc = True
+        elif ch == '"':
+            in_q = not in_q
+        elif ch == "#" and not in_q:
+            return line[:i]
+    return line
+
+section = ""
+tag = model_rev = core_rev = model_crate_rev = None
+with open(sys.argv[1], encoding="utf-8") as fh:
+    for raw in fh:
+        line = strip_comment(raw).strip()
+        if not line:
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if section == "workspace.metadata.finetype":
+            m = re.match(r'^tag\s*=\s*"([^"]+)"$', line)
+            if m:
+                tag = m.group(1)
+            m = re.match(r'^model-revision\s*=\s*"([^"]+)"$', line)
+            if m:
+                model_rev = m.group(1)
+        elif section == "workspace.dependencies":
+            for name in ("finetype-core", "finetype-model"):
+                if re.match(rf'^{name}\s*=', line):
+                    m = re.search(r'\brev\s*=\s*"([^"]+)"', line)
+                    if not m:
+                        sys.exit(f"{name} must be pinned by rev in {sys.argv[1]}")
+                    if name == "finetype-core":
+                        core_rev = m.group(1)
+                    else:
+                        model_crate_rev = m.group(1)
+
+if not tag or not re.match(r'^v\d+\.\d+\.\d+$', tag):
+    sys.exit(f"missing or invalid [workspace.metadata.finetype] tag: {tag!r}")
+if not model_rev or not re.match(r'^[0-9a-f]{40}$', model_rev):
+    sys.exit(f"missing or invalid [workspace.metadata.finetype] model-revision: {model_rev!r}")
+if not core_rev or not re.match(r'^[0-9a-f]{40}$', core_rev):
+    sys.exit(f"missing or invalid finetype-core rev: {core_rev!r}")
+if core_rev != model_crate_rev:
+    sys.exit(f"finetype-core rev ({core_rev}) != finetype-model rev ({model_crate_rev})")
+print(tag)
+print(model_rev)
+print(core_rev)
+PY
+) || fail "could not read the FineType pin from ${MANIFEST}"
+TAG=$(printf '%s\n' "$PIN_LINES" | sed -n '1p')
+MODEL_REVISION=$(printf '%s\n' "$PIN_LINES" | sed -n '2p')
+FINETYPE_COMMIT=$(printf '%s\n' "$PIN_LINES" | sed -n '3p')
 
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) TARGET=aarch64-apple-darwin ;;
@@ -161,7 +220,7 @@ for line in open(plan):
 PY
 
 if [ ! -e "${WORK}/model/validation_snapshot.json" ]; then
-  fetch "https://raw.githubusercontent.com/${FINETYPE_REPO}/${TAG}/models/${MODEL}/validation_snapshot.json" \
+  fetch "https://raw.githubusercontent.com/${FINETYPE_REPO}/${FINETYPE_COMMIT}/models/${MODEL}/validation_snapshot.json" \
     "${WORK}/model/validation_snapshot.json"
 fi
 echo "   $(find "${WORK}/model" -type f | wc -l | tr -d ' ') model files" >&2
