@@ -229,11 +229,12 @@ fn discover(
         }
         false => Default::default(),
     };
-    // An explorer's datasets are carried as written and never combined.
+    // An explorer's datasets are carried as written and never combined unless
+    // they are a source part the explorer kept combined (`combined_into` set).
     for d in base
         .map_or(&[][..], |b| b.datasets.as_slice())
         .iter()
-        .filter(|d| d.meta.decided_by == DecidedBy::Analyst)
+        .filter(|d| kept_apart(d))
     {
         session.keep_apart(&d.name);
     }
@@ -528,8 +529,9 @@ pub(super) fn bind(
 /// datasets its `extracted_from` names lead to one. The proposal's rejected
 /// extractions must be the current base's, since an extraction rejected or allowed
 /// since changes which tables there are. A dovetail-decided combination that combines
-/// a dataset the current `base` holds as explorer-decided is also stale, since an
-/// explorer's dataset is never combined.
+/// a dataset the current `base` keeps apart (explorer-decided with `combined_into`
+/// unset, or an explorer's extracted dataset) is also stale, since such a dataset is
+/// never combined.
 fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<Model, String> {
     let model = read_model(path).map_err(|e| e.to_string())?;
     if !model.meta.generator.starts_with("dovetail ") {
@@ -559,7 +561,7 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
     let kept_apart: BTreeSet<String> = base
         .map_or(&[][..], |b| b.datasets.as_slice())
         .iter()
-        .filter(|d| d.meta.decided_by == DecidedBy::Analyst)
+        .filter(|d| kept_apart(d))
         .map(|d| d.name.to_ascii_lowercase())
         .collect();
     for d in &model.datasets {
@@ -636,6 +638,16 @@ fn usable(path: &Path, tables: &[SourceTable], base: Option<&Model>) -> Result<M
         )));
     }
     Ok(model)
+}
+
+/// Whether `d` from `--base` must be kept out of combinations: an explorer's
+/// dataset with `combined_into` unset (including one kept apart from a
+/// combination), or any explorer-decided extracted dataset (which is not a
+/// table of the database). An explorer-decided source part that still carries
+/// `combined_into` stays eligible so its combination is not orphaned.
+fn kept_apart(d: &Dataset) -> bool {
+    d.meta.decided_by == DecidedBy::Analyst
+        && (d.meta.combined_into.is_none() || d.meta.extracted_from.is_some())
 }
 
 /// Whether `d` is a table of `run`, or was extracted from datasets of `model` that

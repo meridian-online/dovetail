@@ -1068,3 +1068,49 @@ fn full_pass_discovers_afresh_when_the_explorer_splits_a_combination() {
         assert_eq!(j.meta.warning, None);
     }
 }
+
+#[test]
+fn an_explorers_combined_part_stays_combined() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = build_raw_retail_db(dir.path());
+    let (mut base, _) = retail_sample(dir.path(), &db);
+
+    // The explorer edited price_list_2024 while keeping it combined into price_list.
+    let part = base
+        .datasets
+        .iter_mut()
+        .find(|d| d.name == "price_list_2024")
+        .unwrap();
+    part.meta.decided_by = DecidedBy::Analyst;
+    part.description = Some("2024 price list".to_string());
+    assert_eq!(part.meta.combined_into.as_deref(), Some("price_list"));
+    let edited = part.clone();
+
+    let base_path = dir.path().join("model.ossie.yaml");
+    std::fs::write(&base_path, write(&base)).unwrap();
+    let with_base = |pass, verify| ModelRequest {
+        base: Some(base_path.clone()),
+        ..request(&db, pass, verify)
+    };
+
+    let (sample, warnings) = run_model(&with_base(Verified::Sample, None)).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let sample_path = dir.path().join("sample.ossie.yaml");
+    std::fs::write(&sample_path, write(&sample)).unwrap();
+
+    let (full, warnings) = run_model(&with_base(Verified::Full, Some(sample_path))).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(full.meta.sample_rows, sample.meta.sample_rows);
+
+    for m in [&sample, &full] {
+        let combined = dataset_of(m, "price_list");
+        assert_eq!(
+            combined.meta.combination.as_ref().unwrap().parts,
+            ["price_list_2024", "price_list_2025"]
+        );
+        assert_eq!(dataset_of(m, "price_list_2024"), edited);
+        let j = join_of(m, "price_list", "products");
+        assert_eq!(j.meta.verified, m.meta.pass.unwrap());
+        assert_eq!(j.meta.warning, None);
+    }
+}
