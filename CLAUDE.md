@@ -124,29 +124,31 @@ iteration on the structure layer.
 
 dovetail consumes finetype as an **in-process library dependency**:
 `finetype-core` and `finetype-model` are git dependencies on the public
-finetype repo, pinned to a tag under `[workspace.dependencies]` in the root
-`Cargo.toml`. `finetype-core` carries the light structure/schema primitives and
-the authoritative Frictionless type map (`frictionless_for`); `finetype-model`
-carries the candle column classifier used by the finetype-guided detector.
+finetype repo, pinned by full commit `rev` under `[workspace.dependencies]` in
+the root `Cargo.toml`, with the matching FineType release `tag` and HuggingFace
+`model-revision` declared under `[workspace.metadata.finetype]`. Pinning by
+commit keeps builds immutable even if a tag moves upstream. `finetype-core`
+carries the light structure/schema primitives and the authoritative Frictionless
+type map (`frictionless_for`); `finetype-model` carries the candle column
+classifier used by the finetype-guided detector.
 
-Cargo fetches that tag from GitHub, and `Cargo.lock` records the commit it
-resolved to. **That recorded commit is what dovetail builds against** — it is
-what makes the build reproducible, and it is the version to quote when you need
-to say which finetype a build used:
+Cargo fetches that commit from GitHub, and `Cargo.lock` records the same commit
+it resolved to. To inspect the commit recorded in `Cargo.lock`:
 
 ```bash
 awk '/^name = "finetype-core"/{f=1} f && /^source = /{print; exit}' Cargo.lock
 ```
 
 A checkout at `../finetype` is not an input to the build, so editing it changes
-nothing here. Moving to a new finetype version is a source edit: change the
-`tag` on both crates in the root `Cargo.toml`, re-resolve without building
-(`cargo metadata --format-version 1 >/dev/null`, then the same with
-`--manifest-path crates/dovetail-duckdb/Cargo.toml` for the extension's own
-lock), and commit `Cargo.toml` and both `Cargo.lock` files together with the
-work that triggered it.
+nothing here. Moving to a new finetype version is a source edit: update `rev` on
+both crates in `[workspace.dependencies]` and `tag` (plus `model-revision` when
+the model changes) in `[workspace.metadata.finetype]` in the root `Cargo.toml`,
+re-resolve without building (`cargo metadata --format-version 1 >/dev/null`,
+then the same with `--manifest-path crates/dovetail-duckdb/Cargo.toml` for the
+extension's own lock), and commit `Cargo.toml` and both `Cargo.lock` files
+together with the work that triggered it.
 
-The tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It moves together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`), whose gate refuses a mismatch once it links dovetail. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
+The release tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It moves together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`), whose gate refuses a mismatch once it links dovetail. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
 
 ## Style — how to write for the author
 

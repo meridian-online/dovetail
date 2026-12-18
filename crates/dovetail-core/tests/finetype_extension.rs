@@ -8,7 +8,9 @@
 
 use std::sync::Mutex;
 
-use dovetail_core::finetype_ext::{finetype_tag, load, TypingRequest, TypingSource};
+use dovetail_core::finetype_ext::{
+    finetype_commit, finetype_tag, load, TypingRequest, TypingSource,
+};
 
 /// The tests here read and set the same process environment, so they take
 /// turns.
@@ -27,17 +29,61 @@ fn connection() -> duckdb::Connection {
 }
 
 #[test]
-fn tag_matches_cargo_toml() {
+fn pin_matches_cargo_toml_and_lockfiles() {
     let manifest = include_str!("../../../Cargo.toml");
-    let line = manifest
-        .lines()
-        .find(|line| line.starts_with("finetype-core"))
-        .expect("the workspace Cargo.toml declares finetype-core");
+    let tag = finetype_tag();
+    let commit = finetype_commit();
+
     assert!(
-        line.contains(&format!("tag = \"{}\"", finetype_tag())),
-        "finetype_tag() is {}, and the workspace pins: {line}",
-        finetype_tag()
+        commit.len() == 40
+            && commit
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "finetype_commit() is not a 40-char lowercase hex SHA: {commit}"
     );
+    assert!(
+        manifest.contains(&format!("tag = \"{tag}\"")),
+        "finetype_tag() is {tag}, not declared in Cargo.toml"
+    );
+
+    for crate_name in ["finetype-core", "finetype-model"] {
+        let line = manifest
+            .lines()
+            .find(|line| line.starts_with(crate_name))
+            .unwrap_or_else(|| panic!("the workspace Cargo.toml declares {crate_name}"));
+        assert!(
+            line.contains(&format!("rev = \"{commit}\"")),
+            "finetype_commit() is {commit}, and {crate_name} pins: {line}"
+        );
+        assert!(
+            !line.contains("tag ="),
+            "{crate_name} must pin by commit rev, not a mutable tag: {line}"
+        );
+    }
+
+    let root_lock = include_str!("../../../Cargo.lock");
+    for crate_name in ["finetype-core", "finetype-model"] {
+        let source = locked_source(root_lock, crate_name);
+        assert!(
+            source.contains(&format!("?rev={commit}#{commit}")),
+            "Cargo.lock {crate_name} source is {source}, expected rev {commit}"
+        );
+    }
+
+    let ext_lock = include_str!("../../dovetail-duckdb/Cargo.lock");
+    let ext_source = locked_source(ext_lock, "finetype-core");
+    assert!(
+        ext_source.contains(&format!("?rev={commit}#{commit}")),
+        "crates/dovetail-duckdb/Cargo.lock finetype-core source is {ext_source}, expected rev {commit}"
+    );
+}
+
+fn locked_source<'a>(lock: &'a str, name: &str) -> &'a str {
+    let target = format!("name = \"{name}\"");
+    lock.lines()
+        .skip_while(|line| *line != target)
+        .find(|line| line.starts_with("source = "))
+        .unwrap_or_else(|| panic!("no source entry for {name} in lockfile"))
 }
 
 #[test]
@@ -52,7 +98,7 @@ fn floor_request_never_loads() {
     );
     let loaded: i64 = conn
         .query_row(
-            "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'ft_version'",
+            "SELECT count(*) FROM duckdb_functions() WHERE function_name = 'finetype_version'",
             [],
             |row| row.get(0),
         )

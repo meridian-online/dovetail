@@ -55,7 +55,7 @@ fn the_release_extension_reports_the_pinned_version() {
     conn.execute_batch(&format!("LOAD '{}'", copy.display()))
         .unwrap();
     let version: String = conn
-        .query_row("SELECT ft_version()", [], |row| row.get(0))
+        .query_row("SELECT finetype_version()", [], |row| row.get(0))
         .unwrap();
     std::fs::remove_dir_all(&dir).ok();
 

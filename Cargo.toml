@@ -11,18 +11,25 @@ edition = "2021"
 license = "MIT"
 repository = "https://github.com/meridian-online/dovetail"
 
+[workspace.metadata.finetype]
+# FineType release tag and HuggingFace model registry revision corresponding to
+# the commit pinned under [workspace.dependencies] (matching Brightfield's
+# packaging/finetype-pin.env). Read by crates/dovetail-core/build.rs and
+# scripts/fetch-finetype.sh.
+tag = "v0.6.69"
+model-revision = "9ae2112f37e4e949605ac18dccb002c935417406"
+
 [workspace.dependencies]
 # Sibling meridian crates (finetype is an in-process library dependency of
 # dovetail-core, not a subprocess). finetype-core carries the light structure/schema
 # primitives; finetype-model carries the candle-backed column classifier used by
-# the finetype-guided detector. Pinned to the finetype v0.6.64 git tag — durable
-# and CI-resolvable (public repo), reproducible via the committed Cargo.lock, and
-# carrying the git-tracked labels/ dir that the embedded-taxonomy feature needs
-# (labels/ is excluded from the crates.io tarball, so a version pin can't build).
-# v0.6.60 carries `Taxonomy::publication_for` and `--nominations`, both of which
-# this workspace's nominations support depends on.
-finetype-core = { git = "https://github.com/meridian-online/finetype", tag = "v0.6.64" }
-finetype-model = { git = "https://github.com/meridian-online/finetype", tag = "v0.6.64" }
+# the finetype-guided detector. Pinned by commit rev (immutable even if a tag
+# moves), matching the release tag declared under [workspace.metadata.finetype],
+# and carrying the git-tracked labels/ dir that the embedded-taxonomy feature
+# needs (labels/ is excluded from the crates.io tarball, so a version pin can't
+# build).
+finetype-core = { git = "https://github.com/meridian-online/finetype", rev = "a626e542dad245f707d3713918293ffe5671c5ac" }
+finetype-model = { git = "https://github.com/meridian-online/finetype", rev = "a626e542dad245f707d3713918293ffe5671c5ac" }
 
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps JSON object keys in document order — column order is a

@@ -53,11 +53,11 @@ pub fn load_corpus_table(file: &Path, typing: TypingRequest) -> Result<Session, 
     load(&[file.to_path_buf()], &cache, typing)
 }
 
-/// What a profile cache was made under: the extension's `ft_version()`, the
-/// model directory's SHA-256, the finetype commit dovetail's `Cargo.lock`
-/// resolved, the version of dovetail's own profiling code, and the bundled
-/// DuckDB's version, which decides the scan the profile samples; each
-/// labelled. `None` for the floor, which is not cached.
+/// What a profile cache was made under: the extension's `finetype_version()`,
+/// the model directory's SHA-256, the finetype commit dovetail pins, the
+/// version of dovetail's own profiling code, and the bundled DuckDB's version,
+/// which decides the scan the profile samples; each labelled. `None` for the
+/// floor, which is not cached.
 pub fn profile_cache_stamp(typing: &TypingSource) -> Option<String> {
     match typing {
         TypingSource::Profiled {

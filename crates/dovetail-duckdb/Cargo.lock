@@ -1017,11 +1017,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
+name = "finetype-checksum"
+version = "0.6.69"
+source = "git+https://github.com/meridian-online/finetype?rev=a626e542dad245f707d3713918293ffe5671c5ac#a626e542dad245f707d3713918293ffe5671c5ac"
+
+[[package]]
 name = "finetype-core"
-version = "0.6.64"
-source = "git+https://github.com/meridian-online/finetype?tag=v0.6.64#5c0dd5559607cc90747e0871913bc6318511cabd"
+version = "0.6.69"
+source = "git+https://github.com/meridian-online/finetype?rev=a626e542dad245f707d3713918293ffe5671c5ac#a626e542dad245f707d3713918293ffe5671c5ac"
 dependencies = [
  "chrono",
+ "finetype-checksum",
  "glob",
  "indexmap",
  "jsonschema",
