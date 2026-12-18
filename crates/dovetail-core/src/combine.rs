@@ -50,6 +50,8 @@ pub struct Combination {
     pub kind: CombinationKind,
     /// `None` for a duplicate, which keeps one part.
     pub token_column: Option<TokenColumn>,
+    /// The parts' own columns, in order.
+    pub columns: Vec<String>,
     /// The DuckDB query that builds the combined dataset from `src`.
     pub source_sql: String,
     /// The key found on the first part; empty when none is unique.
@@ -60,14 +62,77 @@ pub struct Combination {
 impl Combination {
     /// [`Combination::source_sql`] with each part's table, `src.main."<part>"`, read
     /// from the relation `relation(part)` names instead; `None` when it names none for
-    /// some part. The query lists its columns, so a relation with more columns, such as
-    /// a table with its lineage columns, gives the same columns.
+    /// some part the query reads. The query lists its columns, so a relation with more
+    /// columns, such as a table with its lineage columns, gives the same columns.
     pub fn source_over(&self, relation: impl Fn(&str) -> Option<String>) -> Option<String> {
-        let mut sql = self.source_sql.clone();
-        for p in &self.parts {
-            sql = sql.replace(&format!("{SESSION_PREFIX}{}", quote(p)), &relation(p)?);
+        self.source_over_carrying(relation, |_| &[])
+    }
+
+    /// [`Combination::source_over`], prepending each arm's `carry(part)` columns
+    /// (skipping any already in [`Combination::columns`]) so a caller can carry hidden
+    /// columns such as load lineage through from the parts' tables.
+    pub fn source_over_carrying<'a>(
+        &self,
+        relation: impl Fn(&str) -> Option<String>,
+        carry: impl Fn(&str) -> &'a [&'a str],
+    ) -> Option<String> {
+        build_source_sql(
+            &self.columns,
+            self.token_column.as_ref(),
+            &self.parts,
+            relation,
+            carry,
+        )
+    }
+}
+
+/// Build the DuckDB query for a combination: one `SELECT` for a duplicate (its first
+/// part) or `UNION ALL BY NAME` across every arm with its token literal. Each arm
+/// selects `carry(part)` (any column not already in `columns`), then `columns`, then
+/// the token column if there is one. Returns `None` when `parts` is empty or
+/// `relation(part)` returns `None` for a part the query reads.
+fn build_source_sql<'a>(
+    columns: &[String],
+    token_column: Option<&TokenColumn>,
+    parts: &[String],
+    relation: impl Fn(&str) -> Option<String>,
+    carry: impl Fn(&str) -> &'a [&'a str],
+) -> Option<String> {
+    let select_list = |part: &str| {
+        carry(part)
+            .iter()
+            .copied()
+            .filter(|c| {
+                !columns
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(c))
+            })
+            .chain(columns.iter().map(String::as_str))
+            .map(quote)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match token_column {
+        None => {
+            let first = parts.first()?;
+            let rel = relation(first)?;
+            let list = select_list(first);
+            Some(format!("SELECT {list} FROM {rel}"))
         }
-        Some(sql)
+        Some(tok) => {
+            let mut arms = Vec::with_capacity(tok.values.len());
+            for (p, v) in &tok.values {
+                let rel = relation(p)?;
+                let list = select_list(p);
+                arms.push(format!(
+                    "SELECT {list}, CAST('{}' AS {}) AS {} FROM {rel}",
+                    v.replace('\'', "''"),
+                    tok.duckdb_type,
+                    quote(&tok.name),
+                ));
+            }
+            (!arms.is_empty()).then(|| arms.join(" UNION ALL BY NAME "))
+        }
     }
 }
 
@@ -403,12 +468,21 @@ fn classify(
             "their rows are identical: EXCEPT ALL is empty both ways; {} is kept",
             parts[0]
         ));
+        let source_sql = build_source_sql(
+            &columns,
+            None,
+            &parts,
+            |p| Some(format!("{SESSION_PREFIX}{}", quote(p))),
+            |_| &[],
+        )
+        .expect("a duplicate combination has at least one part");
         return Ok(Combination {
             name,
-            source_sql: select(&parts[0]),
+            source_sql,
             parts,
             kind: CombinationKind::Duplicate,
             token_column: None,
+            columns,
             key,
             evidence,
         });
@@ -423,18 +497,19 @@ fn classify(
         .into_iter()
         .map(|(p, v)| (p, token_value(kind, &v)))
         .collect();
-    let arms: Vec<String> = values
-        .iter()
-        .map(|(p, v)| {
-            format!(
-                "SELECT {list}, CAST('{}' AS {ty}) AS {} FROM {SESSION_PREFIX}{}",
-                v.replace('\'', "''"),
-                quote(&token_name),
-                quote(p)
-            )
-        })
-        .collect();
-    let source_sql = arms.join(" UNION ALL BY NAME ");
+    let token_column = TokenColumn {
+        name: token_name.clone(),
+        duckdb_type: ty.to_string(),
+        values,
+    };
+    let source_sql = build_source_sql(
+        &columns,
+        Some(&token_column),
+        &parts,
+        |p| Some(format!("{SESSION_PREFIX}{}", quote(p))),
+        |_| &[],
+    )
+    .expect("a combination has at least one arm");
 
     let kind_of = if key.is_empty() {
         evidence.push(format!(
@@ -485,11 +560,8 @@ fn classify(
         name,
         parts,
         kind: kind_of,
-        token_column: Some(TokenColumn {
-            name: token_name,
-            duckdb_type: ty.to_string(),
-            values,
-        }),
+        token_column: Some(token_column),
+        columns,
         source_sql,
         key,
         evidence,
