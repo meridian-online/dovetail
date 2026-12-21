@@ -20,7 +20,8 @@ thiserror = { workspace = true }
 serde_yaml = "0.9.34"
 finetype-core = { workspace = true, features = ["embedded-taxonomy"] }
 finetype-model = { workspace = true, optional = true }
-parquet = { version = "53", default-features = false, features = ["arrow"] }
+# Used only by survey's format detection to read a Parquet file's footer schema.
+parquet = { version = "60", default-features = false }
 sha2 = "0.10"
 # relate reads and queries DuckDB in-process for discovery:
 # schema introspection, value-overlap/cardinality evidence, referential-integrity
