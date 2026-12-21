@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 
 use dovetail_core::finetype_ext::{
-    finetype_commit, finetype_tag, load, TypingRequest, TypingSource,
+    finetype_commit, finetype_tag, load, parse_reported_version, TypingRequest, TypingSource,
 };
 
 /// The tests here read and set the same process environment, so they take
@@ -184,7 +184,11 @@ fn loads_and_reports_pinned_version() {
             model_sha256,
         } => {
             let version = finetype_tag().strip_prefix('v').unwrap_or(finetype_tag());
-            assert_eq!(extension_version, format!("finetype {version}"));
+            assert_eq!(
+                parse_reported_version(&extension_version),
+                Some(version),
+                "unexpected extension_version: {extension_version}"
+            );
             assert_eq!(model_sha256.len(), 64, "not a SHA-256: {model_sha256}");
             assert!(model_sha256.bytes().all(|b| b.is_ascii_hexdigit()));
         }

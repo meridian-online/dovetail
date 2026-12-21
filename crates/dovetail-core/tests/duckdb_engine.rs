@@ -59,7 +59,11 @@ fn the_release_extension_reports_the_pinned_version() {
         .unwrap();
     std::fs::remove_dir_all(&dir).ok();
 
-    assert_eq!(version, format!("finetype {}", pinned_finetype_version()));
+    assert_eq!(
+        dovetail_core::finetype_ext::parse_reported_version(&version),
+        Some(pinned_finetype_version()),
+        "unexpected finetype_version(): {version}"
+    );
 }
 
 /// A discovery session, as landing's probe, never installs or autoloads an

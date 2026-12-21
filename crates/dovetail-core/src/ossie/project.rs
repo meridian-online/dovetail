@@ -155,10 +155,8 @@ fn typing_of(typing: &TypingSource) -> Typing {
             model_sha256,
         } => (
             "profiled",
-            // `finetype 0.6.64` is release `v0.6.64`.
-            extension_version
-                .strip_prefix("finetype ")
-                .map(|v| format!("v{v}")),
+            // `finetype 0.6.70 (...)` is release `v0.6.70`.
+            crate::finetype_ext::parse_reported_version(extension_version).map(|v| format!("v{v}")),
             Some(model_sha256.clone()),
         ),
     };
@@ -935,4 +933,26 @@ fn read_evidence(s: &Session) -> Result<Option<Vec<ColumnEvidence>>, EvidenceErr
         })?
         .collect::<duckdb::Result<Vec<_>>>()?;
     Ok(Some(rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typing_of;
+    use crate::finetype_ext::TypingSource;
+
+    #[test]
+    fn typing_of_extracts_release_tag_with_or_without_model_provenance() {
+        let bare = typing_of(&TypingSource::Profiled {
+            extension_version: "finetype 0.6.69".to_string(),
+            model_sha256: "abc".to_string(),
+        });
+        assert_eq!(bare.finetype_tag.as_deref(), Some("v0.6.69"));
+
+        let with_model = typing_of(&TypingSource::Profiled {
+            extension_version: "finetype 0.6.70 (model sha256:fe0a65a85088, 244 labels, local)"
+                .to_string(),
+            model_sha256: "abc".to_string(),
+        });
+        assert_eq!(with_model.finetype_tag.as_deref(), Some("v0.6.70"));
+    }
 }
