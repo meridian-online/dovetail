@@ -13,8 +13,8 @@
 //! The extension's answers, as FineType's `crates/finetype-duckdb` defines them
 //! at the pinned release:
 //!
-//! - `finetype_version()` is `VARCHAR` `finetype <version>`, the crate version
-//!   with no leading `v`.
+//! - `finetype_version()` is `VARCHAR` `finetype <version>` (optionally
+//!   followed by ` (<model provenance>)` from v0.6.70), with no leading `v`.
 //! - `finetype_detail(col)` is an aggregate returning a `VARCHAR` holding a JSON
 //!   object: `type` (the label, such as `identity.person.email`), `confidence`,
 //!   `duckdb_type`, `samples`, `votes` (an object of up to five labels to their
@@ -50,7 +50,7 @@ const PROBE_SQL: &str = "SELECT finetype_detail(v) FROM (VALUES \
      ('alice@example.com'), ('bob.smith@example.org'), ('carol@mail.example.net'), \
      ('dave_92@example.co.uk'), ('erin+news@example.com')) AS probe(v)";
 
-/// The finetype release tag the workspace pins, such as `v0.6.69`.
+/// The finetype release tag the workspace pins, such as `v0.6.70`.
 pub fn finetype_tag() -> &'static str {
     env!("DOVETAIL_FINETYPE_TAG")
 }
@@ -77,7 +77,7 @@ pub enum TypingRequest {
 pub enum TypingSource {
     /// The pinned extension loaded and passed the known-answer probe.
     Profiled {
-        /// What `finetype_version()` reported, such as `finetype 0.6.69`.
+        /// What `finetype_version()` reported, such as `finetype 0.6.70 (model sha256:..., 244 labels, local)`.
         extension_version: String,
         /// SHA-256 over the model directory, as [`load`] describes. The
         /// extension keeps the first model it loads for the life of the
@@ -259,10 +259,30 @@ fn loadable_path(extension: &Path) -> Result<(Option<tempfile::TempDir>, PathBuf
     Ok((Some(dir), target))
 }
 
-/// `reported` is `finetype <version>` and the version is `tag`'s, less its `v`.
+/// Extract the bare `<version>` from `finetype_version()`'s output: either
+/// `finetype <version>` (FineType up to v0.6.69) or
+/// `finetype <version> (<model provenance>)` (FineType from v0.6.70).
+pub fn parse_reported_version(reported: &str) -> Option<&str> {
+    let rest = reported.strip_prefix("finetype ")?;
+    match rest.split_once(' ') {
+        None if !rest.is_empty() => Some(rest),
+        Some((version, detail))
+            if !version.is_empty()
+                && detail.starts_with('(')
+                && detail.ends_with(')')
+                && detail.len() > 2 =>
+        {
+            Some(version)
+        }
+        _ => None,
+    }
+}
+
+/// `reported` is `finetype <version>` (optionally followed by ` (<details>)`)
+/// and the version is `tag`'s, less its `v`.
 fn check_version(tag: &str, reported: &str) -> Result<(), String> {
     let expected = tag.strip_prefix('v').unwrap_or(tag);
-    let Some(version) = reported.strip_prefix("finetype ") else {
+    let Some(version) = parse_reported_version(reported) else {
         return Err(format!(
             "expected finetype_version() to report `finetype {expected}` (the pinned tag {tag}); found `{reported}`, \
              which is not of the form `finetype <version>`"
@@ -394,17 +414,38 @@ mod tests {
     #[test]
     fn version_matching_the_tag_passes() {
         assert_eq!(check_version("v0.6.64", "finetype 0.6.64"), Ok(()));
+        assert_eq!(
+            check_version(
+                "v0.6.70",
+                "finetype 0.6.70 (model sha256:fe0a65a85088, 244 labels, local)"
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_version("v0.6.70", "finetype 0.6.70 (model local, not loaded)"),
+            Ok(())
+        );
     }
 
     #[test]
     fn a_different_version_names_both() {
         let err = check_version("v0.6.64", "finetype 0.6.65").unwrap_err();
         assert!(err.contains("0.6.64") && err.contains("0.6.65"), "{err}");
+        let err = check_version(
+            "v0.6.70",
+            "finetype 0.6.71 (model sha256:fe0a65a85088, 244 labels, local)",
+        )
+        .unwrap_err();
+        assert!(err.contains("0.6.70") && err.contains("0.6.71"), "{err}");
     }
 
     #[test]
     fn an_unexpected_shape_is_refused() {
         let err = check_version("v0.6.64", "0.6.64").unwrap_err();
+        assert!(err.contains("finetype <version>"), "{err}");
+        let err = check_version("v0.6.70", "finetype 0.6.70 trailing").unwrap_err();
+        assert!(err.contains("finetype <version>"), "{err}");
+        let err = check_version("v0.6.70", "finetype 0.6.70 ()").unwrap_err();
         assert!(err.contains("finetype <version>"), "{err}");
     }
 }
