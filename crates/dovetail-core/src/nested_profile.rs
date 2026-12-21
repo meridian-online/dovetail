@@ -33,19 +33,24 @@ impl<'a> ProfileNode<'a> {
         self.0.get("values").map(ProfileNode)
     }
 
-    /// The node's label, `None` when FineType could not type it; an error
-    /// when classifying it failed.
-    pub(crate) fn label(self) -> Result<Option<&'a str>, EvidenceError> {
-        if let Some(why) = self.0.get("error").and_then(Value::as_str) {
-            return Err(EvidenceError::Session(format!(
-                "FineType could not classify a nested leaf: {why}"
-            )));
+    /// An error when classifying this node failed. Checked on every node on
+    /// the way to a leaf, since one that failed holds none of its children.
+    pub(crate) fn checked(self) -> Result<Self, EvidenceError> {
+        match self.0.get("error") {
+            None => Ok(self),
+            Some(why) => Err(EvidenceError::Session(format!(
+                "FineType could not classify a nested value: {}",
+                why.as_str().map_or_else(|| why.to_string(), str::to_string)
+            ))),
         }
-        Ok(self
-            .0
+    }
+
+    /// The node's label, `None` when FineType could not type it.
+    pub(crate) fn label(self) -> Option<&'a str> {
+        self.0
             .get("type")
             .and_then(Value::as_str)
-            .filter(|l| *l != "unknown"))
+            .filter(|l| *l != "unknown")
     }
 }
 

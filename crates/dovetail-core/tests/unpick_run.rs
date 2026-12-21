@@ -2028,7 +2028,8 @@ fn the_pinned_finetype_types_nested_leaves() {
                                'Lisbon', 'Dublin', 'Oslo', 'Prague'][1 + i % 10],
                       'floor': i % 7},
              'visits': i} AS contact,
-            MAP {'primary': 'https://example.com/p/' || i} AS links
+            MAP {'primary': 'https://example.com/p/' || i} AS links,
+            ['a' || i || '@example.com', 'b' || i || '@example.org'] AS emails
         FROM range(200) r(i);";
     let Some(mut s) = profiled(Session::from_sql(build, TypingRequest::Best).unwrap()) else {
         return;
@@ -2058,6 +2059,13 @@ fn the_pinned_finetype_types_nested_leaves() {
         leaf("links", "[*].value"),
         Some("technology.internet.url"),
         "{all:?}"
+    );
+    assert!(leaf("links", "[*].key").is_some(), "{all:?}");
+    assert_eq!(
+        leaf("emails", "[*]"),
+        Some("identity.person.email"),
+        "{all:?} {:?}",
+        run.decisions
     );
 }
 

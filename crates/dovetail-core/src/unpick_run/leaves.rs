@@ -101,7 +101,11 @@ fn profiled_label(
 ) -> Result<Option<String>, EvidenceError> {
     let mut node = Some(profile.root());
     let mut steps = steps.iter();
-    while let (Some(at), Some(step)) = (node, steps.next()) {
+    while let Some(at) = node {
+        let at = at.checked()?;
+        let Some(step) = steps.next() else {
+            return Ok(at.label().map(str::to_string));
+        };
         node = match step {
             Step::Field(f) => at.field(f),
             Step::Elements => at.element(),
@@ -113,10 +117,7 @@ fn profiled_label(
         };
     }
     // A leaf below where FineType's own depth bound stopped has no node.
-    match node {
-        Some(leaf) => Ok(leaf.label()?.map(str::to_string)),
-        None => Ok(None),
-    }
+    Ok(None)
 }
 
 /// The floor's label for the leaf `steps` below `column` of `relation`.
@@ -355,6 +356,10 @@ mod tests {
         )
         .unwrap();
         let err = profiled_label(&profile, &[Step::Field("a".into())]).unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
+        // A column that failed as a whole holds no fields to look in.
+        let whole = NestedProfile::parse(r#"{"type": "unknown", "error": "no model"}"#).unwrap();
+        let err = profiled_label(&whole, &[Step::Field("a".into())]).unwrap_err();
         assert!(err.to_string().contains("no model"), "{err}");
     }
 
