@@ -20,8 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use duckdb::Connection;
 
 use crate::evidence::{
-    floor_labels, group_by_table, list_columns, measure_counts, with_one_thread, EvidenceError,
-    ListedColumn, Session, SESSION_PREFIX,
+    floor_labels, group_by_table, list_columns, measure_counts, profile_labels, with_one_thread,
+    EvidenceError, ListedColumn, Session, SESSION_PREFIX,
 };
 use crate::nested_type::{nested_paths_within, parse_type, path_text, NestedType};
 use crate::relate::{quote, semantic_mismatch, type_family, FIELD_SAMPLE_N};
@@ -180,7 +180,8 @@ pub struct KeyOverlap {
     pub distinct: i64,
     /// `matched / distinct`.
     pub overlap: f64,
-    /// Whether the floor's labels for the values and the key do not disagree.
+    /// Whether the labels of the values and the key do not disagree: FineType's
+    /// profile of each in a profiled session, else the floor's.
     pub types_agree: bool,
 }
 
@@ -339,6 +340,7 @@ pub fn measure_nested(
         keys,
         key_relations,
         key_labels: BTreeMap::new(),
+        profiled: s.is_profiled(),
     };
     let mut out = Vec::new();
     for (table, cols) in group_by_table(&columns) {
@@ -551,8 +553,10 @@ struct Measurer<'a> {
     keys: &'a [TableKey],
     /// Where each key's table is read from, by table name.
     key_relations: BTreeMap<String, String>,
-    /// The floor's label of each key column, by `(table, column)`.
+    /// The label of each key column, by `(table, column)`.
     key_labels: BTreeMap<(String, String), Option<String>>,
+    /// Whether labels are FineType's profile rather than the floor's.
+    profiled: bool,
 }
 
 impl Measurer<'_> {
@@ -955,8 +959,9 @@ impl Measurer<'_> {
         ev: &mut NestedColumnEvidence,
     ) -> Result<(), EvidenceError> {
         if let Some(v) = values {
+            let header = p.path.last().map_or("", String::as_str);
             let (distinct, overlaps) =
-                self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), family)?;
+                self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), header, family)?;
             if let Some(lengths) = ev.lengths.as_mut() {
                 lengths.distinct_elements = Some(distinct);
             }
@@ -1002,7 +1007,8 @@ impl Measurer<'_> {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })?;
         let unique_overall = filled > 0 && filled == elements && filled == distinct;
-        let (_, overlaps) = self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), family)?;
+        let (_, overlaps) =
+            self.overlaps(&format!("SELECT {v} AS v FROM {ELEMENTS}"), field, family)?;
         let points_at = overlaps.into_iter().next();
         Ok(
             (unique_overall || in_parent || points_at.is_some()).then(|| InnerId {
@@ -1064,9 +1070,11 @@ impl Measurer<'_> {
     /// The distinct non-null values of `values` (a query yielding `v`), and
     /// how many of them each table key of `family` holds, best first; keys
     /// holding none are left out. Only text and integer families are compared.
+    /// `header` is the name the values go by, FineType's hint.
     fn overlaps(
         &mut self,
         values: &str,
+        header: &str,
         family: &str,
     ) -> Result<(i64, Vec<KeyOverlap>), EvidenceError> {
         let keys: Vec<&TableKey> = if family == "int" || family == "text" {
@@ -1101,7 +1109,7 @@ impl Measurer<'_> {
         if matched.is_empty() {
             return Ok((distinct, Vec::new()));
         }
-        let label = self.values_label(values)?;
+        let label = self.values_label(values, header)?;
         let mut overlaps = Vec::with_capacity(matched.len());
         for (k, m) in matched {
             let key_label = self.key_label(k)?;
@@ -1123,13 +1131,26 @@ impl Measurer<'_> {
         Ok((distinct, overlaps))
     }
 
-    /// The floor's label for the first distinct values of `values`, in order.
-    fn values_label(&self, values: &str) -> Result<Option<String>, EvidenceError> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT CAST(v AS VARCHAR) FROM
+    /// The label of the first distinct values of `values`, in order.
+    fn values_label(&self, values: &str, header: &str) -> Result<Option<String>, EvidenceError> {
+        let sample = format!(
+            "SELECT CAST(v AS VARCHAR) AS v FROM
                 (SELECT DISTINCT v FROM ({values}) WHERE v IS NOT NULL)
              ORDER BY 1 LIMIT {FIELD_SAMPLE_N}"
-        ))?;
+        );
+        if self.profiled {
+            let sql = format!(
+                "SELECT struct_extract(finetype_profile(v, {}), 'type') FROM ({sample})",
+                text_literal(header)
+            );
+            let label: Option<String> =
+                with_one_thread(
+                    self.conn,
+                    |conn| Ok(conn.query_row(&sql, [], |r| r.get(0))?),
+                )?;
+            return Ok(label.filter(|l| l != "unknown"));
+        }
+        let mut stmt = self.conn.prepare(&sample)?;
         let sample = stmt
             .query_map([], |r| r.get::<_, String>(0))?
             .collect::<duckdb::Result<Vec<_>>>()?;
@@ -1141,10 +1162,15 @@ impl Measurer<'_> {
         if let Some(label) = self.key_labels.get(&id) {
             return Ok(label.clone());
         }
-        let label = floor_labels(self.conn, SESSION_PREFIX, &k.table, &[k.column.as_str()])?
-            .into_iter()
-            .next()
-            .flatten();
+        let column = [k.column.as_str()];
+        let labels = if self.profiled {
+            with_one_thread(self.conn, |conn| {
+                profile_labels(conn, SESSION_PREFIX, &k.table, &column)
+            })?
+        } else {
+            floor_labels(self.conn, SESSION_PREFIX, &k.table, &column)?
+        };
+        let label = labels.into_iter().next().flatten();
         self.key_labels.insert(id, label.clone());
         Ok(label)
     }

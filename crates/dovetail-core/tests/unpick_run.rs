@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use duckdb::Connection;
 
 use dovetail_core::evidence::{Session, SessionTyping};
-use dovetail_core::finetype_ext::{nested_support, TypingRequest, TypingSource};
+use dovetail_core::finetype_ext::{TypingRequest, TypingSource};
 use dovetail_core::nested_key::load_nested_key;
 use dovetail_core::nested_type::{parse_type, NestedType};
 use dovetail_core::packages::SourceTable;
@@ -2000,31 +2000,92 @@ fn derived_sql_runs_against_the_file_alone() {
     }
 }
 
+/// `s` when FineType's profile typed it, else `None` with a line saying the
+/// test is skipped, which `DOVETAIL_REQUIRE_PROFILED` makes a failure.
+fn profiled(s: Session) -> Option<Session> {
+    if matches!(s.typing, TypingSource::Profiled { .. }) {
+        return Some(s);
+    }
+    assert!(
+        std::env::var_os("DOVETAIL_REQUIRE_PROFILED").is_none(),
+        "DOVETAIL_REQUIRE_PROFILED is set but FineType's profile is unavailable: {:?}",
+        s.typing
+    );
+    eprintln!(
+        "skipping: FineType's profile is unavailable: {:?}",
+        s.typing
+    );
+    None
+}
+
+/// The pinned release types leaves inside structs, lists and maps in place,
+/// cities among them, which the floor leaves untyped.
 #[test]
-fn the_pinned_finetype_has_no_nested_support() {
-    let required = std::env::var_os("DOVETAIL_REQUIRE_PROFILED").is_some();
-    if std::env::var_os("DOVETAIL_FINETYPE_EXTENSION").is_none() {
-        assert!(
-            !required,
-            "DOVETAIL_REQUIRE_PROFILED is set but DOVETAIL_FINETYPE_EXTENSION is not"
-        );
-        eprintln!("skipping: DOVETAIL_FINETYPE_EXTENSION is not set");
+fn the_pinned_finetype_types_nested_leaves() {
+    let build = "CREATE TABLE people AS SELECT i AS id,
+            {'email': 'u' || i || '@example.com',
+             'home': {'city': ['London', 'Paris', 'Berlin', 'Madrid', 'Rome', 'Vienna',
+                               'Lisbon', 'Dublin', 'Oslo', 'Prague'][1 + i % 10],
+                      'floor': i % 7},
+             'visits': i} AS contact,
+            MAP {'primary': 'https://example.com/p/' || i} AS links
+        FROM range(200) r(i);";
+    let Some(mut s) = profiled(Session::from_sql(build, TypingRequest::Best).unwrap()) else {
         return;
-    }
-    let s = Session::from_sql("CREATE TABLE t AS SELECT 1 AS a;", TypingRequest::Best).unwrap();
-    if !matches!(s.typing, TypingSource::Profiled { .. }) {
-        assert!(
-            !required,
-            "DOVETAIL_REQUIRE_PROFILED is set but FineType's profile is unavailable: {:?}",
-            s.typing
-        );
-        eprintln!(
-            "skipping: FineType's profile is unavailable: {:?}",
-            s.typing
-        );
+    };
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+    assert_eq!(run.warnings(), Vec::<String>::new());
+    assert_eq!(run.typing, "profiled");
+    let leaf = |column: &str, path: &str| {
+        run.nested_types
+            .get(&("people".to_string(), column.to_string()))
+            .and_then(|leaves| leaves.get(path))
+            .map(String::as_str)
+    };
+    let all = &run.nested_types;
+    assert_eq!(
+        leaf("contact", "email"),
+        Some("identity.person.email"),
+        "{all:?}"
+    );
+    assert_eq!(
+        leaf("contact", "home.city"),
+        Some("geography.location.city"),
+        "{all:?}"
+    );
+    assert_eq!(leaf("contact", "visits"), None, "only text leaves: {all:?}");
+    assert_eq!(
+        leaf("links", "[*].value"),
+        Some("technology.internet.url"),
+        "{all:?}"
+    );
+}
+
+/// Labelling the values and keys by FineType's profile changes none of the
+/// orders fixture's decisions.
+#[test]
+fn the_pinned_finetype_unpicks_the_orders_fixture_as_the_floor_does() {
+    let build = fixture("build.sql");
+    let Some(mut best) = profiled(Session::from_sql(&build, TypingRequest::Best).unwrap()) else {
         return;
-    }
-    assert!(!nested_support(s.conn()));
+    };
+    let mut floor = Session::from_sql(&build, TypingRequest::Floor).unwrap();
+    let decided = |s: &mut Session| {
+        apply(s, &UnpickOptions::default())
+            .unwrap()
+            .decisions
+            .into_iter()
+            .map(|d| {
+                (
+                    d.table,
+                    d.column_path,
+                    d.action,
+                    d.extraction.map(|x| x.name),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(decided(&mut best), decided(&mut floor));
 }
 
 /// A keyless table that is not the file's has no row id: it is numbered

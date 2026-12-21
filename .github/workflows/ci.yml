@@ -101,8 +101,9 @@ jobs:
       # release assets from GitHub, the weights from the model registry at a
       # pinned revision, each checked against its published digest), and runs
       # tier 1 profiled: exact against the retail answer key, and matching the
-      # committed tests/role-corpus/RESULTS.md; and the pinned release does
-      # not yet type nested values in place, as unpicking's leaf typing assumes.
+      # committed tests/role-corpus/RESULTS.md. It then checks that the pinned
+      # release types the leaves of nested columns in place, as unpicking reads
+      # them.
       # DOVETAIL_REQUIRE_PROFILED turns a skip into a failure, so this step
       # cannot pass without the profile.
       # Its test binary was built by `test` with default features, so after the

@@ -16,7 +16,7 @@ repository = "https://github.com/meridian-online/dovetail"
 # the commit pinned under [workspace.dependencies] (matching Brightfield's
 # packaging/finetype-pin.env). Read by crates/dovetail-core/build.rs and
 # scripts/fetch-finetype.sh.
-tag = "v0.6.70"
+tag = "v0.6.71"
 model-revision = "9ae2112f37e4e949605ac18dccb002c935417406"
 
 [workspace.dependencies]
@@ -28,8 +28,8 @@ model-revision = "9ae2112f37e4e949605ac18dccb002c935417406"
 # and carrying the git-tracked labels/ dir that the embedded-taxonomy feature
 # needs (labels/ is excluded from the crates.io tarball, so a version pin can't
 # build).
-finetype-core = { git = "https://github.com/meridian-online/finetype", rev = "61ab2abd23024b02275c6aaf88dbd6eaf6733116" }
-finetype-model = { git = "https://github.com/meridian-online/finetype", rev = "61ab2abd23024b02275c6aaf88dbd6eaf6733116" }
+finetype-core = { git = "https://github.com/meridian-online/finetype", rev = "14cfca96df90220905216d938136d76a01adfd73" }
+finetype-model = { git = "https://github.com/meridian-online/finetype", rev = "14cfca96df90220905216d938136d76a01adfd73" }
 
 serde = { version = "1", features = ["derive"] }
 # preserve_order keeps JSON object keys in document order — column order is a
