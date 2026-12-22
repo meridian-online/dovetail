@@ -710,13 +710,13 @@ checksum = "5baebc0774151f905a1a2cc41989300b1e6fbb29aff0ceffa1064fdd3088d582"
 
 [[package]]
 name = "finetype-checksum"
-version = "0.6.70"
-source = "git+https://github.com/meridian-online/finetype?rev=61ab2abd23024b02275c6aaf88dbd6eaf6733116#61ab2abd23024b02275c6aaf88dbd6eaf6733116"
+version = "0.6.71"
+source = "git+https://github.com/meridian-online/finetype?rev=14cfca96df90220905216d938136d76a01adfd73#14cfca96df90220905216d938136d76a01adfd73"
 
 [[package]]
 name = "finetype-core"
-version = "0.6.70"
-source = "git+https://github.com/meridian-online/finetype?rev=61ab2abd23024b02275c6aaf88dbd6eaf6733116#61ab2abd23024b02275c6aaf88dbd6eaf6733116"
+version = "0.6.71"
+source = "git+https://github.com/meridian-online/finetype?rev=14cfca96df90220905216d938136d76a01adfd73#14cfca96df90220905216d938136d76a01adfd73"
 dependencies = [
  "chrono",
  "finetype-checksum",

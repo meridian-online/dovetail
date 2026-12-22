@@ -10,6 +10,7 @@ The code:
 |---|---|
 | `landing.rs` | Stage 1: the bounded probe and the load SQL `survey` emits |
 | `nested_type.rs` | Parses a DuckDB type string into a tree and lists a column's nested paths |
+| `nested_profile.rs` | Reads the tree FineType's profile of a nested column returns |
 | `nested_evidence/` | Measures every nested path in DuckDB and writes `memory.nested_evidence` |
 | `unpick/` | The pure scored proposer: constants, guards, grouping (`group.rs`) and naming (`names.rs`) |
 | `unpick_sql.rs` | The SQL for each extraction and neatening |
@@ -47,7 +48,7 @@ Unpicking is a rewrite of the session's `src` catalogue. The file is attached re
 3. **Proposes** with `unpick::propose`, a pure function of the evidence rows, the tables' keys and the explorer's rejections.
 4. **Rewrites** `src` in one transaction: base relations move to `src.unpick_base`, each table that gives up or neatens a column becomes a view of the same name over its base, and each proposed table appears as a view beside it. For a sampled session, each derived relation also has a view over the full data in `src.unpick_full`.
 
-Discovery then runs over `src` unchanged, so proposed tables get keys, joins and roles like any other table. After the rounds, each text leaf of a kept or neatened column is labelled by the floor (`deterministic_semantic_type` over up to `LEAF_SAMPLE`, 1,000, non-null values drawn by a reservoir sample at a fixed seed on one thread; at most `NESTED_LEAVES_MAX`, 200, leaves a table), and `UnpickRun::typing` is `floor`.
+Discovery then runs over `src` unchanged, so proposed tables get keys, joins and roles like any other table. After the rounds, each text leaf of a kept or neatened column is labelled, at most `NESTED_LEAVES_MAX` (200) a table. In a session FineType's extension types, the label is read from the tree `finetype_detail` returns for the whole column (`nested_profile.rs`), one statement a table, and `UnpickRun::typing` is `profiled`. Otherwise it is the floor's (`deterministic_semantic_type` over up to `LEAF_SAMPLE`, 1,000, non-null values drawn by a reservoir sample at a fixed seed on one thread) and `typing` is `floor`.
 
 ### The three actions
 
@@ -62,7 +63,7 @@ Every nested path scores three actions: extract a table (`extract_table`), neate
 | A map's keys, or a struct's field names, are data values (`EXTRACT_VALUE_NAMES`) | 0.4 |
 | A list's lengths agree row for row with a sibling's, in a group that zips (`EXTRACT_PARALLEL`) | 0.3 |
 
-A list of keys with several values a row scores 0.9 against keeping's 0.35; a list of records of several fields, 0.6; a map of values, 0.7. Values are another table's keys when at least `KEY_OVERLAP_MIN` (0.80) of the distinct elements fall in that key, their FineType labels do not disagree, and, for integers, which match dense keys by chance, the list's name shares a whole word with the key column or the table's name (`is_real_pointer`, ignoring `id`, `ids`, `key`, `keys`, `code`, `no` and `num`; words split on `_`, other punctuation and case changes).
+A list of keys with several values a row scores 0.9 against keeping's 0.35; a list of records of several fields, 0.6; a map of values, 0.7. Values are another table's keys when at least `KEY_OVERLAP_MIN` (0.80) of the distinct elements fall in that key, their FineType labels do not disagree (both sides labelled by the profile in a profiled session, both by the floor otherwise), and, for integers, which match dense keys by chance, the list's name shares a whole word with the key column or the table's name (`is_real_pointer`, ignoring `id`, `ids`, `key`, `keys`, `code`, `no` and `num`; words split on `_`, other punctuation and case changes).
 
 The kinds of table (`ExtractKind`):
 
@@ -143,7 +144,7 @@ The design rests on what the bundled DuckDB 2.0.1 does with nested data. These w
 - **A derived resource has neither `path` nor `data`** in the descriptor, so a strict Frictionless validator rejects the descriptor of a database with nested columns. `data: []` would read as an empty table.
 - **Only the views block of the printed SQL runs as it is.** The constraints are `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept, as before unpicking.
 - **A rewritten table is a comment**, not a view, in the printed SQL.
-- **Nested leaves are typed by the floor only.** Scalar columns keep FineType's profile when it is loaded.
+- **Nested leaves under the data packages are typed by the floor.** No package names a nested leaf's label, and that session does not load FineType's extension. `dovetail model --packages` therefore labels only the leaves the floor can.
 - **Neatenings inside a proposed table are not re-checked on the full pass**; that dataset's `warnings` say so.
 - **The landed table may hold more than the descriptor lists**, since the load infers over every row and the descriptor comes from the probe.
 - **The VARIANT load reads the file twice and joins by position.**
@@ -238,7 +239,7 @@ Each decision, with its reason.
 - **A zipped or combined table keeps every member's pointer as a target.** Each member's items point at a table of their own, and dropping all but one would lose joins the members carry; only the key is narrowed (to parent and `position` for a zipped table).
 - **A parent's key is chosen by name, then schema order.** `id` or `<table>_id`, then a name ending in `id` or `key`; sorting by name instead would point children at `body` or `created_at`.
 - **A list of keys is read `SELECT DISTINCT`**, so its parent pointer and item stay a key without a further measurement.
-- **Every proposal records its typing.** It is `floor` in this build; see *What is held*.
+- **Every proposal records its typing.** It is `profiled` when FineType's extension typed the session and `floor` otherwise.
 
 ### Rewriting
 
@@ -273,7 +274,6 @@ Each decision, with its reason.
 ## What is held
 
 - **XML.** `survey` refuses an `.xml` file with a reason. The only DuckDB route is the community `webbed` extension, maintained by one person, not vetted by DuckDB, and fetched at run time. That conflicts with "discovery never installs an extension", and no release pins it, so the copy discovery used could differ from the one the emitted SQL loads, against discovery-to-execution parity and stamped provenance. The alternative is converting XML inside dovetail itself, which would mean either revisiting the ruling that no JSON or XML parser is written in Rust or bundling a transform tool for it. The two have not been compared, and that comparison is the next step before anything is built. Stage 2 already neatens the `#text` structs XML lands as, since an explorer can load XML themselves.
-- **FineType's typing of nested leaves.** Leaves are typed by the floor. The pinned FineType extension takes `VARCHAR` only, and passing it a struct fails at bind time; no release yet types nested values in place. `finetype_ext::nested_support` probes once, for a profiled session, whether `finetype_detail` binds over a struct, so moving the pin to a release that does switches the probe; reading its nested output is work for that release.
 - **The second tier of the nested corpus.** Real sets beyond brewtrend (a Parquet keep-nested stress set, multi-file FHIR, a GitHub Archive event stream, an OpenFDA envelope, SEC EDGAR company facts, and an XML set) are separate work, because each answer key must be reviewed by its author before any weight is tuned against it.
 
 ## The fixture and the baseline

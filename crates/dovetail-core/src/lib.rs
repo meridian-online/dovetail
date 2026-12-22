@@ -19,6 +19,7 @@ pub mod landing;
 pub mod nested_eval;
 pub mod nested_evidence;
 pub mod nested_key;
+mod nested_profile;
 pub mod nested_type;
 pub mod nominations;
 pub mod ossie;

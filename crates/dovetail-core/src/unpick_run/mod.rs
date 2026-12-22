@@ -30,7 +30,6 @@ use leaves::type_leaves;
 use crate::evidence::{
     list_columns, DerivedShape, EvidenceError, KnownPointer, Numbering, Session, SESSION_PREFIX,
 };
-use crate::finetype_ext::{nested_support, TypingSource};
 use crate::nested_evidence::{
     measure_nested, table_keys, write_nested, NestedColumnEvidence, Shape, TableKey,
 };
@@ -97,11 +96,11 @@ pub struct UnpickRun {
     pub derived: Vec<DerivedTable>,
     /// For each kept or neatened column still nested, by `(table, column)`:
     /// each text leaf's path (`city`, `[*]`, `[*].sku`, a map's `[*].key`)
-    /// and the label the floor gives it. A leaf with no label is left out.
+    /// and the label its typing gives it. A leaf with no label is left out.
     pub nested_types: NestedTypes,
-    /// How nested leaves were typed: always `floor` in this build, since no
-    /// data package names a nested leaf's label and the pinned FineType
-    /// types none in place.
+    /// How nested leaves were typed: `profiled` in a session typed by
+    /// FineType's extension, else `floor`, under the data packages too, since
+    /// none names a nested leaf's label. Empty when unpicking did not run.
     pub typing: String,
     /// Why unpicking stopped short of the rounds it would have run: measuring
     /// or planning a round failed, or a round failed inside its transaction
@@ -226,12 +225,6 @@ pub fn apply(s: &mut Session, opts: &UnpickOptions) -> Result<UnpickRun, Evidenc
     if !has_nested(s)? {
         return Ok(UnpickRun::default());
     }
-    // FineType's nested typing is probed outside the rewrite's transaction,
-    // since a probe that does not bind would abort it. No release yet types
-    // nested values, so the answer changes nothing in this build.
-    if matches!(s.typing, TypingSource::Profiled { .. }) {
-        let _types_in_place = nested_support(s.conn());
-    }
     s.refuse_file()?;
     if opts.fault == Some(Fault::Fail) {
         return Err(EvidenceError::Session(
@@ -327,9 +320,9 @@ fn rounds(
         Ok(types) => run.nested_types = types,
         Err(e) => run.leaves_not_typed = Some(e.to_string()),
     }
-    // No package carries a nested leaf's label, and the pinned FineType
-    // types none, so every leaf label is the floor's.
-    run.typing = "floor".to_string();
+    // No package carries a nested leaf's label, so under the packages too
+    // the leaves are the floor's.
+    run.typing = if s.is_profiled() { "profiled" } else { "floor" }.to_string();
     all.sort_by(|a, b| (&a.table, &a.column_path).cmp(&(&b.table, &b.column_path)));
     Ok((run, all))
 }

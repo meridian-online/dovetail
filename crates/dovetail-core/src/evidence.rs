@@ -586,6 +586,11 @@ impl Session {
         self.known_labels = labels;
     }
 
+    /// Whether FineType's extension types this session's columns.
+    pub(crate) fn is_profiled(&self) -> bool {
+        matches!(self.typing, TypingSource::Profiled { .. })
+    }
+
     fn with_typing(conn: Connection, typing: TypingRequest, source: &str) -> Session {
         let typing = finetype_ext::load(&conn, typing);
         Session {

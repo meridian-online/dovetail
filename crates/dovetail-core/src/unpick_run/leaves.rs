@@ -1,11 +1,12 @@
 //! Nested leaf typing: each text leaf of a kept or neatened column labelled
-//! by the floor.
+//! by FineType's profile in a profiled session, else by the floor.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{table_columns, NestedTypes, LEAF_SAMPLE, NESTED_LEAVES_MAX};
 use crate::evidence::{with_one_thread, EvidenceError, Session, SESSION_PREFIX};
 use crate::nested_evidence::{NestedColumnEvidence, NESTED_MAX_FIELDS};
+use crate::nested_profile::{nested_profiles, NestedProfile};
 use crate::nested_type::NestedType;
 use crate::relate::{quote, type_family};
 use crate::typing::deterministic_semantic_type;
@@ -93,12 +94,56 @@ fn leaf_sql(relation: &str, column: &str, steps: &[Step]) -> String {
     )
 }
 
-/// The floor's label for each text leaf of each kept or neatened column that
-/// is still nested in its table after the rewrite. A column measurement
-/// stopped short of (any of its `evidence` rows `bounded`) is not typed, and
-/// a table has at most [`NESTED_LEAVES_MAX`] leaves typed, its columns in
-/// name order and each column's leaves in type order; the rest are left
-/// untyped.
+/// The label `profile` gives the leaf `steps` below its column.
+fn profiled_label(
+    profile: &NestedProfile,
+    steps: &[Step],
+) -> Result<Option<String>, EvidenceError> {
+    let mut node = Some(profile.root());
+    let mut steps = steps.iter();
+    while let Some(at) = node {
+        let at = at.checked()?;
+        let Some(step) = steps.next() else {
+            return Ok(at.label().map(str::to_string));
+        };
+        node = match step {
+            Step::Field(f) => at.field(f),
+            Step::Elements => at.element(),
+            // `leaves` follows a map's entries with its key or its value.
+            Step::Entries => match steps.next() {
+                Some(Step::Field(f)) if f == KEY_COLUMN => at.keys(),
+                _ => at.values(),
+            },
+        };
+    }
+    // A leaf below where FineType's own depth bound stopped has no node.
+    Ok(None)
+}
+
+/// The floor's label for the leaf `steps` below `column` of `relation`.
+fn floor_label(
+    s: &Session,
+    relation: &str,
+    column: &str,
+    steps: &[Step],
+) -> Result<Option<String>, EvidenceError> {
+    let sql = leaf_sql(relation, column, steps);
+    let sample = with_one_thread(s.conn(), |conn| {
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<duckdb::Result<Vec<_>>>()?;
+        Ok(rows)
+    })?;
+    Ok(deterministic_semantic_type(&sample))
+}
+
+/// The label of each text leaf of each kept or neatened column that is still
+/// nested in its table after the rewrite: FineType's profile in a profiled
+/// session, else the floor's. A column measurement stopped short of (any of
+/// its `evidence` rows `bounded`) is not typed, and a table has at most
+/// [`NESTED_LEAVES_MAX`] leaves typed, its columns in name order and each
+/// column's leaves in type order; the rest are left untyped.
 pub(super) fn type_leaves(
     s: &Session,
     decisions: &[Decision],
@@ -113,58 +158,65 @@ pub(super) fn type_leaves(
             (r.table.as_str(), column)
         })
         .collect();
-    let mut typed: BTreeMap<String, usize> = BTreeMap::new();
-    let wanted: BTreeSet<(String, String)> = decisions
+    let mut wanted: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for d in decisions
         .iter()
         .filter(|d| d.action != Action::ExtractTable)
-        .map(|d| {
-            let column = d.column_path.split('.').next().unwrap_or(&d.column_path);
-            (d.table.clone(), column.to_string())
-        })
-        .collect();
+    {
+        let column = d.column_path.split('.').next().unwrap_or(&d.column_path);
+        if !bounded.contains(&(d.table.as_str(), column)) {
+            wanted.entry(&d.table).or_default().insert(column);
+        }
+    }
     let mut out = BTreeMap::new();
-    for (table, column) in wanted {
-        // A table at its cap types no more columns; nor does a bounded one.
-        if bounded.contains(&(table.as_str(), column.as_str()))
-            || typed.get(&table).is_some_and(|n| *n >= NESTED_LEAVES_MAX)
-        {
-            continue;
-        }
-        let Some(ty) = columns
-            .get(&table)
-            .and_then(|cols| cols.iter().find(|(c, _)| *c == column))
-            .map(|(_, t)| t)
-            .filter(|t| t.is_nested())
-        else {
-            continue;
-        };
-        let relation = format!("{SESSION_PREFIX}{}", quote(&table));
-        let mut found = Vec::new();
-        leaves(ty, &mut Vec::new(), &mut found);
-        let mut labels = BTreeMap::new();
-        for (steps, leaf_type) in found {
-            if type_family(&leaf_type) != "text" {
+    for (table, names) in wanted {
+        // The table's text leaves up to its cap, by column.
+        let mut left = NESTED_LEAVES_MAX;
+        let mut chosen: Vec<(&str, Vec<Vec<Step>>)> = Vec::new();
+        for column in names {
+            let Some(ty) = columns
+                .get(table)
+                .and_then(|cols| cols.iter().find(|(c, _)| c == column))
+                .map(|(_, t)| t)
+                .filter(|t| t.is_nested())
+            else {
                 continue;
-            }
-            let n = typed.entry(table.clone()).or_default();
-            if *n >= NESTED_LEAVES_MAX {
-                break; // and the check above skips the table's later columns
-            }
-            *n += 1;
-            let sql = leaf_sql(&relation, &column, &steps);
-            let sample = with_one_thread(s.conn(), |conn| {
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt
-                    .query_map([], |r| r.get::<_, String>(0))?
-                    .collect::<duckdb::Result<Vec<_>>>()?;
-                Ok(rows)
-            })?;
-            if let Some(label) = deterministic_semantic_type(&sample) {
-                labels.insert(leaf_text(&steps), label);
+            };
+            let mut found = Vec::new();
+            leaves(ty, &mut Vec::new(), &mut found);
+            let text: Vec<Vec<Step>> = found
+                .into_iter()
+                .filter(|(_, leaf_type)| type_family(leaf_type) == "text")
+                .map(|(steps, _)| steps)
+                .take(left)
+                .collect();
+            left -= text.len();
+            if !text.is_empty() {
+                chosen.push((column, text));
             }
         }
-        if !labels.is_empty() {
-            out.insert((table, column), labels);
+        let relation = format!("{SESSION_PREFIX}{}", quote(table));
+        let mut profiles = if s.is_profiled() {
+            let names: Vec<&str> = chosen.iter().map(|(c, _)| *c).collect();
+            nested_profiles(s.conn(), &relation, &names)?.into_iter()
+        } else {
+            Vec::new().into_iter()
+        };
+        for (column, paths) in chosen {
+            let profile = profiles.next();
+            let mut labels = BTreeMap::new();
+            for steps in paths {
+                let label = match &profile {
+                    Some(profile) => profiled_label(profile, &steps)?,
+                    None => floor_label(s, &relation, column, &steps)?,
+                };
+                if let Some(label) = label {
+                    labels.insert(leaf_text(&steps), label);
+                }
+            }
+            if !labels.is_empty() {
+                out.insert((table.to_string(), column.to_string()), labels);
+            }
         }
     }
     Ok(out)
@@ -258,6 +310,57 @@ mod tests {
         let wide = &typed[&("t".to_string(), "wide".to_string())];
         assert!(wide.contains_key("f000"));
         assert!(!wide.contains_key(&format!("f{:03}", NESTED_LEAVES_MAX)));
+    }
+
+    #[test]
+    fn a_profile_labels_each_leaf_at_its_path() {
+        let ty = parse_type(
+            "STRUCT(city VARCHAR, lines STRUCT(\"a\"\"b\" VARCHAR)[], m MAP(VARCHAR, VARCHAR[]), gone VARCHAR)",
+        )
+        .unwrap();
+        let profile = NestedProfile::parse(
+            r#"{"type": "container.object.struct", "container": "struct", "fields": {
+                "city": {"type": "geography.location.city"},
+                "lines": {"type": "container.array.list", "element": {
+                    "type": "container.object.struct", "fields": {
+                        "a\"b": {"type": "identity.person.email"}}}},
+                "m": {"type": "container.key_value.map",
+                    "keys": {"type": "geography.location.country_code"},
+                    "values": {"type": "container.array.list", "element": {"type": "unknown"}}}}}"#,
+        )
+        .unwrap();
+        let mut found = Vec::new();
+        leaves(&ty, &mut Vec::new(), &mut found);
+        let labels: Vec<(String, Option<String>)> = found
+            .iter()
+            .map(|(steps, _)| (leaf_text(steps), profiled_label(&profile, steps).unwrap()))
+            .collect();
+        let some = |l: &str| Some(l.to_string());
+        assert_eq!(
+            labels,
+            [
+                ("city".to_string(), some("geography.location.city")),
+                ("lines[*].a\"b".into(), some("identity.person.email")),
+                ("m[*].key".into(), some("geography.location.country_code")),
+                ("m[*].value[*]".into(), None),
+                ("gone".into(), None),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_leaf_that_failed_to_classify_is_an_error() {
+        let profile = NestedProfile::parse(
+            r#"{"type": "container.object.struct", "fields": {
+                "a": {"type": "unknown", "error": "no model"}}}"#,
+        )
+        .unwrap();
+        let err = profiled_label(&profile, &[Step::Field("a".into())]).unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
+        // A column that failed as a whole holds no fields to look in.
+        let whole = NestedProfile::parse(r#"{"type": "unknown", "error": "no model"}"#).unwrap();
+        let err = profiled_label(&whole, &[Step::Field("a".into())]).unwrap_err();
+        assert!(err.to_string().contains("no model"), "{err}");
     }
 
     #[test]

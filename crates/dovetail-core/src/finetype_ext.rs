@@ -21,7 +21,9 @@
 //!   vote shares), and `disambiguation` when a rule decided. A group with
 //!   nothing to classify is `{"type":"unknown",...,"samples":0}`, and a failed
 //!   classification (a model that would not load, say) is the same with an
-//!   `error` key naming why.
+//!   `error` key naming why. Over a nested column it is a tree of such
+//!   objects, from v0.6.71: `fields`, `element`, or `keys` and `values`
+//!   (`nested_profile.rs` reads it).
 //! - `finetype_profile(col)` is the same classification as
 //!   `STRUCT(type, confidence, duckdb_type)`.
 //!
@@ -342,15 +344,6 @@ fn collect_files(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), 
         }
     }
     Ok(())
-}
-
-/// Whether the loaded FineType extension types a nested value in place:
-/// `finetype_detail` binds over a `STRUCT`. The pinned release takes `VARCHAR`
-/// only, so this is false for it, and false when no extension is loaded.
-/// Binding is all it tries, so nothing runs.
-pub fn nested_support(conn: &duckdb::Connection) -> bool {
-    conn.prepare("SELECT finetype_detail(x) FROM (SELECT {'a': 'x'} AS x)")
-        .is_ok()
 }
 
 /// `finetype_detail` types five email addresses with a label ending `.email`.
