@@ -12,4 +12,6 @@ Two limits to know. Only the views block of the printed SQL is meant to run as i
 
 `dovetail model` writes an Apache Ossie model of those tables, from a quick sample first and then verified on every row, carrying each role and each join's grade and evidence, and on a database with nested columns the tables unpicking proposes and what it kept or neatened. `--no-unpick` models the tables as they landed. [docs/ossie-model.md](docs/ossie-model.md) describes it.
 
+To report a problem or send a change, read [CONTRIBUTING.md](CONTRIBUTING.md).
+
 Part of the [Meridian](https://meridian.online) project.
