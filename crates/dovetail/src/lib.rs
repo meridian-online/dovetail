@@ -98,8 +98,9 @@ landed through DuckDB first: a bounded probe (at most 10,000 rows, nothing
 installed) reads it, unwraps a .json envelope's list of objects into rows with
 the rest in a header struct (a document holding two such lists lands as its one
 row, and says why), re-reads an exploded struct with map_inference_threshold = 1
-(which applies to the whole file), and reads a discriminated payload as JSON
-cast to VARIANT. The load itself infers over every row, so the table may hold
+(which applies to the whole file), reads a discriminated payload as JSON cast
+to VARIANT, and reads a struct of like records under names that are data (one
+per platform, say) as a map from name to JSON. The load itself infers over every row, so the table may hold
 columns the descriptor does not list, or a column of another type; the .sql
 header says so, and says when the probe had to skip rows it could not read.
 The report prints one line per step and note, and the emitted .sql names

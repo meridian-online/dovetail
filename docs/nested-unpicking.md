@@ -34,7 +34,7 @@ A file the probe finds flat returns `None` and goes to the detector, which emits
 The `.sql` header names dovetail's version, DuckDB's version and source id, the source path, each step and the notes below; the report prints one line per step and note.
 
 - **The load reads every row.** Decisions are made on the probe, but the emitted load infers over the whole file (`sample_size = -1`), so a key first seen after the probed rows still lands. The landed table may therefore hold columns or fields the descriptor does not list, or a column of another type, and the header and report say so.
-- **The VARIANT load reads the file twice.** Once inferring every column, once taking only the union column as `JSON`; each payload is joined to its row by position. The SQL sets `preserve_insertion_order = true` first, and the header says the file is read twice.
+- **The VARIANT and records-by-key loads read the file twice.** Once inferring every column, once taking only the union columns as `JSON` and the records by key as `MAP(VARCHAR, JSON)`; each value is joined to its row by position. The SQL sets `preserve_insertion_order = true` first, and the header says the file is read twice.
 - **A probe that trips** on rows that do not fit the first 10,000, or cannot be parsed, probes again skipping them and says so; the load never skips a row.
 - **XML is held.** `land` refuses an `.xml` file without touching the engine, and `survey` routes it to suggest-and-confirm with the reason `XML_HELD` gives. See *What is held*.
 
