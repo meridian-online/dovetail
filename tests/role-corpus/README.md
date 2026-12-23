@@ -56,7 +56,7 @@ GitTables has no answer keys: its tables have no relationships, and tier 3 measu
 
 `nested/` holds answer keys for nested data: files whose rows hide further tables in their structs, maps and lists. Each set is two files:
 
-- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `unpicks` names the landed table a table's rows come from and the column paths they are unpicked from, empty for the landed table itself; the scorer matches proposals by it, never by name. `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list`, `map` or `variant`, with why, and `simplified` lists the columns neatened in place, each with its `action`. `source` says where the data comes from.
+- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `unpicks` names the table a table's rows come from, landed or itself unpicked, and the column paths in it they are unpicked from, empty for a landed table itself. The scorer matches proposals by it rather than by the proposed table's name, but compares the named table as written, so a table unpicked from an unpicked one is matched only when dovetail gives that parent the key's name. `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list`, `map` or `variant`, with why, and `simplified` lists the columns neatened in place, each with its `action`. `source` says where the data comes from.
 - `<set>.sql` is the reference unpicking in DuckDB SQL: it builds every table of the key, and no other, from paths relative to the set's data directory.
 
 The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcform's brewtrend example loads them: two entities (`formula`, `cask`) with 20 tables under them, among them bridges hidden in dependency lists, per-platform files held as one struct field per platform, and install counts sitting inside a map from name to a list. The tables follow these conventions:
@@ -82,7 +82,7 @@ The hour is fixed because newer ones hold less: GitHub's documentation now gives
 
 - A level of a map that holds nothing but the next level (the taxonomy, the unit) becomes a key column of the table below it, not a table.
 - Plain fields that repeat across rows (a filing's number, form and date; a concept's label) stay where the source puts them. Drawing `filing` and `concept` tables from them would be a further step beyond unpicking.
-- A table found inside another unpicked table names that table in `unpicks`, with the path inside it: `company_fact` comes from the `units` of `company_concept`.
+- A table found inside another unpicked table names that table in `unpicks`, with the path inside it: `company_fact` comes from the `units` of `company_concept`. The scorer cannot yet match such a table under any other parent name, so this set should not be scored until it can.
 
 The SEC adds facts daily, so the counts move between fetches. The key was written from the data and the SEC's API documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
 
