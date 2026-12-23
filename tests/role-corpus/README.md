@@ -26,7 +26,7 @@ It scores every database and every sampled table floor-only and profiled. A tabl
 DOVETAIL_CORPUS=/path/to/corpus GITTABLES_DIR=/path/to/gittables scripts/fetch-role-corpus.sh
 ```
 
-Pass `ctu` or `gittables` to fetch one tier, or `brewtrend` to fetch that nested set (into `$DOVETAIL_CORPUS/brewtrend/`), which is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
+Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `fhir_bulk`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
 
 The corpus is laid out one Parquet file per table:
 
@@ -68,10 +68,19 @@ The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcf
 - A file holding one header object over its rows folds the header into every row as a struct.
 - A list whose items have no key of their own is keyed by place (`position`, from 1).
 
+`fhir_bulk` is SMART on FHIR's smallest sample bulk export: synthetic patient records in 18 files, one per FHIR resource type, that point at each other. The whole sample is fetched, at a pinned commit, and nothing is drawn from it; it holds 11 patients and about 7,900 records. It unpicks into 24 tables: one for each file, named for its resource type in lower case (`Patient.000.ndjson` is `patient`), and six hidden in lists. The other lists of structs almost all hold one item on every row, so it tests neatening in place rather than splitting. It adds these conventions:
+
+- A list of structs that never holds more than one item in this data becomes the struct, though FHIR allows more. `simplified` names one step a column, the outermost, and the SQL applies only that step.
+- A coded concept (`code`, `maritalStatus`) stays a struct, its list of codings with it: FHIR lists several codings only as other codes for the same concept.
+- A list of extensions becomes a struct with a field per extension, since each extension's URL names what its value means and appears once in a list.
+- A reference column stays, and an `_id` column beside it holds the id of the row it points at, taken from the reference or found by the identifier the reference gives. A reference that can name two types gives two `_id` columns.
+
+The two patients `AllergyIntolerance.000.ndjson` names are not in the sample's patient file, so the key claims no pointer from an allergy to its patient. The key was written from the data and FHIR's own documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
+
 `nested_corpus`'s `nested_keys_are_consistent` checks each key against itself and against the tables its SQL creates, with no data. Fetch the data and `nested_keys_hold_on_the_data` builds every table and checks each key is unique and filled, each pointer finds its parent for at least 90% of rows, and each kept column is there:
 
 ```bash
-DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend
+DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend fhir_bulk
 DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --no-default-features --test nested_corpus -- --nocapture
 ```
 
@@ -85,4 +94,4 @@ DOVETAIL_CORPUS=/path/to/corpus DOVETAIL_UPDATE_RESULTS=1 cargo test -p dovetail
 
 ## Licences
 
-None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed.
+None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. SMART on FHIR says its sample bulk datasets can be treated as CC0 1.0; the script that generates them is Apache 2.0.

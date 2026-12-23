@@ -1,0 +1,397 @@
+{
+  "name": "fhir_bulk",
+  "source": "SMART on FHIR's sample bulk FHIR datasets, the smallest of its three sizes (its 10-patients branch, whole, which holds 11 patients), pinned to one commit: synthetic records Synthea generated, as FHIR R4 newline-delimited JSON, one file per resource type. The publisher says the datasets can be treated as CC0 1.0. Fetched by scripts/fetch-role-corpus.sh fhir_bulk; the export's own log (log.ndjson) is not part of the key. Built by fhir_bulk.sql. Drafted from the data and FHIR's documentation; awaiting its author's review.",
+  "tables": {
+    "patient": {
+      "role": "entity",
+      "why": "One row per patient keyed by id; every clinical record points at it.",
+      "from": ["Patient.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "patient" },
+      "key": ["id"]
+    },
+    "patient_name": {
+      "role": "entity",
+      "why": "A name the patient has gone by, official or maiden; a list of structs, up to two for a patient, so a table keyed by place.",
+      "from": ["Patient.000.ndjson"],
+      "path": "[*].name[*]",
+      "unpicks": { "table": "patient", "paths": ["name"] },
+      "key": ["patient_id", "position"],
+      "points_at": [{ "column": "patient_id", "table": "patient" }]
+    },
+    "patient_identifier": {
+      "role": "entity",
+      "why": "A number the patient is known by in one system (a medical record, a licence); three or five for a patient. The system says what the value is and appears once for a patient, so the pair is the key.",
+      "from": ["Patient.000.ndjson"],
+      "path": "[*].identifier[*]",
+      "unpicks": { "table": "patient", "paths": ["identifier"] },
+      "key": ["patient_id", "system"],
+      "points_at": [{ "column": "patient_id", "table": "patient" }]
+    },
+    "practitioner": {
+      "role": "entity",
+      "why": "One row per practitioner keyed by id; other files point at it by its National Provider Identifier, which the pointer columns resolve to the id.",
+      "from": ["Practitioner.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "practitioner" },
+      "key": ["id"]
+    },
+    "organization": {
+      "role": "entity",
+      "why": "One row per care provider keyed by id; encounters, locations, reports and roles point at it.",
+      "from": ["Organization.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "organization" },
+      "key": ["id"]
+    },
+    "location": {
+      "role": "entity",
+      "why": "One row per place care is given, keyed by id; encounters, procedures and immunisations point at it.",
+      "from": ["Location.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "location" },
+      "key": ["id"],
+      "points_at": [{ "column": "managing_organization_id", "table": "organization" }]
+    },
+    "practitionerrole": {
+      "role": "bridge",
+      "why": "Practitioner to the organisation and location they work at, with their role and specialty: three pointers and little else.",
+      "from": ["PractitionerRole.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "practitionerrole" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "practitioner_id", "table": "practitioner" },
+        { "column": "organization_id", "table": "organization" },
+        { "column": "location_id", "table": "location" }
+      ]
+    },
+    "practitionerrole_telecom": {
+      "role": "entity",
+      "why": "A way to reach the practitioner in that role; every role has two, a phone and an email. A list of structs, so a table keyed by place, since FHIR lets a system repeat.",
+      "from": ["PractitionerRole.000.ndjson"],
+      "path": "[*].telecom[*]",
+      "unpicks": { "table": "practitionerrole", "paths": ["telecom"] },
+      "key": ["practitionerrole_id", "position"],
+      "points_at": [{ "column": "practitionerrole_id", "table": "practitionerrole" }]
+    },
+    "device": {
+      "role": "entity",
+      "why": "One row per device in use by a patient, keyed by id, with its own serial and lot numbers.",
+      "from": ["Device.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "device" },
+      "key": ["id"],
+      "points_at": [{ "column": "patient_id", "table": "patient" }]
+    },
+    "specimen": {
+      "role": "entity",
+      "why": "One row per sample taken from a patient, keyed by id; a service request points at it. It carries no time of its own.",
+      "from": ["Specimen.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "specimen" },
+      "key": ["id"],
+      "points_at": [{ "column": "subject_id", "table": "patient" }]
+    },
+    "episodeofcare": {
+      "role": "event",
+      "why": "One period of care for a patient, with its start and end; in this sample each has exactly one encounter.",
+      "from": ["EpisodeOfCare.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "episodeofcare" },
+      "key": ["id"],
+      "points_at": [{ "column": "patient_id", "table": "patient" }]
+    },
+    "encounter": {
+      "role": "event",
+      "why": "One visit, with its start and end, by a patient to a practitioner at a location; most clinical records point at it.",
+      "from": ["Encounter.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "encounter" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "episode_of_care_id", "table": "episodeofcare" },
+        { "column": "participant_id", "table": "practitioner" },
+        { "column": "location_id", "table": "location" },
+        { "column": "service_provider_id", "table": "organization" }
+      ]
+    },
+    "allergyintolerance": {
+      "role": "event",
+      "why": "One allergy as recorded for a patient at a time (recordedDate). Its patient_id is not listed as a pointer: both patients this file names are missing from the sample's patient file.",
+      "from": ["AllergyIntolerance.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "allergyintolerance" },
+      "key": ["id"]
+    },
+    "allergyintolerance_reaction": {
+      "role": "bridge",
+      "why": "Allergy to a symptom it causes, a code with no table of its own; up to seven for an allergy. A list of structs, so a table keyed by place.",
+      "from": ["AllergyIntolerance.000.ndjson"],
+      "path": "[*].reaction[*]",
+      "unpicks": { "table": "allergyintolerance", "paths": ["reaction"] },
+      "key": ["allergyintolerance_id", "position"],
+      "points_at": [{ "column": "allergyintolerance_id", "table": "allergyintolerance" }]
+    },
+    "condition": {
+      "role": "event",
+      "why": "One diagnosis or finding, stamped with its onset and when it was recorded, pointing at its patient and encounter.",
+      "from": ["Condition.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "condition" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" }
+      ]
+    },
+    "observation": {
+      "role": "event",
+      "why": "One measurement or answer at a time, pointing at its patient and encounter. Its value sits in one of two columns by type, or in its components.",
+      "from": ["Observation.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "observation" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" }
+      ]
+    },
+    "observation_component": {
+      "role": "event",
+      "why": "One part of an observation that measures several things (the two blood pressures, a questionnaire's answers), each a code and a value; its time sits on its observation. Two to 21 for an observation that has any.",
+      "from": ["Observation.000.ndjson"],
+      "path": "[*].component[*]",
+      "unpicks": { "table": "observation", "paths": ["component"] },
+      "key": ["observation_id", "position"],
+      "points_at": [{ "column": "observation_id", "table": "observation" }]
+    },
+    "diagnosticreport": {
+      "role": "event",
+      "why": "One report issued at a time, a laboratory panel or a clinical note. Its performer is a practitioner or an organisation, so it gives two pointer columns.",
+      "from": ["DiagnosticReport.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "diagnosticreport" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" },
+        { "column": "performer_practitioner_id", "table": "practitioner" },
+        { "column": "performer_organization_id", "table": "organization" }
+      ]
+    },
+    "diagnosticreport_result": {
+      "role": "bridge",
+      "why": "Report to the observations it gathers, hidden in a list of references; up to 16 for a report.",
+      "from": ["DiagnosticReport.000.ndjson"],
+      "path": "[*].result[*]",
+      "unpicks": { "table": "diagnosticreport", "paths": ["result"] },
+      "key": ["diagnosticreport_id", "observation_id"],
+      "points_at": [
+        { "column": "diagnosticreport_id", "table": "diagnosticreport" },
+        { "column": "observation_id", "table": "observation" }
+      ]
+    },
+    "documentreference": {
+      "role": "event",
+      "why": "One clinical note as filed at a time, with its author, custodian and encounter.",
+      "from": ["DocumentReference.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "documentreference" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "author_id", "table": "practitioner" },
+        { "column": "custodian_id", "table": "organization" },
+        { "column": "encounter_id", "table": "encounter" }
+      ]
+    },
+    "immunization": {
+      "role": "event",
+      "why": "One vaccine given to a patient at a time, at an encounter and a location.",
+      "from": ["Immunization.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "immunization" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "patient_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" },
+        { "column": "location_id", "table": "location" }
+      ]
+    },
+    "medicationrequest": {
+      "role": "event",
+      "why": "One prescription, stamped with authoredOn, pointing at its patient, encounter, prescriber and, for half of them, the condition it treats.",
+      "from": ["MedicationRequest.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "medicationrequest" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" },
+        { "column": "requester_id", "table": "practitioner" },
+        { "column": "reason_condition_id", "table": "condition" }
+      ]
+    },
+    "procedure": {
+      "role": "event",
+      "why": "One procedure performed on a patient, with its start and end, at an encounter and a location, and sometimes the condition it was for.",
+      "from": ["Procedure.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "procedure" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" },
+        { "column": "location_id", "table": "location" },
+        { "column": "reason_condition_id", "table": "condition" }
+      ]
+    },
+    "servicerequest": {
+      "role": "event",
+      "why": "One request for a service over a period, pointing at its patient, encounter and specimen.",
+      "from": ["ServiceRequest.000.ndjson"],
+      "path": "[*]",
+      "unpicks": { "table": "servicerequest" },
+      "key": ["id"],
+      "points_at": [
+        { "column": "subject_id", "table": "patient" },
+        { "column": "encounter_id", "table": "encounter" },
+        { "column": "specimen_id", "table": "specimen" }
+      ]
+    }
+  },
+  "folds": [],
+  "combinations": [],
+  "kept_nested": [
+    { "table": "patient", "column": "text", "kept_as": "struct", "why": "A named group: a generated summary and its status." },
+    { "table": "patient", "column": "maritalStatus", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "patient_name", "column": "given", "kept_as": "list", "why": "Given names in order: short, plain, no identity." },
+    { "table": "patient_name", "column": "prefix", "kept_as": "list", "why": "Titles: short, plain, no identity." },
+    { "table": "patient_identifier", "column": "type", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "location", "column": "address", "kept_as": "struct", "why": "A named group: the parts of one address." },
+    { "table": "location", "column": "position", "kept_as": "struct", "why": "A named group: longitude and latitude." },
+    { "table": "location", "column": "managingOrganization", "kept_as": "struct", "why": "A reference by identifier: the organisation's identifier and its label." },
+    { "table": "practitionerrole", "column": "practitioner", "kept_as": "struct", "why": "A reference by identifier: the practitioner's identifier and a label." },
+    { "table": "practitionerrole", "column": "organization", "kept_as": "struct", "why": "A reference by identifier: the organisation's identifier and its label." },
+    { "table": "device", "column": "type", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "specimen", "column": "subject", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "episodeofcare", "column": "period", "kept_as": "struct", "why": "A named group: when it started and ended." },
+    { "table": "episodeofcare", "column": "patient", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "encounter", "column": "class", "kept_as": "struct", "why": "One code and the system it comes from." },
+    { "table": "encounter", "column": "subject", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "encounter", "column": "period", "kept_as": "struct", "why": "A named group: when it started and ended." },
+    { "table": "encounter", "column": "serviceProvider", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "allergyintolerance", "column": "category", "kept_as": "list", "why": "Kinds of allergen, as plain codes with no table of their own." },
+    { "table": "allergyintolerance", "column": "code", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "condition", "column": "code", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "observation", "column": "code", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "observation", "column": "valueQuantity", "kept_as": "struct", "why": "A named group: a value and its unit." },
+    { "table": "observation", "column": "valueCodeableConcept", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "observation_component", "column": "code", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "observation_component", "column": "valueQuantity", "kept_as": "struct", "why": "A named group: a value and its unit." },
+    { "table": "observation_component", "column": "valueCodeableConcept", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "diagnosticreport", "column": "code", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "documentreference", "column": "custodian", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "documentreference", "column": "context", "kept_as": "struct", "why": "A named group: the encounter the note is about and its period. The encounter list always holds one." },
+    { "table": "immunization", "column": "vaccineCode", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "immunization", "column": "location", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "medicationrequest", "column": "medicationCodeableConcept", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "medicationrequest", "column": "requester", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "procedure", "column": "code", "kept_as": "struct", "why": "One coded concept: its codings and its text. FHIR lists several codings only as other codes for the same concept." },
+    { "table": "procedure", "column": "performedPeriod", "kept_as": "struct", "why": "A named group: when it started and ended." },
+    { "table": "procedure", "column": "location", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "servicerequest", "column": "subject", "kept_as": "struct", "why": "A reference: the pointer and a display label for what it points at, read together." },
+    { "table": "servicerequest", "column": "occurrencePeriod", "kept_as": "struct", "why": "A named group: when it started and ended." }
+  ],
+  "simplified": [
+    { "table": "patient", "column": "meta", "action": "unwrap_struct" },
+    { "table": "patient", "column": "telecom", "action": "collapse_singleton" },
+    { "table": "patient", "column": "address", "action": "collapse_singleton" },
+    { "table": "patient", "column": "communication", "action": "collapse_singleton" },
+    { "table": "patient", "column": "extension", "action": "repack_struct" },
+    { "table": "practitioner", "column": "meta", "action": "unwrap_struct" },
+    { "table": "practitioner", "column": "identifier", "action": "collapse_singleton" },
+    { "table": "practitioner", "column": "name", "action": "collapse_singleton" },
+    { "table": "practitioner", "column": "telecom", "action": "collapse_singleton" },
+    { "table": "practitioner", "column": "address", "action": "collapse_singleton" },
+    { "table": "practitioner", "column": "extension", "action": "repack_struct" },
+    { "table": "organization", "column": "meta", "action": "unwrap_struct" },
+    { "table": "organization", "column": "identifier", "action": "collapse_singleton" },
+    { "table": "organization", "column": "type", "action": "collapse_singleton" },
+    { "table": "organization", "column": "telecom", "action": "collapse_singleton" },
+    { "table": "organization", "column": "address", "action": "collapse_singleton" },
+    { "table": "organization", "column": "extension", "action": "repack_struct" },
+    { "table": "location", "column": "meta", "action": "unwrap_struct" },
+    { "table": "location", "column": "physicalType", "action": "unwrap_struct" },
+    { "table": "location", "column": "identifier", "action": "collapse_singleton" },
+    { "table": "location", "column": "telecom", "action": "collapse_singleton" },
+    { "table": "practitionerrole", "column": "meta", "action": "unwrap_struct" },
+    { "table": "practitionerrole", "column": "code", "action": "collapse_singleton" },
+    { "table": "practitionerrole", "column": "specialty", "action": "collapse_singleton" },
+    { "table": "practitionerrole", "column": "location", "action": "collapse_singleton" },
+    { "table": "practitionerrole_telecom", "column": "extension", "action": "repack_struct" },
+    { "table": "device", "column": "meta", "action": "unwrap_struct" },
+    { "table": "device", "column": "patient", "action": "unwrap_struct" },
+    { "table": "device", "column": "udiCarrier", "action": "collapse_singleton" },
+    { "table": "device", "column": "deviceName", "action": "collapse_singleton" },
+    { "table": "specimen", "column": "type", "action": "unwrap_struct" },
+    { "table": "episodeofcare", "column": "type", "action": "collapse_singleton" },
+    { "table": "encounter", "column": "meta", "action": "unwrap_struct" },
+    { "table": "encounter", "column": "hospitalization", "action": "unwrap_struct" },
+    { "table": "encounter", "column": "episodeOfCare", "action": "collapse_singleton" },
+    { "table": "encounter", "column": "identifier", "action": "collapse_singleton" },
+    { "table": "encounter", "column": "type", "action": "collapse_singleton" },
+    { "table": "encounter", "column": "participant", "action": "collapse_singleton" },
+    { "table": "encounter", "column": "location", "action": "collapse_singleton" },
+    { "table": "encounter", "column": "reasonCode", "action": "collapse_singleton" },
+    { "table": "allergyintolerance", "column": "meta", "action": "unwrap_struct" },
+    { "table": "allergyintolerance", "column": "clinicalStatus", "action": "unwrap_struct" },
+    { "table": "allergyintolerance", "column": "verificationStatus", "action": "unwrap_struct" },
+    { "table": "allergyintolerance", "column": "patient", "action": "unwrap_struct" },
+    { "table": "allergyintolerance_reaction", "column": "manifestation", "action": "collapse_singleton" },
+    { "table": "condition", "column": "meta", "action": "unwrap_struct" },
+    { "table": "condition", "column": "clinicalStatus", "action": "unwrap_struct" },
+    { "table": "condition", "column": "verificationStatus", "action": "unwrap_struct" },
+    { "table": "condition", "column": "subject", "action": "unwrap_struct" },
+    { "table": "condition", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "condition", "column": "category", "action": "collapse_singleton" },
+    { "table": "observation", "column": "meta", "action": "unwrap_struct" },
+    { "table": "observation", "column": "subject", "action": "unwrap_struct" },
+    { "table": "observation", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "observation", "column": "category", "action": "collapse_singleton" },
+    { "table": "diagnosticreport", "column": "meta", "action": "unwrap_struct" },
+    { "table": "diagnosticreport", "column": "subject", "action": "unwrap_struct" },
+    { "table": "diagnosticreport", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "diagnosticreport", "column": "category", "action": "collapse_singleton" },
+    { "table": "diagnosticreport", "column": "performer", "action": "collapse_singleton" },
+    { "table": "diagnosticreport", "column": "presentedForm", "action": "collapse_singleton" },
+    { "table": "documentreference", "column": "meta", "action": "unwrap_struct" },
+    { "table": "documentreference", "column": "type", "action": "unwrap_struct" },
+    { "table": "documentreference", "column": "subject", "action": "unwrap_struct" },
+    { "table": "documentreference", "column": "identifier", "action": "collapse_singleton" },
+    { "table": "documentreference", "column": "category", "action": "collapse_singleton" },
+    { "table": "documentreference", "column": "author", "action": "collapse_singleton" },
+    { "table": "documentreference", "column": "content", "action": "collapse_singleton" },
+    { "table": "immunization", "column": "meta", "action": "unwrap_struct" },
+    { "table": "immunization", "column": "patient", "action": "unwrap_struct" },
+    { "table": "immunization", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "medicationrequest", "column": "meta", "action": "unwrap_struct" },
+    { "table": "medicationrequest", "column": "subject", "action": "unwrap_struct" },
+    { "table": "medicationrequest", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "medicationrequest", "column": "category", "action": "collapse_singleton" },
+    { "table": "medicationrequest", "column": "dosageInstruction", "action": "collapse_singleton" },
+    { "table": "medicationrequest", "column": "reasonReference", "action": "collapse_singleton" },
+    { "table": "medicationrequest", "column": "reasonCode", "action": "collapse_singleton" },
+    { "table": "procedure", "column": "meta", "action": "unwrap_struct" },
+    { "table": "procedure", "column": "subject", "action": "unwrap_struct" },
+    { "table": "procedure", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "procedure", "column": "reasonReference", "action": "collapse_singleton" },
+    { "table": "procedure", "column": "reasonCode", "action": "collapse_singleton" },
+    { "table": "servicerequest", "column": "code", "action": "unwrap_struct" },
+    { "table": "servicerequest", "column": "encounter", "action": "unwrap_struct" },
+    { "table": "servicerequest", "column": "category", "action": "collapse_singleton" },
+    { "table": "servicerequest", "column": "specimen", "action": "collapse_singleton" }
+  ]
+}
