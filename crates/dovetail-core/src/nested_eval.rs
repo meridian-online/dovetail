@@ -16,6 +16,11 @@
 //!   proposals match one key table, the one whose key is right wins, then the
 //!   one whose role is right, then the name that sorts first; the rest are
 //!   extra.
+//! - A key table the answer unpicks from another of its unpicked tables, or
+//!   points at one, means the proposal matched to that table, under whatever
+//!   name it has in the session. Parents are matched first; when nothing
+//!   matched the parent, nothing can match a table unpicked from it. An
+//!   envelope the answer unpicks under its own name is the landed table.
 //! - A key matches when, after the parent pointer, the proposed key has as
 //!   many columns, and the place column (the proposal's
 //!   [`Extraction::position_column`], `position` in the answer) is in the
@@ -134,7 +139,13 @@ fn role_right(model: &RoleModel, roles: &AnswerKey, key_name: &str, p: &Proposed
 
 /// How many of `t`'s pointers are right: each needs its own proposed column
 /// that the extraction reaches at the target table and the model accepted.
-fn pointers_right(model: &RoleModel, t: &NestedTable, p: &Proposed) -> usize {
+/// `session` gives the session's names of the key's unpicked tables.
+fn pointers_right(
+    model: &RoleModel,
+    session: &SessionNames,
+    t: &NestedTable,
+    p: &Proposed,
+) -> usize {
     let e = p.extraction;
     let mut reached: Vec<(String, String)> = e
         .pointer_columns()
@@ -159,7 +170,9 @@ fn pointers_right(model: &RoleModel, t: &NestedTable, p: &Proposed) -> usize {
         .collect();
     let mut right = 0;
     for ptr in &t.points_at {
-        let target = ptr.table.to_lowercase();
+        let Some(target) = session_name(session, &ptr.table) else {
+            continue;
+        };
         if let Some(i) = free.iter().position(|(_, table)| *table == target) {
             free.remove(i);
             right += 1;
@@ -168,8 +181,21 @@ fn pointers_right(model: &RoleModel, t: &NestedTable, p: &Proposed) -> usize {
     right
 }
 
-/// Score `run` and `model` against `key` and `roles`. The key's
-/// `unpicks.table` names are the session's table names.
+/// The session's name for each of the key's unpicked tables scored so far,
+/// lower-cased: the matched proposal's, or `None` when nothing matched it.
+type SessionNames = BTreeMap<String, Option<String>>;
+
+/// The session's name for the key's `table`: a landed table keeps its own.
+fn session_name(session: &SessionNames, table: &str) -> Option<String> {
+    let table = table.to_lowercase();
+    match session.get(&table) {
+        Some(name) => name.clone(),
+        None => Some(table),
+    }
+}
+
+/// Score `run` and `model` against `key` and `roles`. The key's landed
+/// tables have the session's names; its unpicked tables may have others.
 pub fn score_nested(
     run: &UnpickRun,
     model: &RoleModel,
@@ -200,41 +226,59 @@ pub fn score_nested(
 
     // Group the proposals by what they unpick; the best of a group matches.
     let mut groups: BTreeMap<(String, BTreeSet<String>), Vec<&Proposed>> = BTreeMap::new();
-    let mut extra_tables = Vec::new();
     for p in &proposed {
         let id = (
             p.extraction.parent.to_lowercase(),
             path_set(&p.extraction.paths),
         );
-        if expected.contains_key(&id) {
-            groups.entry(id).or_default().push(p);
-        } else {
-            extra_tables.push(p.name.to_string());
-        }
+        groups.entry(id).or_default().push(p);
     }
+
+    // Match parents before the tables unpicked from them, whose proposals
+    // name the parent's proposal rather than the key's table.
+    let unpicked: BTreeSet<String> = expected.values().map(|n| n.to_lowercase()).collect();
+    let mut session = SessionNames::new();
     let mut matched: Vec<(&str, &Proposed)> = Vec::new();
-    for (id, mut group) in groups {
-        let name = expected[&id];
-        let t = &key.tables[name];
-        group.sort_by(|a, b| {
-            let rank = |p: &Proposed| {
+    let mut extra_tables: Vec<String> = Vec::new();
+    let mut missed_tables: Vec<String> = Vec::new();
+    let mut waiting: Vec<_> = expected.into_iter().collect();
+    while !waiting.is_empty() {
+        let (ready, later): (Vec<_>, Vec<_>) =
+            waiting.into_iter().partition(|((from, _), name)| {
+                !unpicked.contains(from)
+                    || *from == name.to_lowercase()
+                    || session.contains_key(from)
+            });
+        waiting = later;
+        if ready.is_empty() {
+            // Tables unpicked from one another in a circle: none has a parent.
+            missed_tables.extend(waiting.drain(..).map(|(_, name)| name.to_string()));
+        }
+        for ((from, paths), name) in ready {
+            let group = session_name(&session, &from).and_then(|at| groups.remove(&(at, paths)));
+            let Some(mut group) = group else {
+                missed_tables.push(name.to_string());
+                // An envelope's rows replaced its table under its own name,
+                // so a table unpicked from it still finds it there.
+                let own = name.to_lowercase();
+                let landed = (from == own).then_some(from);
+                session.insert(own, landed);
+                continue;
+            };
+            let t = &key.tables[name];
+            group.sort_by_key(|p| {
                 (
                     !key_right(&key.tables, t, p.extraction),
                     !role_right(model, roles, name, p),
                     p.name.to_lowercase(),
                 )
-            };
-            rank(a).cmp(&rank(b))
-        });
-        matched.push((name, group[0]));
-        extra_tables.extend(group[1..].iter().map(|p| p.name.to_string()));
+            });
+            session.insert(name.to_lowercase(), Some(group[0].name.to_lowercase()));
+            matched.push((name, group[0]));
+            extra_tables.extend(group[1..].iter().map(|p| p.name.to_string()));
+        }
     }
-    let matched_keys: BTreeSet<&str> = matched.iter().map(|(n, _)| *n).collect();
-    let mut missed_tables: Vec<String> = expected
-        .values()
-        .filter(|n| !matched_keys.contains(**n))
-        .map(|n| n.to_string())
-        .collect();
+    extra_tables.extend(groups.values().flatten().map(|p| p.name.to_string()));
     extra_tables.sort();
     missed_tables.sort();
 
@@ -295,7 +339,7 @@ pub fn score_nested(
         keys.1 += 1;
         keys.0 += usize::from(key_right(&key.tables, t, p.extraction));
         pointers.1 += t.points_at.len();
-        pointers.0 += pointers_right(model, t, p);
+        pointers.0 += pointers_right(model, &session, t, p);
         role_hits.1 += 1;
         role_hits.0 += usize::from(role_right(model, roles, name, p));
     }
@@ -837,6 +881,177 @@ mod tests {
         k.tables.get_mut("item_parts").unwrap().key =
             strings(&["order_id", "position", "position"]);
         assert_eq!(score(&k).keys_right, (2, 2));
+    }
+
+    /// The key's `order_items` and, inside it, `item_parts`, which points at
+    /// it; and proposals for both under the names dovetail would give them.
+    fn two_levels() -> (NestedKey, DerivedTable, DerivedTable) {
+        let mut k = key();
+        k.tables.insert(
+            "item_parts".into(),
+            key_table(
+                Some(("order_items", &["parts"])),
+                &["order_id", "position", "position"],
+                &[("order_id", "order_items")],
+            ),
+        );
+        let parent = derived(extraction(
+            "orders_items",
+            &["items"],
+            &["order_id", "position"],
+        ));
+        let mut e = extraction(
+            "orders_items_parts",
+            &["parts"],
+            &["order_id", "position", "position_2"],
+        );
+        e.parent = "Orders_Items".into();
+        e.parent_key = strings(&["order_id", "position"]);
+        e.pointers = strings(&["order_id", "position"]);
+        e.targets = Vec::new();
+        (k, parent, derived(e))
+    }
+
+    #[test]
+    fn a_table_unpicked_from_a_renamed_proposal_matches() {
+        // The child's proposal names its parent `orders_items`, the key
+        // `order_items`: both match, whichever was proposed first, and the
+        // child's pointer at its parent is right under the session's name.
+        let (k, parent, child) = two_levels();
+        let mut a = roles();
+        a.tables.insert(
+            "item_parts".into(),
+            ExpectedTable {
+                role: Role::Bridge,
+                why: String::new(),
+            },
+        );
+        let m = model(
+            &[
+                ("orders_items", Role::Bridge),
+                ("orders_items_parts", Role::Bridge),
+            ],
+            &[
+                ("orders_items", "order_id", "orders", EdgeStatus::Accepted),
+                ("orders_items", "sku", "products", EdgeStatus::Accepted),
+                (
+                    "orders_items_parts",
+                    "order_id",
+                    "orders_items",
+                    EdgeStatus::Accepted,
+                ),
+            ],
+        );
+        for tables in [
+            vec![parent.clone(), child.clone()],
+            vec![child.clone(), parent.clone()],
+        ] {
+            let r = score_nested(&run(tables), &m, &k, &a);
+            assert!(r.extra_tables.is_empty(), "{:?}", r.extra_tables);
+            assert!(r.missed_tables.is_empty(), "{:?}", r.missed_tables);
+            assert_eq!(r.tables.true_pos, 2);
+            assert_eq!(r.keys_right, (2, 2));
+            assert_eq!(r.pointers_right, (3, 3));
+            assert_eq!(r.roles_right, (2, 2));
+        }
+    }
+
+    #[test]
+    fn a_table_unpicked_from_an_unmatched_proposal_is_missed() {
+        // The parent is proposed from other paths, under the key's own name:
+        // it is not the key's table, so neither is the one unpicked from it.
+        let (k, _, mut child) = two_levels();
+        let parent = derived(extraction(
+            "order_items",
+            &["other"],
+            &["order_id", "position"],
+        ));
+        child.extraction.as_mut().unwrap().parent = "order_items".into();
+        let r = score_nested(&run(vec![parent, child]), &model(&[], &[]), &k, &roles());
+        assert_eq!(r.tables.true_pos, 0);
+        assert_eq!(r.extra_tables, ["order_items", "orders_items_parts"]);
+        assert_eq!(r.missed_tables, ["item_parts", "order_items"]);
+    }
+
+    #[test]
+    fn a_table_the_key_unpicks_under_its_own_name_reads_the_landed_one() {
+        let mut k = key();
+        k.tables.insert(
+            "installs".into(),
+            key_table(
+                Some(("installs", &["rows"])),
+                &["order_id", "position"],
+                &[],
+            ),
+        );
+        let mut e = extraction("installs_rows", &["rows"], &["order_id", "position"]);
+        e.parent = "installs".into();
+        let r = score_nested(
+            &run(vec![items(), derived(e)]),
+            &model(&[], &[]),
+            &k,
+            &roles(),
+        );
+        assert_eq!(r.tables.true_pos, 2);
+        assert!(r.missed_tables.is_empty(), "{:?}", r.missed_tables);
+    }
+
+    #[test]
+    fn a_table_inside_an_envelope_matches_though_the_envelope_is_no_proposal() {
+        // The envelope's rows replace `installs` under its own name and are
+        // not a proposal, so the key's `installs` is missed; the table
+        // unpicked from those rows, and its pointer at them, are still right.
+        let mut k = key();
+        k.tables.insert(
+            "installs".into(),
+            key_table(Some(("installs", &["rows"])), &["order_id"], &[]),
+        );
+        k.tables.insert(
+            "install_parts".into(),
+            key_table(
+                Some(("installs", &["parts"])),
+                &["order_id", "position"],
+                &[("order_id", "installs")],
+            ),
+        );
+        let mut envelope = extraction("installs", &["rows"], &["order_id"]);
+        envelope.kind = ExtractKind::Envelope;
+        envelope.parent = "installs".into();
+        let mut parts = extraction("installs_parts", &["parts"], &["order_id", "position"]);
+        parts.parent = "installs".into();
+        parts.pointers = strings(&["order_id"]);
+        parts.targets = Vec::new();
+        let r = score_nested(
+            &run(vec![derived(envelope), derived(parts)]),
+            &model(
+                &[],
+                &[(
+                    "installs_parts",
+                    "order_id",
+                    "installs",
+                    EdgeStatus::Accepted,
+                )],
+            ),
+            &k,
+            &roles(),
+        );
+        assert!(r.extra_tables.is_empty(), "{:?}", r.extra_tables);
+        assert_eq!(r.missed_tables, ["installs", "order_items"]);
+        assert_eq!(r.tables.true_pos, 1);
+        assert_eq!(r.pointers_right, (1, 1));
+    }
+
+    #[test]
+    fn tables_unpicked_from_one_another_are_missed() {
+        let mut k = key();
+        for (name, from) in [("a", "b"), ("b", "a")] {
+            k.tables.insert(
+                name.into(),
+                key_table(Some((from, &["x"])), &["order_id", "position"], &[]),
+            );
+        }
+        let r = score_nested(&run(vec![items()]), &model(&[], &[]), &k, &roles());
+        assert_eq!(r.missed_tables, ["a", "b"]);
     }
 
     #[test]
