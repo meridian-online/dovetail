@@ -137,11 +137,11 @@ fetch_brewtrend() {
 OPENFDA_QUARTER=2024q1
 
 fetch_openfda_events() {
-  local out=$DOVETAIL_CORPUS/openfda_events url
+  local out=$DOVETAIL_CORPUS/openfda_events index url
   # A quarter's number of parts, which each file's name holds, can change with
   # an export, so the name comes from openFDA's index.
-  url=$(curl -fsSL https://api.fda.gov/download.json |
-    grep -oE "https://[^\"]*/drug/event/$OPENFDA_QUARTER/drug-event-0001-of-[0-9]+\.json\.zip") || true
+  index=$(curl -fsSL https://api.fda.gov/download.json)
+  url=$(grep -oE "https://[^\"]*/drug/event/$OPENFDA_QUARTER/drug-event-0001-of-[0-9]+\.json\.zip" <<<"$index") || true
   if [[ -z $url ]]; then
     echo "openfda_events: openFDA's index lists no first file for $OPENFDA_QUARTER" >&2
     exit 1
