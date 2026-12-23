@@ -1,0 +1,84 @@
+{
+  "name": "overture_places",
+  "source": "Overture Maps Foundation's places theme, central Montreal (longitude -73.65 to -73.50, latitude 45.45 to 45.56), every column of every place in the box; written against release 2026-12-16.0 (64,348 places) and fetched by scripts/fetch-role-corpus.sh overture_places. Published under CDLA Permissive 2.0 and Apache 2.0, with some sources under CC0 1.0; each source row names its own licence. Built by overture_places.sql. Awaiting its author's review.",
+  "tables": {
+    "place": {
+      "role": "entity",
+      "why": "One row per place keyed by id, the publisher's stable identifier across releases; place_source points at it.",
+      "from": ["place.parquet"],
+      "path": "[*]",
+      "unpicks": { "table": "place" },
+      "key": ["id"]
+    },
+    "place_source": {
+      "role": "bridge",
+      "why": "Place to the provider's record behind it, one row per property that record vouches for: a pointer to the place and the dataset and record_id of a record held elsewhere. One row a place is Overture's own, for the confidence it works out, and names no record. A list of structs with identity, two or three to a place, which the publisher also ships as tables of its own (the bridge files). Keyed by the property, since a place never holds two sources for one.",
+      "from": ["place.parquet"],
+      "path": "[*].sources[*]",
+      "unpicks": { "table": "place", "paths": ["sources"] },
+      "key": ["place_id", "property"],
+      "points_at": [{ "column": "place_id", "table": "place" }]
+    }
+  },
+  "folds": [],
+  "combinations": [],
+  "kept_nested": [
+    {
+      "table": "place",
+      "column": "bbox",
+      "kept_as": "struct",
+      "why": "A named group of four numbers: the box round the point, there so a reader can skip rows by area."
+    },
+    {
+      "table": "place",
+      "column": "names",
+      "kept_as": "struct",
+      "why": "A named group: the primary name, a map from language to name, and a list of rules for official, short and other variants. The map and the rules only qualify this one place's name, and are filled on fewer than 1% of places."
+    },
+    {
+      "table": "place",
+      "column": "brand",
+      "kept_as": "struct",
+      "why": "A named group: the brand's name and its Wikidata id. Most branded places carry no Wikidata id, so a brand table would have no key for them."
+    },
+    {
+      "table": "place",
+      "column": "taxonomy",
+      "kept_as": "struct",
+      "why": "A named group: the category, the path of broader categories above it, and any alternates. The path is ordered and read whole, to roll a place up to a broader category; no table here lists the categories."
+    },
+    {
+      "table": "place",
+      "column": "websites",
+      "kept_as": "list",
+      "why": "Web addresses: short, plain, one for nearly every place that has any, and pointing at no row."
+    },
+    {
+      "table": "place",
+      "column": "socials",
+      "kept_as": "list",
+      "why": "Social media page addresses: short, plain, and pointing at no row, though a few places list several."
+    },
+    {
+      "table": "place",
+      "column": "emails",
+      "kept_as": "list",
+      "why": "Contact addresses: plain values, never more than one to a place here, though the publisher's schema allows more."
+    },
+    {
+      "table": "place",
+      "column": "phones",
+      "kept_as": "list",
+      "why": "Phone numbers: short, plain, one for nearly every place that has any, and pointing at no row."
+    },
+    {
+      "table": "place_source",
+      "column": "between",
+      "kept_as": "list",
+      "why": "The stretch of a line a source covers, as a start and an end; the schema shares it with roads, and it is empty for places, which are points."
+    }
+  ],
+  "simplified": [
+    { "table": "place", "column": "addresses", "action": "collapse_singleton" }
+  ]
+}
