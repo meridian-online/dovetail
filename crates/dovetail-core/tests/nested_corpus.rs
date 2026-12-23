@@ -4,8 +4,8 @@
 //!
 //! `nested_keys_are_consistent` needs no data and runs everywhere.
 //! `nested_keys_hold_on_the_data` needs the files `scripts/fetch-role-corpus.sh
-//! brewtrend` fetches into `DOVETAIL_CORPUS`; without them it says why and
-//! skips. It builds every table with the key's SQL and checks the SQL builds
+//! <set>` fetches into `DOVETAIL_CORPUS`; it skips a set without them and says
+//! why. It builds every table with the key's SQL and checks the SQL builds
 //! exactly the key's tables, each key is unique and filled, each pointer finds
 //! its parent, and each kept and simplified column is there. The shared checks
 //! live in `common::nested`.
@@ -70,7 +70,7 @@ fn nested_keys_are_consistent() {
 #[test]
 fn nested_keys_hold_on_the_data() {
     let Some(corpus) = std::env::var_os("DOVETAIL_CORPUS").map(PathBuf::from) else {
-        eprintln!("skipping: DOVETAIL_CORPUS is not set; fetch with scripts/fetch-role-corpus.sh brewtrend");
+        eprintln!("skipping: DOVETAIL_CORPUS is not set; fetch with scripts/fetch-role-corpus.sh <set>");
         return;
     };
     let mut problems = Vec::new();
