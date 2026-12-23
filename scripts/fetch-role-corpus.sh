@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Fetch the role corpus's tiers 2 and 3, and the nested sets, into
 # DOVETAIL_CORPUS: one Parquet file per table for the tiers, the source files
-# as published for a nested set (a region's rows, for overture_places). The data is not committed; its answer keys
-# are, under tests/role-corpus/.
+# as published for a nested set (a region's rows, for overture_places). The
+# data is not committed; its answer keys are, under tests/role-corpus/.
 #
 #   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places]
 #
