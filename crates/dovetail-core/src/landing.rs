@@ -29,14 +29,16 @@
 //!    read as `JSON` and cast to `VARIANT`, so each row keeps its own keys.
 //!    Several mostly NULL struct columns that such a column predicts are
 //!    tagged with it and landed as they are.
-//! 5. **Records by key.** A struct column no discriminator explains, whose
-//!    fields are records sharing most of their own field names but not one
+//! 5. **Records by key.** A struct column not read as a union, whose fields
+//!    are records sharing most of their own field names but not one
 //!    type (a catalogue's overrides by platform), is a map DuckDB could not
 //!    infer: it is read as `MAP(VARCHAR, JSON)`, so its names are data and
-//!    each record keeps its own keys.
+//!    each record keeps its own keys. It is taken out of any tagged union.
+//!    The one read past the probed rows checks that every value in the file
+//!    reads as such a map; if not, the struct lands as inferred.
 //!
 //! The probe reads at most [`PROBE_ROWS`] rows, with `sample_size` pinned to
-//! the same number, and every decision is made on those rows. The emitted load
+//! the same number, and every other decision is made on those rows. The emitted load
 //! infers over the whole file (`sample_size = -1`) wherever its reader infers,
 //! so a key first seen after the probed rows still lands; the descriptor lists
 //! the probe's columns, and the header and the report say the table may hold
@@ -347,12 +349,13 @@ fn land_as(
     let mut unions = Vec::new();
     if plan.read.kind.is_json() && plan.unwrap.is_none() {
         let (mut variants, mut tagged) = probe.unions(&columns)?;
-        // 5. Records by key, among the structs no discriminator explains. A
-        // column read as a map is no longer one of several tagged structs.
+        // 5. Records by key, among the structs not read as unions. A column
+        // read as a map is no longer one of several tagged structs.
         let keyed: Vec<(String, usize)> = columns
             .iter()
             .filter(|(name, _)| !variants.iter().any(|(v, _)| v == name))
             .filter_map(|(name, ty)| Some((name.clone(), keyed_records(ty)?)))
+            .filter(|(name, _)| probe.reads_as_map(&plan, name))
             .collect();
         if !keyed.is_empty() {
             let mut typed = plan.clone();
@@ -726,6 +729,21 @@ impl Probe {
 
     fn count(&self, sql: &str) -> Result<i64, duckdb::Error> {
         self.conn.query_row(sql, [], |r| r.get(0))
+    }
+
+    /// Whether every value of `column` in the whole file reads as
+    /// [`KEYED_TYPE`]. One that does not (an array, text) would stop
+    /// the load, which inferring the column would not.
+    fn reads_as_map(&self, plan: &Plan, column: &str) -> bool {
+        let mut read = plan.read.clone();
+        read.columns = Some(vec![(column.to_string(), KEYED_TYPE.to_string())]);
+        self.conn
+            .execute_batch(&format!(
+                "SELECT sum(cardinality({})) FROM {};",
+                quote(column),
+                read.call(Mode::Load)
+            ))
+            .is_ok()
     }
 
     /// Whether a `.json` file is one GeoJSON `FeatureCollection`.

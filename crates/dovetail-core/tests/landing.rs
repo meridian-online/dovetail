@@ -201,6 +201,38 @@ fn records_by_key_land_as_a_map() {
     );
 }
 
+/// A value after the probed rows that is no map leaves the column as inferred:
+/// the load still runs and keeps every row.
+#[test]
+fn records_by_key_need_a_map_on_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("casks.json");
+    for odd in ["[]", r#""none""#] {
+        let mut rows = vec![
+            r#"{"v": {"a": {"x": 1}, "b": {"x": "t"}, "c": {"x": [1]}}}"#
+                .to_string();
+            PROBE_ROWS as usize
+        ];
+        rows.push(format!(r#"{{"v": {odd}}}"#));
+        std::fs::write(&path, format!("[{}]", rows.join(",\n"))).unwrap();
+        let landing = landed(&path, "casks");
+        assert!(
+            !landing
+                .steps
+                .iter()
+                .any(|s| matches!(s, LandingStep::KeyedRecords { .. })),
+            "{odd}: {:?}",
+            landing.steps
+        );
+        let conn = run(&landing);
+        assert_eq!(
+            count(&conn, "SELECT count(*) FROM casks WHERE v IS NOT NULL"),
+            10_001,
+            "{odd}"
+        );
+    }
+}
+
 #[test]
 fn a_discriminated_payload_lands_as_variant() {
     let landing = landed(&nested("events.ndjson"), "events");
