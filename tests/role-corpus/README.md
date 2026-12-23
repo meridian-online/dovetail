@@ -26,7 +26,7 @@ It scores every database and every sampled table floor-only and profiled. A tabl
 DOVETAIL_CORPUS=/path/to/corpus GITTABLES_DIR=/path/to/gittables scripts/fetch-role-corpus.sh
 ```
 
-Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `overture_places`, `github_archive`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
+Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `overture_places`, `github_archive`, `edgar_company_facts`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
 
 The corpus is laid out one Parquet file per table:
 
@@ -78,10 +78,19 @@ The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcf
 
 The hour is fixed because newer ones hold less: GitHub's documentation now gives a push its commit list only on Enterprise Server, and an hour of December 2026 held no pushes at all. The key was written from the data and GitHub's documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
 
+`edgar_company_facts` is the SEC's company facts for 50 companies, from the largest listed to shells, drawn by their rank in its size-ordered list: every figure each has tagged in its filings, about 810,000 in all. Each company is one object, `facts`, a map from taxonomy to a map from tag to a label, a description and a map from unit to a list of figures, so it tests maps inside maps, whose names are data. The fetch joins the published files as lines of one file, since a file alone holds one row. It unpicks into three tables: `company`, `company_concept` (each concept a company reports) and `company_fact` (each figure, as each filing stated it). Nothing stays nested. It adds these conventions:
+
+- A level of a map that holds nothing but the next level (the taxonomy, the unit) becomes a key column of the table below it, not a table.
+- Plain fields that repeat across rows (a filing's number, form and date; a concept's label) stay where the source puts them. Drawing `filing` and `concept` tables from them would be a further step beyond unpicking.
+- A table found inside another unpicked table names that table in `unpicks`, with the path inside it: `company_fact` comes from the `units` of `company_concept`.
+
+The SEC adds facts daily, so the counts move between fetches. The key was written from the data and the SEC's API documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
+
 `nested_corpus`'s `nested_keys_are_consistent` checks each key against itself and against the tables its SQL creates, with no data. Fetch the data and `nested_keys_hold_on_the_data` builds every table and checks each key is unique and filled, each pointer finds its parent for at least 90% of rows, and each kept column is there. A set whose files are missing is skipped with a message:
 
 ```bash
 DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend overture_places github_archive
+DOVETAIL_CORPUS=/path/to/corpus SEC_USER_AGENT='<name> <contact address>' scripts/fetch-role-corpus.sh edgar_company_facts
 DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --no-default-features --test nested_corpus -- --nocapture
 ```
 
@@ -95,4 +104,4 @@ DOVETAIL_CORPUS=/path/to/corpus DOVETAIL_UPDATE_RESULTS=1 cargo test -p dovetail
 
 ## Licences
 
-None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. Overture Maps' places are published under CDLA Permissive 2.0 and Apache 2.0, with some sources under CC0 1.0 (Overture Maps Foundation, overturemaps.org). GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights.
+None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. Overture Maps' places are published under CDLA Permissive 2.0 and Apache 2.0, with some sources under CC0 1.0 (Overture Maps Foundation, overturemaps.org). GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights. The SEC's website policy calls its information public, to be copied or further distributed without permission, and asks to be cited as the source.

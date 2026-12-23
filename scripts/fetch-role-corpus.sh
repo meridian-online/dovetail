@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # Fetch the role corpus's tiers 2 and 3, and the nested sets, into
 # DOVETAIL_CORPUS: one Parquet file per table for the tiers, the source files
-# as published for a nested set (a region's rows, for overture_places). The
-# data is not committed; its answer keys are, under tests/role-corpus/.
+# as published for a nested set (a region's rows, for overture_places; joined
+# into one, for edgar_company_facts). The data is not committed; its answer keys
+# are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [edgar_company_facts]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -34,6 +35,15 @@
 #                                one hour of GitHub's public events from GH
 #                                Archive, as published (50 MB, about 360 MB
 #                                unpacked)
+#   edgar_company_facts/company.ndjson
+#                                the SEC's company facts for the 50 companies
+#                                in EDGAR_CIKS, each published file as one line
+#                                (about 9 MB to fetch, 120 MB unpacked). Needs
+#                                SEC_USER_AGENT, naming you and a contact
+#                                address, as the SEC asks of automated
+#                                requests. The SEC adds to the files as
+#                                companies file, so each fetch replaces the
+#                                last.
 #
 # A database, or the GitHub hour, already fetched is skipped; delete its
 # directory to fetch it again. The GitTables sample is drawn again on every
@@ -179,6 +189,32 @@ fetch_github_archive() {
   echo "github_archive: fetched $file"
 }
 
+# Companies drawn from the SEC's company_tickers.json, which lists them by size:
+# 40 ranks spread evenly on a log scale and 20 spread evenly, less the overlaps
+# and those with no facts file. One has a file with no facts in it.
+EDGAR_CIKS=(
+  6281 6951 59478 67088 78003 80424 101829 103730 315213 320193
+  354950 723125 789019 854775 898173 933034 937966 1018724 1018963 1045810
+  1051003 1056696 1060822 1076378 1145197 1318605 1372612 1403161 1466258 1514860
+  1546296 1645460 1652044 1680367 1694028 1721484 1730168 1737806 1783180 1837493
+  1856031 1861107 1919246 1944552 1973832 2020919 2023554 2052568 2073515 2074176
+)
+
+fetch_edgar_company_facts() {
+  : "${SEC_USER_AGENT:?set SEC_USER_AGENT to a name and contact address, which the SEC asks of automated requests}"
+  local out=$DOVETAIL_CORPUS/edgar_company_facts cik
+  mkdir -p "$out"
+  : >"$out/company.ndjson.part"
+  for cik in "${EDGAR_CIKS[@]}"; do
+    curl -fsSL --compressed -A "$SEC_USER_AGENT" \
+      "https://data.sec.gov/api/xbrl/companyfacts/CIK$(printf '%010d' "$cik").json" >>"$out/company.ndjson.part"
+    echo >>"$out/company.ndjson.part"
+    sleep 0.15 # the SEC allows 10 requests a second
+  done
+  mv "$out/company.ndjson.part" "$out/company.ndjson"
+  echo "edgar_company_facts: fetched ${#EDGAR_CIKS[@]} companies $(date -u +%Y-%m-%d)"
+}
+
 tiers=("$@")
 [[ ${#tiers[@]} -gt 0 ]] || tiers=(ctu gittables)
 for tier in "${tiers[@]}"; do
@@ -188,6 +224,7 @@ for tier in "${tiers[@]}"; do
     brewtrend) fetch_brewtrend ;;
     overture_places) fetch_overture_places ;;
     github_archive) fetch_github_archive ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places or github_archive)" >&2; exit 2 ;;
+    edgar_company_facts) fetch_edgar_company_facts ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive or edgar_company_facts)" >&2; exit 2 ;;
   esac
 done

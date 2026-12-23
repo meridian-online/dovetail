@@ -1,0 +1,35 @@
+{
+  "name": "edgar_company_facts",
+  "source": "SEC EDGAR company facts (data.sec.gov/api/xbrl/companyfacts): the XBRL figures of 50 companies drawn by size rank, one company a line; fetched by scripts/fetch-role-corpus.sh edgar_company_facts. The SEC's website policy calls the information public, to be copied or further distributed without its permission, and asks for citation of the SEC as the source. Built by edgar_company_facts.sql. Written from the data and the SEC's API documentation, before dovetail was run on it; awaiting its author's review.",
+  "tables": {
+    "company": {
+      "role": "entity",
+      "why": "One row per company keyed by its SEC number (cik); every concept and fact points at it.",
+      "from": ["company.ndjson"],
+      "path": "$ (each line)",
+      "unpicks": {"table": "company"},
+      "key": ["cik"]
+    },
+    "company_concept": {
+      "role": "bridge",
+      "why": "One row per company per concept it reports, with the concept's label and description. The source is a map from taxonomy to a map from tag: both names are data values, so each becomes a key column. A taxonomy holds nothing but its tags, so it gets no table of its own; the concept has none either, so this links a company to a code.",
+      "from": ["company.ndjson"],
+      "path": "facts.*.*",
+      "unpicks": {"table": "company", "paths": ["facts"]},
+      "key": ["cik", "taxonomy", "tag"],
+      "points_at": [{"column": "cik", "table": "company"}]
+    },
+    "company_fact": {
+      "role": "snapshot",
+      "why": "One figure for one company, concept, unit and period, as one filing stated it: a company's key plus a period. The source is a list of structs under a map from unit, a value, so the unit is a key column. A figure recurs in later filings, sometimes with another value, and a balance has an end date but no start, so its place in the list completes the key.",
+      "from": ["company.ndjson"],
+      "path": "facts.*.*.units.*[*]",
+      "unpicks": {"table": "company_concept", "paths": ["units"]},
+      "key": ["cik", "taxonomy", "tag", "unit", "position"],
+      "points_at": [{"column": "cik", "table": "company"}]
+    }
+  },
+  "folds": [],
+  "combinations": [],
+  "kept_nested": []
+}
