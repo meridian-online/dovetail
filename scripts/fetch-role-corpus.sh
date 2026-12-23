@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # Fetch the role corpus's tiers 2 and 3, and the nested sets, into
 # DOVETAIL_CORPUS: one Parquet file per table for the tiers, the source files
-# as published for a nested set. The data is not committed; its answer keys
-# are, under tests/role-corpus/.
+# as published for a nested set (a region's rows, for overture_places). The
+# data is not committed; its answer keys are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [fhir_bulk]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [fhir_bulk]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -24,6 +24,12 @@
 #                                the files arcform's brewtrend example loads.
 #                                Homebrew publishes only the current day's, so
 #                                each fetch replaces the last.
+#   overture_places/place.parquet
+#                                the places of central Montreal (OVERTURE_BBOX)
+#                                from Overture Maps' current release, or from
+#                                OVERTURE_RELEASE; about 8 MB. Overture keeps
+#                                only its newest releases, so each fetch
+#                                replaces the last.
 #   fhir_bulk/<Resource>.000.ndjson
 #                                SMART on FHIR's smallest sample bulk export:
 #                                synthetic patient records, one file per
@@ -44,7 +50,7 @@
 # DuckDB version.
 #
 # Needs the DuckDB 2.0 command-line tool on PATH (or named by DUCKDB), and the
-# network for the CTU tier.
+# network for the CTU tier and the nested sets.
 set -euo pipefail
 
 CTU_DBS=(Chinook northwind sakila classicmodels pubs AdventureWorks2014 ErgastF1 lahman_2014
@@ -53,6 +59,7 @@ CTU_DBS=(Chinook northwind sakila classicmodels pubs AdventureWorks2014 ErgastF1
 CTU_CONN='host=relational.fel.cvut.cz port=3306 user=guest password=ctu-relational'
 SAMPLE_SIZE=2000
 SEED=20261026
+OVERTURE_BBOX=(-73.65 45.45 -73.50 45.56) # west south east north
 
 : "${DOVETAIL_CORPUS:?set DOVETAIL_CORPUS to the directory the corpus is written to}"
 DUCKDB=${DUCKDB:-duckdb}
@@ -133,6 +140,33 @@ fetch_brewtrend() {
   echo "brewtrend: fetched $(date -u +%Y-%m-%d)"
 }
 
+fetch_overture_places() {
+  local out=$DOVETAIL_CORPUS/overture_places release=${OVERTURE_RELEASE:-} west south east north
+  if [[ -z $release ]]; then
+    release=$(curl -fsSL https://stac.overturemaps.org/catalog.json |
+      sed -nE 's/.*"latest": ?"([0-9.-]+)".*/\1/p')
+  fi
+  if [[ -z $release ]]; then
+    echo "overture_places: Overture's catalogue names no latest release; set OVERTURE_RELEASE" >&2
+    exit 1
+  fi
+  read -r west south east north <<<"${OVERTURE_BBOX[*]}"
+  mkdir -p "$out"
+  # The bbox filter reads only the row groups that cover the region.
+  duck -c "
+    INSTALL httpfs; LOAD httpfs;
+    CREATE SECRET (TYPE s3, PROVIDER config, REGION 'us-west-2');
+    COPY (
+      SELECT * FROM read_parquet(
+        $(sql_str "s3://overturemaps-us-west-2/release/$release/theme=places/type=place/*"),
+        hive_partitioning = false)
+      WHERE bbox.xmin BETWEEN $west AND $east AND bbox.ymin BETWEEN $south AND $north
+      ORDER BY id)
+    TO $(sql_str "$out/place.parquet.part") (FORMAT parquet, COMPRESSION zstd);" >/dev/null
+  mv "$out/place.parquet.part" "$out/place.parquet"
+  echo "overture_places: fetched release $release"
+}
+
 # The head of the repository's 10-patients branch, whole: nothing is sampled
 # from it.
 FHIR_BULK_COMMIT=54fa822575407ffc3255bc1d510749a28c29eb38
@@ -156,7 +190,8 @@ for tier in "${tiers[@]}"; do
     ctu) fetch_ctu ;;
     gittables) fetch_gittables ;;
     brewtrend) fetch_brewtrend ;;
+    overture_places) fetch_overture_places ;;
     fhir_bulk) fetch_fhir_bulk ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend or fhir_bulk)" >&2; exit 2 ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places or fhir_bulk)" >&2; exit 2 ;;
   esac
 done
