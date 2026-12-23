@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use dovetail_core::datapackage::assemble;
 use dovetail_core::emit::{emit_sql, DuplicatePolicy};
 use dovetail_core::eval::load_corpus;
-use dovetail_core::landing::{land, Landing, LandingError, LandingStep};
+use dovetail_core::landing::{land, Landing, LandingError, LandingStep, PROBE_ROWS};
 use dovetail_core::survey::{survey_file, Outcome};
 use dovetail_core::{Detector, SampledInput, ShapeHeuristicDetector};
 
@@ -136,6 +136,68 @@ fn a_map_of_maps_collapses_to_a_map() {
         landing.sql.contains("map_inference_threshold = 1"),
         "{}",
         landing.sql
+    );
+}
+
+/// Records by platform whose types differ from one platform to the next are a
+/// map no `map_inference_threshold` infers, beside a struct of attributes that
+/// stays one. A platform first seen after the probed rows still lands.
+#[test]
+fn records_by_key_land_as_a_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("casks.json");
+    let mut rows: Vec<String> = (0..PROBE_ROWS)
+        .map(|i| {
+            let variations = match i % 4 {
+                0 => format!(r#"{{"tahoe": {{"url": "t{i}", "files": [{{"app": ["a"]}}]}}, "sonoma": {{"url": "s{i}", "files": "none"}}}}"#),
+                1 => format!(r#"{{"linux": {{"url": "l{i}", "files": {{"n": {i}}}}}}}"#),
+                _ => "{}".to_string(),
+            };
+            format!(r#"{{"id": {i}, "version": {{"major": 1, "label": "x"}}, "variations": {variations}}}"#)
+        })
+        .collect();
+    rows.push(
+        r#"{"id": -1, "version": {"major": 2, "label": "y"}, "variations": {"bsd": {"size": 7}}}"#
+            .to_string(),
+    );
+    std::fs::write(&path, format!("[{}]", rows.join(",\n"))).unwrap();
+
+    let landing = landed(&path, "casks");
+    assert!(
+        landing.steps.contains(&LandingStep::KeyedRecords {
+            column: "variations".into(),
+            keys: 3,
+        }),
+        "{:?}",
+        landing.steps
+    );
+    let conn = run(&landing);
+    let cols = columns(&conn, "casks");
+    assert_eq!(names(&cols), ["id", "version", "variations"]);
+    assert_eq!(type_of(&cols, "variations"), "MAP(VARCHAR, JSON)");
+    assert!(type_of(&cols, "version").starts_with("STRUCT("));
+    assert_eq!(count(&conn, "SELECT count(*) FROM casks"), 10_001);
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT sum(cardinality(variations))::BIGINT FROM casks"
+        ),
+        7_501
+    );
+    // Each record is on its own row, and holds only its own keys.
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT count(*) FROM casks WHERE variations['tahoe'] ->> 'url' = 't' || id"
+        ),
+        2_500
+    );
+    assert_eq!(
+        count(
+            &conn,
+            "SELECT (variations['bsd'] ->> 'size')::BIGINT FROM casks WHERE id = -1"
+        ),
+        7
     );
 }
 

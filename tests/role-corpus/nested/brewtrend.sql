@@ -17,6 +17,22 @@ SELECT * FROM read_json('formula/formula.json', format = 'array');
 CREATE OR REPLACE TEMP VIEW cask_json AS
 SELECT * FROM read_json('cask/cask.json', format = 'array');
 
+-- The columns whose names are data, with their types given: DuckDB infers a map
+-- on one day's files and a struct on another's.
+CREATE OR REPLACE TEMP VIEW formula_maps AS
+SELECT * FROM read_json('formula/formula.json', format = 'array', columns = {
+    name: 'VARCHAR',
+    local_patch_checksums: 'MAP(VARCHAR, VARCHAR)',
+    variations: 'MAP(VARCHAR, MAP(VARCHAR, JSON))'
+});
+
+CREATE OR REPLACE TEMP VIEW cask_maps AS
+SELECT * FROM read_json('cask/cask.json', format = 'array', columns = {
+    token: 'VARCHAR',
+    artifacts: 'MAP(VARCHAR, JSON)[]',
+    variations: 'MAP(VARCHAR, MAP(VARCHAR, JSON))'
+});
+
 -- A dependency list's elements are a name, or an object naming one with its
 -- tags ({"bison": "build"}).
 CREATE OR REPLACE TEMP MACRO dep_name(x) AS
@@ -105,7 +121,7 @@ FROM (
 -- local_patch_checksums maps a patch file's path, a value, to its checksum.
 CREATE OR REPLACE TABLE formula_local_patch AS
 SELECT formula, e.key AS path, e.value AS checksum
-FROM (SELECT name AS formula, unnest(map_entries(local_patch_checksums)) AS e FROM formula_json);
+FROM (SELECT name AS formula, unnest(map_entries(local_patch_checksums)) AS e FROM formula_maps);
 
 -- One formula can name a requirement twice, at different versions for
 -- different contexts, so a requirement is keyed by its place in the list.
@@ -130,7 +146,7 @@ FROM formula_json;
 -- variations maps a platform, a value, to the fields that differ on it.
 CREATE OR REPLACE TABLE formula_variation AS
 SELECT formula, e.key AS platform, e.value AS overrides
-FROM (SELECT name AS formula, unnest(map_entries(variations)) AS e FROM formula_json);
+FROM (SELECT name AS formula, unnest(map_entries(variations)) AS e FROM formula_maps);
 
 -- cask.json ------------------------------------------------------------------
 
@@ -166,7 +182,7 @@ CREATE OR REPLACE TABLE cask_artifact AS
 SELECT cask, position, map_keys(a)[1] AS kind, a AS spec
 FROM (
     SELECT token AS cask, unnest(range(1, len(artifacts) + 1)) AS position, unnest(artifacts) AS a
-    FROM cask_json
+    FROM cask_maps
 );
 
 CREATE OR REPLACE TABLE cask_rename AS
@@ -185,7 +201,7 @@ FROM (
 
 CREATE OR REPLACE TABLE cask_variation AS
 SELECT cask, e.key AS platform, e.value AS overrides
-FROM (SELECT token AS cask, unnest(map_entries(variations)) AS e FROM cask_json);
+FROM (SELECT token AS cask, unnest(map_entries(variations)) AS e FROM cask_maps);
 
 -- Install analytics ------------------------------------------------------------
 --
