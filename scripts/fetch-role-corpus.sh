@@ -5,7 +5,7 @@
 # into one, for edgar_company_facts). The data is not committed; its answer keys
 # are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [edgar_company_facts] [openfda_events]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [edgar_company_facts] [fhir_bulk] [openfda_events]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -44,6 +44,11 @@
 #                                requests. The SEC adds to the files as
 #                                companies file, so each fetch replaces the
 #                                last.
+#   fhir_bulk/<Resource>.000.ndjson
+#                                SMART on FHIR's smallest sample bulk export:
+#                                synthetic patient records, one file per
+#                                resource type, pinned to one commit (under
+#                                1 MB to fetch, about 9 MB unpacked)
 #   openfda_events/drug-event.json
 #                                openFDA's drug adverse event reports, the
 #                                first download file of OPENFDA_QUARTER whole:
@@ -221,6 +226,22 @@ fetch_edgar_company_facts() {
   echo "edgar_company_facts: fetched ${#EDGAR_CIKS[@]} companies $(date -u +%Y-%m-%d)"
 }
 
+# The head of the repository's 10-patients branch, whole: nothing is sampled
+# from it.
+FHIR_BULK_COMMIT=54fa822575407ffc3255bc1d510749a28c29eb38
+
+fetch_fhir_bulk() {
+  local out=$DOVETAIL_CORPUS/fhir_bulk part=$DOVETAIL_CORPUS/.fhir_bulk.part
+  rm -rf "$part" && mkdir -p "$part/files"
+  curl -fsSL -o "$part/export.tar.gz" \
+    "https://github.com/smart-on-fhir/sample-bulk-fhir-datasets/archive/$FHIR_BULK_COMMIT.tar.gz"
+  tar -xzf "$part/export.tar.gz" -C "$part/files" --strip-components=1
+  rm -rf "$out"
+  mv "$part/files" "$out"
+  rm -rf "$part"
+  echo "fhir_bulk: $(find "$out" -name '*.000.ndjson' | wc -l | tr -d ' ') resource files"
+}
+
 OPENFDA_QUARTER=2024q1
 
 fetch_openfda_events() {
@@ -251,7 +272,8 @@ for tier in "${tiers[@]}"; do
     overture_places) fetch_overture_places ;;
     github_archive) fetch_github_archive ;;
     edgar_company_facts) fetch_edgar_company_facts ;;
+    fhir_bulk) fetch_fhir_bulk ;;
     openfda_events) fetch_openfda_events ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive, edgar_company_facts or openfda_events)" >&2; exit 2 ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive, edgar_company_facts, fhir_bulk or openfda_events)" >&2; exit 2 ;;
   esac
 done
