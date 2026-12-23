@@ -20,8 +20,11 @@ pub struct Pointer {
     pub table: String,
 }
 
-/// Where a table's rows are unpicked from, for a scorer: the landed table and
-/// the column paths. An empty `paths` is the landed table itself.
+/// Where a table's rows are unpicked from, for a scorer: the table, landed or
+/// itself unpicked, and the column paths in it. An empty `paths` is a landed
+/// table itself. The scorer compares `table` as written, so it matches a table
+/// unpicked from an unpicked one only when the proposal gives that parent the
+/// key's name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unpicks {
     pub table: String,
@@ -40,7 +43,7 @@ pub struct NestedTable {
     pub key: Vec<String>,
     #[serde(default)]
     pub points_at: Vec<Pointer>,
-    /// The landed table and column paths the rows are unpicked from.
+    /// The table and column paths the rows are unpicked from.
     #[serde(default)]
     pub unpicks: Option<Unpicks>,
 }

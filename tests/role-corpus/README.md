@@ -26,7 +26,7 @@ It scores every database and every sampled table floor-only and profiled. A tabl
 DOVETAIL_CORPUS=/path/to/corpus GITTABLES_DIR=/path/to/gittables scripts/fetch-role-corpus.sh
 ```
 
-Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `overture_places`, `github_archive`, `openfda_events`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
+Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `overture_places`, `github_archive`, `edgar_company_facts`, `openfda_events`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
 
 The corpus is laid out one Parquet file per table:
 
@@ -56,7 +56,7 @@ GitTables has no answer keys: its tables have no relationships, and tier 3 measu
 
 `nested/` holds answer keys for nested data: files whose rows hide further tables in their structs, maps and lists. Each set is two files:
 
-- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `unpicks` names the landed table a table's rows come from and the column paths they are unpicked from, empty for the landed table itself; the scorer matches proposals by it, never by name. `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list`, `map` or `variant`, with why, and `simplified` lists the columns neatened in place, each with its `action`. `source` says where the data comes from.
+- `<set>.json` is a role answer key in the format above, so the role eval can read it, with more for each table: `from` (the files its rows are drawn from), `path` (where in them the rows sit), `key` (the columns that identify a row) and `points_at` (a column holding another table's one-column key). `unpicks` names the table a table's rows come from, landed or itself unpicked, and the column paths in it they are unpicked from, empty for a landed table itself. The scorer matches proposals by it rather than by the proposed table's name, but compares the named table as written, so a table unpicked from an unpicked one is matched only when dovetail gives that parent the key's name. `kept_nested` lists the nested columns that stay nested, each `kept_as` a `struct`, `list`, `map` or `variant`, with why, and `simplified` lists the columns neatened in place, each with its `action`. `source` says where the data comes from.
 - `<set>.sql` is the reference unpicking in DuckDB SQL: it builds every table of the key, and no other, from paths relative to the set's data directory.
 
 The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcform's brewtrend example loads them: two entities (`formula`, `cask`) with 20 tables under them, among them bridges hidden in dependency lists, per-platform files held as one struct field per platform, and install counts sitting inside a map from name to a list. The tables follow these conventions:
@@ -78,6 +78,14 @@ The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcf
 
 The hour is fixed because newer ones hold less: GitHub's documentation now gives a push its commit list only on Enterprise Server, and an hour of December 2026 held no pushes at all. The key was written from the data and GitHub's documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
 
+`edgar_company_facts` is the SEC's company facts for 50 companies, from the largest listed to shells, drawn by their rank in its size-ordered list: every figure each has tagged in its filings, about 810,000 in all. Each company is one object, `facts`, a map from taxonomy to a map from tag to a label, a description and a map from unit to a list of figures, so it tests maps inside maps, whose names are data. The fetch joins the published files as lines of one file, since a file alone holds one row. It unpicks into three tables: `company`, `company_concept` (each concept a company reports) and `company_fact` (each figure, as each filing stated it). Nothing stays nested. It adds these conventions:
+
+- A level of a map that holds nothing but the next level (the taxonomy, the unit) becomes a key column of the table below it, not a table.
+- Plain fields that repeat across rows (a filing's number, form and date; a concept's label) stay where the source puts them. Drawing `filing` and `concept` tables from them would be a further step beyond unpicking.
+- A table found inside another unpicked table names that table in `unpicks`, with the path inside it: `company_fact` comes from the `units` of `company_concept`. The scorer cannot yet match such a table under any other parent name, so this set should not be scored until it can.
+
+The SEC adds facts daily, so the counts move between fetches. The key was written from the data and the SEC's API documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
+
 `openfda_events` is one download file of openFDA's drug adverse event reports: the first part of 2024's first quarter, whole, 12,000 of that quarter's 336,668 reports. The reports sit inside an envelope, and each drug carries lists of codes that look like tables but are not, so it tests unwrapping and holding back together. It unpicks into four tables: `report`, and its reactions, drugs and duplicates. It adds these conventions:
 
 - An annotation the publisher adds (`openfda`, 18 lists of label codes and names on a drug) stays one struct, long lists and all: its lists describe the labels a drug's name matched, not the row, and point at no table.
@@ -90,6 +98,7 @@ Each openFDA file is one JSON document, and this one is 143 MB, over DuckDB's de
 
 ```bash
 DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend overture_places github_archive openfda_events
+DOVETAIL_CORPUS=/path/to/corpus SEC_USER_AGENT='<name> <contact address>' scripts/fetch-role-corpus.sh edgar_company_facts
 DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --no-default-features --test nested_corpus -- --nocapture
 ```
 
@@ -103,4 +112,4 @@ DOVETAIL_CORPUS=/path/to/corpus DOVETAIL_UPDATE_RESULTS=1 cargo test -p dovetail
 
 ## Licences
 
-None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. Overture Maps' places are published under CDLA Permissive 2.0 and Apache 2.0, with some sources under CC0 1.0 (Overture Maps Foundation, overturemaps.org). GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights. openFDA's data is public domain, dedicated under CC0 1.0 (data provided by the U.S. Food and Drug Administration, open.fda.gov).
+None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. Overture Maps' places are published under CDLA Permissive 2.0 and Apache 2.0, with some sources under CC0 1.0 (Overture Maps Foundation, overturemaps.org). GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights. The SEC's website policy calls its information public, to be copied or further distributed without permission, and asks to be cited as the source. openFDA's data is public domain, dedicated under CC0 1.0 (data provided by the U.S. Food and Drug Administration, open.fda.gov).
