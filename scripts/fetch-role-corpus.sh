@@ -4,7 +4,7 @@
 # as published for a nested set (a region's rows, for overture_places). The
 # data is not committed; its answer keys are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [openfda_events]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [openfda_events]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -30,6 +30,10 @@
 #                                OVERTURE_RELEASE; about 8 MB. Overture keeps
 #                                only its newest releases, so each fetch
 #                                replaces the last.
+#   github_archive/2025-06-08-3.json.gz
+#                                one hour of GitHub's public events from GH
+#                                Archive, as published (50 MB, about 360 MB
+#                                unpacked)
 #   openfda_events/drug-event.json
 #                                openFDA's drug adverse event reports, the
 #                                first download file of OPENFDA_QUARTER whole:
@@ -37,9 +41,9 @@
 #                                unpacked). openFDA exports every quarter
 #                                again when it updates, so counts can move.
 #
-# A database already fetched is skipped; delete its directory to fetch it
-# again. The GitTables sample is drawn again on every run, and replaces the
-# last one.
+# A database, or the GitHub hour, already fetched is skipped; delete its
+# directory to fetch it again. The GitTables sample is drawn again on every
+# run, and replaces the last one.
 #
 # Tables are copied with mysql_query rather than through the attached
 # catalogue, which confuses same-named tables across the server's databases.
@@ -168,6 +172,19 @@ fetch_overture_places() {
   echo "overture_places: fetched release $release"
 }
 
+# A quiet Sunday hour, whole. Later hours can lack commit lists, or pushes
+# altogether, which the answer key needs.
+GITHUB_ARCHIVE_HOUR=2025-06-08-3
+
+fetch_github_archive() {
+  local out=$DOVETAIL_CORPUS/github_archive file=$GITHUB_ARCHIVE_HOUR.json.gz
+  if [[ -f $out/$file ]]; then echo "skip github_archive/$file"; return; fi
+  mkdir -p "$out"
+  curl -fsSL -o "$out/$file.part" "https://data.gharchive.org/$file"
+  mv "$out/$file.part" "$out/$file"
+  echo "github_archive: fetched $file"
+}
+
 OPENFDA_QUARTER=2024q1
 
 fetch_openfda_events() {
@@ -196,7 +213,8 @@ for tier in "${tiers[@]}"; do
     gittables) fetch_gittables ;;
     brewtrend) fetch_brewtrend ;;
     overture_places) fetch_overture_places ;;
+    github_archive) fetch_github_archive ;;
     openfda_events) fetch_openfda_events ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places or openfda_events)" >&2; exit 2 ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive or openfda_events)" >&2; exit 2 ;;
   esac
 done
