@@ -1,0 +1,96 @@
+{
+  "name": "github_archive",
+  "source": "GH Archive (gharchive.org), one hour of GitHub's public events, whole: 2025-06-08, 03:00 to 03:59 UTC, 130,887 events of 15 types, as newline-delimited JSON recorded from GitHub's Events API. GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights, so they are fetched and never redistributed. Fetched by scripts/fetch-role-corpus.sh github_archive. Built by github_archive.sql. Drafted from the data and GitHub's documentation of its event types; awaiting its author's review.",
+  "tables": {
+    "event": {
+      "role": "event",
+      "why": "One row per thing done on GitHub, at its own time, keyed by id. The 15 types share one stream and one set of outer columns.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*]",
+      "unpicks": { "table": "event" },
+      "key": ["id"]
+    },
+    "event_commit": {
+      "role": "entity",
+      "why": "A commit in a push, with its own hash, message and author; a list of structs, so a table. A hash appears once in an event, though another push can carry the same commit. Filled only for pushes; the publisher lists at most 20 commits a push.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.commits[*]",
+      "unpicks": { "table": "event", "paths": ["payload.commits"] },
+      "key": ["event_id", "sha"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_label": {
+      "role": "bridge",
+      "why": "Event to a label on its issue or pull request; the label has no table of its own, so its name and colour ride on the row. The two lists hold the same thing and an event has only one of them, so they are one bridge with the subject as a column.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.{issue,pull_request}.labels[*]",
+      "unpicks": { "table": "event", "paths": ["payload.issue.labels", "payload.pull_request.labels"] },
+      "key": ["event_id", "label_id"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_assignee": {
+      "role": "bridge",
+      "why": "Event to a user its issue or pull request is assigned to, one bridge for the two lists as event_label is. Users have no table of their own.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.{issue,pull_request}.assignees[*]",
+      "unpicks": { "table": "event", "paths": ["payload.issue.assignees", "payload.pull_request.assignees"] },
+      "key": ["event_id", "user_id"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_requested_reviewer": {
+      "role": "bridge",
+      "why": "Event to a user asked to review its pull request; a different relationship from being assigned, on pull requests only, so a second bridge to users.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.pull_request.requested_reviewers[*]",
+      "unpicks": { "table": "event", "paths": ["payload.pull_request.requested_reviewers"] },
+      "key": ["event_id", "user_id"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_requested_team": {
+      "role": "bridge",
+      "why": "Event to a team asked to review its pull request; apart from the reviewers, since a team is not a user and one column points at one kind of thing.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.pull_request.requested_teams[*]",
+      "unpicks": { "table": "event", "paths": ["payload.pull_request.requested_teams"] },
+      "key": ["event_id", "team_id"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_release_asset": {
+      "role": "entity",
+      "why": "A file attached to a release, with its own id, size and download address; a list of structs with identity. Two events can carry the same release, so the event is part of the key.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.release.assets[*]",
+      "unpicks": { "table": "event", "paths": ["payload.release.assets"] },
+      "key": ["event_id", "asset_id"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_release_mention": {
+      "role": "bridge",
+      "why": "Event to a user its release's notes mention. A mention is shaped unlike the other users in a payload and has no numeric id, so the login is the key.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.release.mentions[*]",
+      "unpicks": { "table": "event", "paths": ["payload.release.mentions"] },
+      "key": ["event_id", "login"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    },
+    "event_page": {
+      "role": "entity",
+      "why": "A wiki page an event created or edited, with its title, action and version. One event lists a page twice, so the list's place is the key.",
+      "from": ["2025-06-08-3.json.gz"],
+      "path": "[*].payload.pages[*]",
+      "unpicks": { "table": "event", "paths": ["payload.pages"] },
+      "key": ["event_id", "position"],
+      "points_at": [{ "column": "event_id", "table": "event" }]
+    }
+  },
+  "folds": [],
+  "combinations": [],
+  "kept_nested": [
+    { "table": "event", "column": "payload", "kept_as": "variant", "why": "Its fields are set by the event's type: one struct would be mostly empty, and the publisher keeps it whole for the same reason. Its child lists are copied out to their tables. What stays inside includes single objects (issue, release) and lists of short, plain values with no identity (topics, an app's events)." },
+    { "table": "event", "column": "actor", "kept_as": "struct", "why": "Who acted, as GitHub showed them at that moment: a named group. It has an id, but a table of users would need a rule for which version to keep." },
+    { "table": "event", "column": "repo", "kept_as": "struct", "why": "Where it happened: a named group. Some repositories carry two names within the hour, so a table keyed by id would have to drop one." },
+    { "table": "event", "column": "org", "kept_as": "struct", "why": "The organisation the actor acted through, on about a fifth of events: a named group, kept as actor is." },
+    { "table": "event_commit", "column": "author", "kept_as": "struct", "why": "A named group: the commit's git author." },
+    { "table": "event_release_asset", "column": "uploader", "kept_as": "struct", "why": "The user who uploaded the file: a named group, kept as event's actor is." }
+  ]
+}

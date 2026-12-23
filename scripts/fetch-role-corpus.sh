@@ -4,7 +4,7 @@
 # as published for a nested set. The data is not committed; its answer keys
 # are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [github_archive]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -24,6 +24,10 @@
 #                                the files arcform's brewtrend example loads.
 #                                Homebrew publishes only the current day's, so
 #                                each fetch replaces the last.
+#   github_archive/2025-06-08-3.json.gz
+#                                one hour of GitHub's public events from GH
+#                                Archive, as published (50 MB, about 360 MB
+#                                unpacked)
 #
 # A database already fetched is skipped; delete its directory to fetch it
 # again. The GitTables sample is drawn again on every run, and replaces the
@@ -128,6 +132,18 @@ fetch_brewtrend() {
   echo "brewtrend: fetched $(date -u +%Y-%m-%d)"
 }
 
+# A quiet Sunday hour, whole. Later hours can lack commit lists, or pushes
+# altogether, which the answer key needs.
+GITHUB_ARCHIVE_HOUR=2025-06-08-3
+
+fetch_github_archive() {
+  local out=$DOVETAIL_CORPUS/github_archive file=$GITHUB_ARCHIVE_HOUR.json.gz
+  mkdir -p "$out"
+  curl -fsSL -o "$out/$file.part" "https://data.gharchive.org/$file"
+  mv "$out/$file.part" "$out/$file"
+  echo "github_archive: fetched $file"
+}
+
 tiers=("$@")
 [[ ${#tiers[@]} -gt 0 ]] || tiers=(ctu gittables)
 for tier in "${tiers[@]}"; do
@@ -135,6 +151,7 @@ for tier in "${tiers[@]}"; do
     ctu) fetch_ctu ;;
     gittables) fetch_gittables ;;
     brewtrend) fetch_brewtrend ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables or brewtrend)" >&2; exit 2 ;;
+    github_archive) fetch_github_archive ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend or github_archive)" >&2; exit 2 ;;
   esac
 done
