@@ -5,7 +5,7 @@
 # into one, for edgar_company_facts). The data is not committed; its answer keys
 # are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [edgar_company_facts] [fhir_bulk]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [edgar_company_facts] [fhir_bulk] [openfda_events]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -49,6 +49,12 @@
 #                                synthetic patient records, one file per
 #                                resource type, pinned to one commit (under
 #                                1 MB to fetch, about 9 MB unpacked)
+#   openfda_events/drug-event.json
+#                                openFDA's drug adverse event reports, the
+#                                first download file of OPENFDA_QUARTER whole:
+#                                12,000 reports (20 MB, about 143 MB
+#                                unpacked). openFDA exports every quarter
+#                                again when it updates, so counts can move.
 #
 # A database, or the GitHub hour, already fetched is skipped; delete its
 # directory to fetch it again. The GitTables sample is drawn again on every
@@ -236,6 +242,26 @@ fetch_fhir_bulk() {
   echo "fhir_bulk: $(find "$out" -name '*.000.ndjson' | wc -l | tr -d ' ') resource files"
 }
 
+OPENFDA_QUARTER=2024q1
+
+fetch_openfda_events() {
+  local out=$DOVETAIL_CORPUS/openfda_events index url
+  # A quarter's number of parts, which each file's name holds, can change with
+  # an export, so the name comes from openFDA's index.
+  index=$(curl -fsSL https://api.fda.gov/download.json)
+  url=$(grep -oE "https://[^\"]*/drug/event/$OPENFDA_QUARTER/drug-event-0001-of-[0-9]+\.json\.zip" <<<"$index") || true
+  if [[ -z $url ]]; then
+    echo "openfda_events: openFDA's index lists no first file for $OPENFDA_QUARTER" >&2
+    exit 1
+  fi
+  mkdir -p "$out"
+  curl -fsSL -o "$out/drug-event.zip.part" "$url"
+  unzip -p "$out/drug-event.zip.part" >"$out/drug-event.json.part"
+  mv "$out/drug-event.json.part" "$out/drug-event.json"
+  rm "$out/drug-event.zip.part"
+  echo "openfda_events: fetched ${url##*/event/}"
+}
+
 tiers=("$@")
 [[ ${#tiers[@]} -gt 0 ]] || tiers=(ctu gittables)
 for tier in "${tiers[@]}"; do
@@ -247,6 +273,7 @@ for tier in "${tiers[@]}"; do
     github_archive) fetch_github_archive ;;
     edgar_company_facts) fetch_edgar_company_facts ;;
     fhir_bulk) fetch_fhir_bulk ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive, edgar_company_facts or fhir_bulk)" >&2; exit 2 ;;
+    openfda_events) fetch_openfda_events ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive, edgar_company_facts, fhir_bulk or openfda_events)" >&2; exit 2 ;;
   esac
 done

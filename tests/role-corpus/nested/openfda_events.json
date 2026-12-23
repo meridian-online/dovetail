@@ -1,0 +1,54 @@
+{
+  "name": "openfda_events",
+  "source": "openFDA's drug adverse event reports (FDA's Adverse Event Reporting System), one download file: the first part of 2024's first quarter, 12,000 reports of the 336,668 in that quarter, taken whole; fetched by scripts/fetch-role-corpus.sh openfda_events. Data provided by the U.S. Food and Drug Administration (https://open.fda.gov), public domain and dedicated under CC0 1.0 (https://open.fda.gov/license/). Reports are unvalidated, and one is no evidence that a drug caused a reaction. Built by openfda_events.sql. Awaiting its author's review: tune no weight against it.",
+  "tables": {
+    "report": {
+      "role": "event",
+      "why": "One safety report, received on a date, keyed by its report id; openFDA publishes only a report's latest version, so the id alone is the key. The file is an envelope whose results list holds the reports.",
+      "from": ["drug-event.json"],
+      "path": "results[*]",
+      "unpicks": { "table": "report" },
+      "key": ["safetyreportid"]
+    },
+    "report_reaction": {
+      "role": "event",
+      "why": "A reaction the patient had, as a MedDRA term with its outcome: a line of the report, whose date sits on its parent. A report can name one term twice, so the list's place is the key.",
+      "from": ["drug-event.json"],
+      "path": "results[*].patient.reaction[*]",
+      "unpicks": { "table": "report", "paths": ["patient.reaction"] },
+      "key": ["safetyreportid", "position"],
+      "points_at": [{ "column": "safetyreportid", "table": "report" }]
+    },
+    "report_drug": {
+      "role": "event",
+      "why": "A drug the patient took, with its suspected part in the event, dose, route, dates and indication: a line of the report. A report can list one drug several times, sometimes alike in every field, so the list's place is the key. It points at no reaction: openFDA says no drug in a report is connected to any one reaction.",
+      "from": ["drug-event.json"],
+      "path": "results[*].patient.drug[*]",
+      "unpicks": { "table": "report", "paths": ["patient.drug"] },
+      "key": ["safetyreportid", "position"],
+      "points_at": [{ "column": "safetyreportid", "table": "report" }]
+    },
+    "report_duplicate": {
+      "role": "bridge",
+      "why": "Report to the same case as another organisation numbered it: a source and its case number, neither with a table of its own. The source is an object when there is one and a list when there are several, so both shapes give rows; a report can repeat an entry, so the list's place is the key.",
+      "from": ["drug-event.json"],
+      "path": "results[*].reportduplicate, an object or a list of them",
+      "unpicks": { "table": "report", "paths": ["reportduplicate"] },
+      "key": ["safetyreportid", "position"],
+      "points_at": [{ "column": "safetyreportid", "table": "report" }]
+    }
+  },
+  "folds": [],
+  "combinations": [],
+  "kept_nested": [
+    { "table": "report", "column": "meta", "kept_as": "struct", "why": "The file's one-row header (disclaimer, terms, licence, last update, paging), folded into every report it covers." },
+    { "table": "report", "column": "primarysource", "kept_as": "struct", "why": "A named group: the reporter's country and qualification, and the literature reference." },
+    { "table": "report", "column": "sender", "kept_as": "struct", "why": "A named group: the sending organisation and its type, the same on every report." },
+    { "table": "report", "column": "receiver", "kept_as": "struct", "why": "A named group: the receiving organisation and its type, the same on every report." },
+    { "table": "report", "column": "patient", "kept_as": "struct", "why": "A named group: the one patient's age, sex, weight and case summary, with no identity of their own; the reaction and drug lists left for their tables." },
+    { "table": "report_drug", "column": "openfda", "kept_as": "struct", "why": "A named group openFDA adds to a drug it can match by name: 18 lists of label codes and names (NDCs, RxNorm and UNII codes, brand names, drug classes). They look like tables, some hundreds long, but each is plain values pointing at no table here, and they describe every label the name matched rather than the drug this patient took." }
+  ],
+  "simplified": [
+    { "table": "report_drug", "column": "activesubstance", "action": "unwrap_struct" }
+  ]
+}
