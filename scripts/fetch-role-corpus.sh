@@ -4,7 +4,7 @@
 # as published for a nested set (a region's rows, for overture_places). The
 # data is not committed; its answer keys are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [fhir_bulk]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [overture_places] [github_archive] [fhir_bulk]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -30,15 +30,19 @@
 #                                OVERTURE_RELEASE; about 8 MB. Overture keeps
 #                                only its newest releases, so each fetch
 #                                replaces the last.
+#   github_archive/2025-06-08-3.json.gz
+#                                one hour of GitHub's public events from GH
+#                                Archive, as published (50 MB, about 360 MB
+#                                unpacked)
 #   fhir_bulk/<Resource>.000.ndjson
 #                                SMART on FHIR's smallest sample bulk export:
 #                                synthetic patient records, one file per
 #                                resource type, pinned to one commit (under
 #                                1 MB to fetch, about 9 MB unpacked)
 #
-# A database already fetched is skipped; delete its directory to fetch it
-# again. The GitTables sample is drawn again on every run, and replaces the
-# last one.
+# A database, or the GitHub hour, already fetched is skipped; delete its
+# directory to fetch it again. The GitTables sample is drawn again on every
+# run, and replaces the last one.
 #
 # Tables are copied with mysql_query rather than through the attached
 # catalogue, which confuses same-named tables across the server's databases.
@@ -167,6 +171,19 @@ fetch_overture_places() {
   echo "overture_places: fetched release $release"
 }
 
+# A quiet Sunday hour, whole. Later hours can lack commit lists, or pushes
+# altogether, which the answer key needs.
+GITHUB_ARCHIVE_HOUR=2025-06-08-3
+
+fetch_github_archive() {
+  local out=$DOVETAIL_CORPUS/github_archive file=$GITHUB_ARCHIVE_HOUR.json.gz
+  if [[ -f $out/$file ]]; then echo "skip github_archive/$file"; return; fi
+  mkdir -p "$out"
+  curl -fsSL -o "$out/$file.part" "https://data.gharchive.org/$file"
+  mv "$out/$file.part" "$out/$file"
+  echo "github_archive: fetched $file"
+}
+
 # The head of the repository's 10-patients branch, whole: nothing is sampled
 # from it.
 FHIR_BULK_COMMIT=54fa822575407ffc3255bc1d510749a28c29eb38
@@ -191,7 +208,8 @@ for tier in "${tiers[@]}"; do
     gittables) fetch_gittables ;;
     brewtrend) fetch_brewtrend ;;
     overture_places) fetch_overture_places ;;
+    github_archive) fetch_github_archive ;;
     fhir_bulk) fetch_fhir_bulk ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places or fhir_bulk)" >&2; exit 2 ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend, overture_places, github_archive or fhir_bulk)" >&2; exit 2 ;;
   esac
 done
