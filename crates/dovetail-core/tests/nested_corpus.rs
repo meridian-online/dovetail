@@ -70,7 +70,9 @@ fn nested_keys_are_consistent() {
 #[test]
 fn nested_keys_hold_on_the_data() {
     let Some(corpus) = std::env::var_os("DOVETAIL_CORPUS").map(PathBuf::from) else {
-        eprintln!("skipping: DOVETAIL_CORPUS is not set; fetch with scripts/fetch-role-corpus.sh <set>");
+        eprintln!(
+            "skipping: DOVETAIL_CORPUS is not set; fetch with scripts/fetch-role-corpus.sh <set>"
+        );
         return;
     };
     let mut problems = Vec::new();
