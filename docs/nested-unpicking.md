@@ -268,6 +268,7 @@ Each decision, with its reason.
 
 - **Precision counts twice.** `tables_f` is an F-beta with beta squared `1 / TABLE_PRECISION_WEIGHT`, so a spurious table costs more than a missed one.
 - **A pointer is right only when the model accepted it.** An explorer gets a join only from an accepted edge, so reaching the right table is not enough.
+- **A table is matched by what it unpicks, not by its name.** Where the key unpicks a table from another unpicked table, or points at one, the scorer reads that as the proposal matched to it, whatever dovetail called it. When nothing matched the parent, the table inside it is missed. Kept and neatened columns are still found by the key's table name.
 - **A kept column is over-split only by a table the key does not expect.** A key may keep a struct (`bottle`) and expect a table from a path beneath it (`bottle.stable.files`).
 - **Weights are not tuned against brewtrend.** One set is too few: tuning to it would pass Homebrew and fail on other shapes. Its baseline is recorded, not optimised.
 
