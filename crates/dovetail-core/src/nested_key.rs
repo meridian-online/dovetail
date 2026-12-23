@@ -23,7 +23,8 @@ pub struct Pointer {
 /// Where a table's rows are unpicked from, for a scorer: the table, landed or
 /// itself unpicked, and the column paths in it. An empty `paths` is a landed
 /// table itself. The scorer reads an unpicked `table` as the proposal matched
-/// to it, whatever name that has.
+/// to it, whatever name that has, except that a table unpicked under its own
+/// name (an envelope) is the landed one when nothing matched it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Unpicks {
     pub table: String,
