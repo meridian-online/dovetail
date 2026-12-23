@@ -4,7 +4,7 @@
 # as published for a nested set. The data is not committed; its answer keys
 # are, under tests/role-corpus/.
 #
-#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend]
+#   DOVETAIL_CORPUS=DIR [GITTABLES_DIR=DIR] scripts/fetch-role-corpus.sh [ctu] [gittables] [brewtrend] [openfda_events]
 #
 # With no arguments it fetches the two tiers; a nested set is fetched only when
 # named. Writes, under DOVETAIL_CORPUS:
@@ -24,6 +24,12 @@
 #                                the files arcform's brewtrend example loads.
 #                                Homebrew publishes only the current day's, so
 #                                each fetch replaces the last.
+#   openfda_events/drug-event.json
+#                                openFDA's drug adverse event reports, the
+#                                first download file of OPENFDA_QUARTER whole:
+#                                12,000 reports (20 MB, about 143 MB
+#                                unpacked). openFDA exports every quarter
+#                                again when it updates, so counts can move.
 #
 # A database already fetched is skipped; delete its directory to fetch it
 # again. The GitTables sample is drawn again on every run, and replaces the
@@ -128,6 +134,26 @@ fetch_brewtrend() {
   echo "brewtrend: fetched $(date -u +%Y-%m-%d)"
 }
 
+OPENFDA_QUARTER=2024q1
+
+fetch_openfda_events() {
+  local out=$DOVETAIL_CORPUS/openfda_events url
+  # A quarter's number of parts, which each file's name holds, can change with
+  # an export, so the name comes from openFDA's index.
+  url=$(curl -fsSL https://api.fda.gov/download.json |
+    grep -oE "https://[^\"]*/drug/event/$OPENFDA_QUARTER/drug-event-0001-of-[0-9]+\.json\.zip") || true
+  if [[ -z $url ]]; then
+    echo "openfda_events: openFDA's index lists no first file for $OPENFDA_QUARTER" >&2
+    exit 1
+  fi
+  mkdir -p "$out"
+  curl -fsSL -o "$out/drug-event.zip.part" "$url"
+  unzip -p "$out/drug-event.zip.part" >"$out/drug-event.json.part"
+  mv "$out/drug-event.json.part" "$out/drug-event.json"
+  rm "$out/drug-event.zip.part"
+  echo "openfda_events: fetched ${url##*/event/}"
+}
+
 tiers=("$@")
 [[ ${#tiers[@]} -gt 0 ]] || tiers=(ctu gittables)
 for tier in "${tiers[@]}"; do
@@ -135,6 +161,7 @@ for tier in "${tiers[@]}"; do
     ctu) fetch_ctu ;;
     gittables) fetch_gittables ;;
     brewtrend) fetch_brewtrend ;;
-    *) echo "unknown tier: $tier (expected ctu, gittables or brewtrend)" >&2; exit 2 ;;
+    openfda_events) fetch_openfda_events ;;
+    *) echo "unknown tier: $tier (expected ctu, gittables, brewtrend or openfda_events)" >&2; exit 2 ;;
   esac
 done
