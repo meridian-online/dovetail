@@ -29,15 +29,22 @@
 //!    read as `JSON` and cast to `VARIANT`, so each row keeps its own keys.
 //!    Several mostly NULL struct columns that such a column predicts are
 //!    tagged with it and landed as they are.
+//! 5. **Records by key.** A struct column not read as a union, whose fields
+//!    are records sharing most of their own field names but not one
+//!    type (a catalogue's overrides by platform), is a map DuckDB could not
+//!    infer: it is read as `MAP(VARCHAR, JSON)`, so its names are data and
+//!    each record keeps its own keys. It is taken out of any tagged union.
+//!    The one read past the probed rows checks that every value in the file
+//!    reads as such a map; if not, the struct lands as inferred.
 //!
 //! The probe reads at most [`PROBE_ROWS`] rows, with `sample_size` pinned to
-//! the same number, and every decision is made on those rows. The emitted load
+//! the same number, and every other decision is made on those rows. The emitted load
 //! infers over the whole file (`sample_size = -1`) wherever its reader infers,
 //! so a key first seen after the probed rows still lands; the descriptor lists
 //! the probe's columns, and the header and the report say the table may hold
-//! more, and that a column's type may differ. The VARIANT read pins only the
-//! union column, as `JSON`, in a second read of the file joined by position,
-//! so its other columns infer over the whole file too; that load sets
+//! more, and that a column's type may differ. The VARIANT and map reads pin
+//! only their own columns, in a second read of the file joined by position,
+//! so the other columns infer over the whole file too; that load sets
 //! `preserve_insertion_order = true` first, and its header says so. A probe that cannot
 //! read every row it reads tries again with `ignore_errors = true`, drops the
 //! all-NULL rows that leaves, and says so; the load never ignores errors. The
@@ -49,6 +56,7 @@ use std::path::Path;
 
 use duckdb::Connection;
 
+use crate::nested_evidence::VALUE_NAMES_MIN_FIELDS;
 use crate::nested_type::{parse_type, path_sql, path_text, NestedType};
 use crate::relate::quote;
 use crate::unpick_run::ENVELOPE_MIN_RATIO;
@@ -72,6 +80,12 @@ pub const SPARSE_NULL_SHARE: f64 = 0.8;
 /// also take fewer than half as many values as the probe has rows. A NULL
 /// discriminator is not a kind.
 pub const UNION_MAX_KINDS: usize = 64;
+/// The share of a struct's records' field names that must be common to at
+/// least half of the records for its own field names to be read as map keys.
+pub const KEYED_MIN_SHARED: f64 = 0.8;
+/// The type such a struct is read as. The values stay `JSON` so that a key or
+/// a shape first seen after the probed rows still lands.
+const KEYED_TYPE: &str = "MAP(VARCHAR, JSON)";
 /// How many non-NULL values of each landed scalar column the probe keeps for
 /// survey to type, as many as the detector types a column from.
 pub const TYPING_SAMPLE_VALUES: usize = 50;
@@ -108,6 +122,9 @@ pub enum LandingStep {
         columns: Vec<String>,
         discriminator: String,
     },
+    /// `column` is a struct of like records under names that are data, read as
+    /// a map from name to record.
+    KeyedRecords { column: String, keys: usize },
     /// A GeoJSON `FeatureCollection`: one row per feature, its geometry as
     /// DuckDB's core `GEOMETRY`.
     GeoJsonFeatures,
@@ -149,6 +166,10 @@ impl fmt::Display for LandingStep {
                 f,
                 "tagged union: {} hold one kind each, told apart by {discriminator}; landed as they are",
                 columns.join(", ")
+            ),
+            LandingStep::KeyedRecords { column, keys } => write!(
+                f,
+                "records by key: the {keys} fields of {column} are records of one kind whose types differ, so {column} is read as {KEYED_TYPE}, one entry per field"
             ),
             LandingStep::GeoJsonFeatures => {
                 write!(f, "geojson: one row per feature, geometry as GEOMETRY")
@@ -197,6 +218,14 @@ fn notes(steps: &[LandingStep], skipped: bool) -> Vec<String> {
     {
         out.push(
             "the file is read twice, once inferring every column and once taking the union columns as JSON, and each payload is joined to its row by position, with preserve_insertion_order set so both reads keep the file's order".to_string(),
+        );
+    }
+    if steps
+        .iter()
+        .any(|s| matches!(s, LandingStep::KeyedRecords { .. }))
+    {
+        out.push(
+            "the columns of records by key are taken as maps from a second read of the file and joined to their rows by position, with preserve_insertion_order set so both reads keep the file's order".to_string(),
         );
     }
     if skipped {
@@ -319,7 +348,31 @@ fn land_as(
     // 4. Discriminated unions, on a read that was not unwrapped.
     let mut unions = Vec::new();
     if plan.read.kind.is_json() && plan.unwrap.is_none() {
-        let (variants, tagged) = probe.unions(&columns)?;
+        let (mut variants, mut tagged) = probe.unions(&columns)?;
+        // 5. Records by key, among the structs not read as unions. A column
+        // read as a map is no longer one of several tagged structs.
+        let keyed: Vec<(String, usize)> = columns
+            .iter()
+            .filter(|(name, _)| !variants.iter().any(|(v, _)| v == name))
+            .filter_map(|(name, ty)| Some((name.clone(), keyed_records(ty)?)))
+            .filter(|(name, _)| probe.reads_as_map(&plan, name))
+            .collect();
+        if !keyed.is_empty() {
+            let mut typed = plan.clone();
+            typed.keyed = keyed.iter().map(|(c, _)| c.clone()).collect();
+            // If the map does not read the probe's rows, the struct lands as
+            // it is.
+            if let Ok(again) = probe.describe(&typed) {
+                plan = typed;
+                columns = again;
+                (variants, tagged) = probe.unions(&columns)?;
+                unions.extend(
+                    keyed
+                        .into_iter()
+                        .map(|(column, keys)| LandingStep::KeyedRecords { column, keys }),
+                );
+            }
+        }
         if !variants.is_empty() {
             let mut typed = plan.clone();
             typed.variants = variants.iter().map(|(c, _)| c.clone()).collect();
@@ -489,6 +542,8 @@ struct Plan {
     unwrap: Option<Unwrap>,
     /// Columns read as JSON and cast to VARIANT.
     variants: Vec<String>,
+    /// Columns read as [`KEYED_TYPE`].
+    keyed: Vec<String>,
 }
 
 impl Plan {
@@ -503,6 +558,7 @@ impl Plan {
             },
             unwrap: None,
             variants: Vec::new(),
+            keyed: Vec::new(),
         }
     }
 
@@ -522,24 +578,35 @@ impl Plan {
                 "SELECT unnest(\"row\"), {name}\nFROM (SELECT unnest({list}) AS \"row\", {header} AS {name} FROM {call})"
             );
         }
-        if self.variants.is_empty() {
+        if self.variants.is_empty() && self.keyed.is_empty() {
             return format!("SELECT *\nFROM {call}");
         }
         // Every other column is inferred over the whole file as usual; the
         // union columns come from a second read of the same file that takes
-        // them as JSON, so each row keeps its own keys. Two reads of one file
-        // line up row for row in a positional join.
+        // them as JSON, and the records by key as maps, so each row keeps its
+        // own keys. Two reads of one file line up row for row in a positional
+        // join.
         let mut as_json = self.read.clone();
         as_json.columns = Some(
             self.variants
                 .iter()
                 .map(|c| (c.clone(), "JSON".to_string()))
+                .chain(
+                    self.keyed
+                        .iter()
+                        .map(|c| (c.clone(), KEYED_TYPE.to_string())),
+                )
                 .collect(),
         );
         let casts: Vec<String> = self
             .variants
             .iter()
             .map(|c| format!("CAST(\"as_json\".{} AS VARIANT) AS {}", quote(c), quote(c)))
+            .chain(
+                self.keyed
+                    .iter()
+                    .map(|c| format!("\"as_json\".{} AS {}", quote(c), quote(c))),
+            )
             .collect();
         format!(
             "SELECT \"landed\".* REPLACE ({})\nFROM {call} AS \"landed\"\nPOSITIONAL JOIN {} AS \"as_json\"",
@@ -662,6 +729,21 @@ impl Probe {
 
     fn count(&self, sql: &str) -> Result<i64, duckdb::Error> {
         self.conn.query_row(sql, [], |r| r.get(0))
+    }
+
+    /// Whether every value of `column` in the whole file reads as
+    /// [`KEYED_TYPE`]. One that does not (an array, text) would stop
+    /// the load, which inferring the column would not.
+    fn reads_as_map(&self, plan: &Plan, column: &str) -> bool {
+        let mut read = plan.read.clone();
+        read.columns = Some(vec![(column.to_string(), KEYED_TYPE.to_string())]);
+        self.conn
+            .execute_batch(&format!(
+                "SELECT sum(cardinality({})) FROM {};",
+                quote(column),
+                read.call(Mode::Load)
+            ))
+            .is_ok()
     }
 
     /// Whether a `.json` file is one GeoJSON `FeatureCollection`.
@@ -1079,6 +1161,40 @@ fn header_fields(
     out
 }
 
+/// How many fields a struct has when they are records of one kind under names
+/// that are data: at least [`VALUE_NAMES_MIN_FIELDS`] fields, all structs (or
+/// all-NULL), whose own field names are shared ([`KEYED_MIN_SHARED`]). `None`
+/// for any other type, and for fields of exactly one type, which unpicking
+/// already reads as rows.
+fn keyed_records(ty: &NestedType) -> Option<usize> {
+    let NestedType::Struct(fields) = ty else {
+        return None;
+    };
+    if fields.iter().all(|(_, t)| *t == fields[0].1) {
+        return None;
+    }
+    let mut records = 0usize;
+    let mut seen: std::collections::BTreeMap<String, usize> = Default::default();
+    for (_, field) in fields {
+        match field {
+            NestedType::Struct(inner) => {
+                records += 1;
+                for (name, _) in inner {
+                    *seen.entry(name.to_lowercase()).or_default() += 1;
+                }
+            }
+            NestedType::Scalar(t) if t == "\"NULL\"" => {}
+            _ => return None,
+        }
+    }
+    if records < VALUE_NAMES_MIN_FIELDS {
+        return None;
+    }
+    let all: usize = seen.values().sum();
+    let shared: usize = seen.values().filter(|n| **n * 2 >= records).sum();
+    (shared as f64 >= KEYED_MIN_SHARED * all as f64).then_some(fields.len())
+}
+
 /// The most fields any struct in `ty` has.
 fn widest_struct(ty: &NestedType) -> usize {
     match ty {
@@ -1125,7 +1241,7 @@ fn render_sql(
         sql.push_str(&format!("-- note: {note}\n"));
     }
     sql.push('\n');
-    if !plan.variants.is_empty() {
+    if !plan.variants.is_empty() || !plan.keyed.is_empty() {
         sql.push_str("SET preserve_insertion_order = true;\n");
     }
     sql.push_str(&format!(
@@ -1154,6 +1270,33 @@ mod tests {
             3
         );
         assert_eq!(widest_struct(&ty("MAP(VARCHAR, STRUCT(a INTEGER))")), 1);
+    }
+
+    #[test]
+    fn like_records_under_differing_types_are_keyed() {
+        // The same records, one with a field of another type and one sparse.
+        let platforms =
+            "STRUCT(tahoe STRUCT(url VARCHAR, sha VARCHAR, files MAP(VARCHAR, JSON)[]), \
+             sonoma STRUCT(url VARCHAR, sha VARCHAR, files STRUCT(app VARCHAR)[]), \
+             linux STRUCT(url VARCHAR), bsd \"NULL\")";
+        assert_eq!(keyed_records(&ty(platforms)), Some(4));
+        // One type throughout is unpicking's to read.
+        assert_eq!(
+            keyed_records(&ty(
+                "STRUCT(a STRUCT(x INTEGER), b STRUCT(x INTEGER), c STRUCT(x INTEGER))"
+            )),
+            None
+        );
+        // Named attributes: records of different kinds, a scalar beside them,
+        // or too few to tell.
+        for other in [
+            "STRUCT(code STRUCT(text VARCHAR), subject STRUCT(ref VARCHAR), period STRUCT(s DATE, e DATE))",
+            "STRUCT(a STRUCT(x INTEGER), b STRUCT(x VARCHAR), c STRUCT(x DATE), n INTEGER)",
+            "STRUCT(a STRUCT(x INTEGER), b STRUCT(x VARCHAR))",
+            "MAP(VARCHAR, STRUCT(x INTEGER))",
+        ] {
+            assert_eq!(keyed_records(&ty(other)), None, "{other}");
+        }
     }
 
     #[test]
