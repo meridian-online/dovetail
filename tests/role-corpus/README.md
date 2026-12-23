@@ -26,7 +26,7 @@ It scores every database and every sampled table floor-only and profiled. A tabl
 DOVETAIL_CORPUS=/path/to/corpus GITTABLES_DIR=/path/to/gittables scripts/fetch-role-corpus.sh
 ```
 
-Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `github_archive`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
+Pass `ctu` or `gittables` to fetch one tier, or a nested set's name (`brewtrend`, `overture_places`, `github_archive`) to fetch that set into its own directory under `$DOVETAIL_CORPUS`; a nested set is fetched only when named. It needs the DuckDB 2.0 command-line tool, and the network for tier 2, which copies every table from `relational.fel.cvut.cz` with its guest account (about 20 minutes). `GITTABLES_DIR` is a local copy of GitTables with one directory of Parquet files per topic; the sample is drawn from it with a fixed seed, so the same copy always gives the same 2,000 tables, listed in `gittables/sample/manifest.csv`.
 
 The corpus is laid out one Parquet file per table:
 
@@ -68,6 +68,8 @@ The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcf
 - A file holding one header object over its rows folds the header into every row as a struct.
 - A list whose items have no key of their own is keyed by place (`position`, from 1).
 
+`overture_places` is the places of central Montreal from Overture Maps' places theme, one Parquet file with ten nested columns, most of which an analyst would keep nested, so it tests holding back. It unpicks into two tables, `place` and `place_source`, the provider records behind each place; the names, brand and category structs and the contact lists stay on the place, and the address list, which always holds one, becomes a struct. The region is bilingual, so the sparse columns (translated names, name rules) hold something. Its key was written from the data and the publisher's documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it. Overture keeps only its newest releases: the key was written against 2026-12-16.0, and `OVERTURE_RELEASE` names another than the current one.
+
 `github_archive` is one hour of GitHub's public events from GH Archive: 2025-06-08, 03:00 to 03:59 UTC, whole, 130,887 events of 15 types in one file. Each type's payload has its own fields, so it tests an event stream whose payload stays a `VARIANT`, and extracting child lists from inside one. It unpicks into `event` and eight tables under it: a push's commits, a release's assets and mentions, a wiki edit's pages, and the labels, assignees, requested reviewers and requested teams of an issue or pull request. It adds these conventions:
 
 - A payload shaped by the event's type stays one `VARIANT` column, not a table per type. Its child lists are copied out to tables and also stay inside it.
@@ -76,10 +78,10 @@ The first set is `brewtrend`, Homebrew's catalogue and install analytics as arcf
 
 The hour is fixed because newer ones hold less: GitHub's documentation now gives a push its commit list only on Enterprise Server, and an hour of December 2026 held no pushes at all. The key was written from the data and GitHub's documentation, before dovetail was run on it, and awaits its author's review, so no weight is tuned against it.
 
-`nested_corpus`'s `nested_keys_are_consistent` checks each key against itself and against the tables its SQL creates, with no data. Fetch the data and `nested_keys_hold_on_the_data` builds every table and checks each key is unique and filled, each pointer finds its parent for at least 90% of rows, and each kept column is there:
+`nested_corpus`'s `nested_keys_are_consistent` checks each key against itself and against the tables its SQL creates, with no data. Fetch the data and `nested_keys_hold_on_the_data` builds every table and checks each key is unique and filled, each pointer finds its parent for at least 90% of rows, and each kept column is there. A set whose files are missing is skipped with a message:
 
 ```bash
-DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend github_archive
+DOVETAIL_CORPUS=/path/to/corpus scripts/fetch-role-corpus.sh brewtrend overture_places github_archive
 DOVETAIL_CORPUS=/path/to/corpus cargo test -p dovetail-core --no-default-features --test nested_corpus -- --nocapture
 ```
 
@@ -93,4 +95,4 @@ DOVETAIL_CORPUS=/path/to/corpus DOVETAIL_UPDATE_RESULTS=1 cargo test -p dovetail
 
 ## Licences
 
-None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights.
+None of this data is redistributed here. The CTU repository's databases keep the licences of their original publishers, which vary by database; see the repository's page for each. GitTables is published under CC BY 4.0. Homebrew's API data is fetched from formulae.brew.sh and not redistributed. Overture Maps' places are published under CDLA Permissive 2.0 and Apache 2.0, with some sources under CC0 1.0 (Overture Maps Foundation, overturemaps.org). GH Archive's code is MIT and its site CC BY 4.0; neither covers the events, which it says may be subject to third-party rights.
