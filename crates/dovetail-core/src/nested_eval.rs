@@ -255,11 +255,14 @@ pub fn score_nested(
             missed_tables.extend(waiting.drain(..).map(|(_, name)| name.to_string()));
         }
         for ((from, paths), name) in ready {
-            let group =
-                session_name(&session, &from).and_then(|from| groups.remove(&(from, paths)));
+            let group = session_name(&session, &from).and_then(|at| groups.remove(&(at, paths)));
             let Some(mut group) = group else {
                 missed_tables.push(name.to_string());
-                session.insert(name.to_lowercase(), None);
+                // An envelope's rows replaced its table under its own name,
+                // so a table unpicked from it still finds it there.
+                let own = name.to_lowercase();
+                let landed = (from == own).then_some(from);
+                session.insert(own, landed);
                 continue;
             };
             let t = &key.tables[name];
@@ -991,6 +994,51 @@ mod tests {
         );
         assert_eq!(r.tables.true_pos, 2);
         assert!(r.missed_tables.is_empty(), "{:?}", r.missed_tables);
+    }
+
+    #[test]
+    fn a_table_inside_an_envelope_matches_though_the_envelope_is_no_proposal() {
+        // The envelope's rows replace `installs` under its own name and are
+        // not a proposal, so the key's `installs` is missed; the table
+        // unpicked from those rows, and its pointer at them, are still right.
+        let mut k = key();
+        k.tables.insert(
+            "installs".into(),
+            key_table(Some(("installs", &["rows"])), &["order_id"], &[]),
+        );
+        k.tables.insert(
+            "install_parts".into(),
+            key_table(
+                Some(("installs", &["parts"])),
+                &["order_id", "position"],
+                &[("order_id", "installs")],
+            ),
+        );
+        let mut envelope = extraction("installs", &["rows"], &["order_id"]);
+        envelope.kind = ExtractKind::Envelope;
+        envelope.parent = "installs".into();
+        let mut parts = extraction("installs_parts", &["parts"], &["order_id", "position"]);
+        parts.parent = "installs".into();
+        parts.pointers = strings(&["order_id"]);
+        parts.targets = Vec::new();
+        let r = score_nested(
+            &run(vec![derived(envelope), derived(parts)]),
+            &model(
+                &[],
+                &[(
+                    "installs_parts",
+                    "order_id",
+                    "installs",
+                    EdgeStatus::Accepted,
+                )],
+            ),
+            &k,
+            &roles(),
+        );
+        assert!(r.extra_tables.is_empty(), "{:?}", r.extra_tables);
+        assert_eq!(r.missed_tables, ["installs", "order_items"]);
+        assert_eq!(r.tables.true_pos, 1);
+        assert_eq!(r.pointers_right, (1, 1));
     }
 
     #[test]
