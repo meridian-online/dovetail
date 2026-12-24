@@ -16,10 +16,8 @@ brightfield (insight — interactive visualisation).
 - `dovetail survey <paths...>` — discover how to land files into DuckDB. Detects
   format and row-level structure, flags problems (oversized objects, hidden
   arrays, duplicate keys, non-loadable formats), and emits a Frictionless
-  `datapackage.json` descriptor plus the executable load: a standalone `.sql`
-  where DuckDB can do it natively, or an arcform `.yaml` where a non-SQL step
-  (jaq conversion, .ics parse, dedupe) is unavoidable. SQL is preferred; the
-  fallback ladder escalates only when needed.
+  `datapackage.json` descriptor plus the executable load, a standalone `.sql`.
+  An arcform `.yaml` for files that need a non-SQL step is planned, not built.
   A wrapped or nested JSON, NDJSON, GeoJSON or Parquet file is landed as rows
   through a bounded DuckDB probe; XML is held. Read `docs/nested-unpicking.md`
   before changing how files are landed.
@@ -27,8 +25,8 @@ brightfield (insight — interactive visualisation).
   candidate joins. Each edge carries evidence (value overlap, cardinality,
   finetype semantic-type agreement, name similarity), a confidence score, and a
   status (`suggested` / `accepted` / `rejected`). The canonical output is
-  `foreignKeys` in the descriptor; DDL, Mermaid `erDiagram`, and join SQL are
-  projections of that. Only `accepted` edges compile to constraints or SQL.
+  `foreignKeys` in the descriptor, and the constraint DDL is a projection of
+  that. Only `accepted` edges compile to constraints.
   It also says what each table is (entity, event, reference, bridge, snapshot
   or unclear, every role scored, with its evidence), proposes folding a lookup
   into the one table that uses it, and combines tables that are one kind of
@@ -69,8 +67,7 @@ brightfield (insight — interactive visualisation).
   changing it or what those functions return.
 - Transform shim — pinned access to bundled tools so emitted scripts call
   dovetail's own vendored binaries: `dovetail jaq <program> <file>` (true
-  passthrough to embedded jaq, NDJSON out), `dovetail calamine` (Excel),
-  `dovetail calcard` (.ics/.vcf).
+  passthrough to embedded jaq, NDJSON out).
 
 ## Design commitments
 
@@ -89,21 +86,20 @@ brightfield (insight — interactive visualisation).
 
 Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 
-- `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`,
+- `crates/dovetail-core` (lib) — `detect`, `transform`, `relate`,
   `enrich`, the plan model, `emit`, `eval`, and `sql_tables` (the rows the
   DuckDB extension returns). Nested data: `landing` (survey's probe),
-  `nested_type`, `nested_evidence`, `unpick` (the proposer), `unpick_sql`,
-  `unpick_run` (the rewrite), `derived` and `nested_eval`. Unit-testable;
-  leaves room for an MCP server later.
+  `nested_type`, `nested_evidence`, `nested_profile`, `unpick` (the proposer),
+  `unpick_sql`, `unpick_run` (the rewrite), `derived`, `nested_key` and
+  `nested_eval`. Unit-testable; leaves room for an MCP server later.
 - `crates/dovetail` (bin) — thin CLI over the core.
 - `crates/dovetail-duckdb` (cdylib) — the DuckDB extension, a Cargo workspace
   of its own (the root lists it under `exclude`), because it calls the DuckDB
   that loads it and cannot share a build with the bundled one.
 
-Bundled transform crates: `jaq` (JSON/YAML/TOML/XML), `calamine` (Excel),
-`calcard` (.ics/.vcf).
+Bundled transform crate: `jaq` (JSON).
 
-DuckDB is 2.0.1, through the `duckdb` crate at `=1.20001.0`. Brightfield links dovetail and must pin the same spec, since Cargo cannot link two `libduckdb-sys` versions, so its next dovetail bump moves its own pin to `=1.20001.0` with it. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. The bundled build must report `v2.0.1`, since DuckDB fetches extensions from a path named after its version string; `the_bundled_duckdb_is_2_0_1` in `tests/duckdb_engine.rs` checks it. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
+DuckDB is 2.0.1, through the `duckdb` crate at `=1.20001.0`. Brightfield links dovetail and must pin the same spec, since Cargo cannot link two `libduckdb-sys` versions, so the two pins move together. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. The bundled build must report `v2.0.1`, since DuckDB fetches extensions from a path named after its version string; `the_bundled_duckdb_is_2_0_1` in `tests/duckdb_engine.rs` checks it. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
 
 ## Build and test
 
@@ -148,7 +144,7 @@ then the same with `--manifest-path crates/dovetail-duckdb/Cargo.toml` for the
 extension's own lock), and commit `Cargo.toml` and both `Cargo.lock` files
 together with the work that triggered it.
 
-The release tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It moves together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`), whose gate refuses a mismatch once it links dovetail. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
+The release tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It is meant to move together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`). No check compares the two, so whoever moves one checks the other. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
 
 ## Style — how to write for the author
 
