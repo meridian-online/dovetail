@@ -25,8 +25,8 @@ brightfield (insight — interactive visualisation).
   candidate joins. Each edge carries evidence (value overlap, cardinality,
   finetype semantic-type agreement, name similarity), a confidence score, and a
   status (`suggested` / `accepted` / `rejected`). The canonical output is
-  `foreignKeys` in the descriptor; DDL and join SQL are projections of
-  that. Only `accepted` edges compile to constraints or SQL.
+  `foreignKeys` in the descriptor, and the constraint DDL is a projection of
+  that. Only `accepted` edges compile to constraints.
   It also says what each table is (entity, event, reference, bridge, snapshot
   or unclear, every role scored, with its evidence), proposes folding a lookup
   into the one table that uses it, and combines tables that are one kind of
@@ -86,7 +86,7 @@ brightfield (insight — interactive visualisation).
 
 Pure Rust, mirroring finetype: a reusable core library under a thin CLI.
 
-- `crates/dovetail-core` (lib) — `detect`, `convert`/`transform`, `relate`,
+- `crates/dovetail-core` (lib) — `detect`, `transform`, `relate`,
   `enrich`, the plan model, `emit`, `eval`, and `sql_tables` (the rows the
   DuckDB extension returns). Nested data: `landing` (survey's probe),
   `nested_type`, `nested_evidence`, `nested_profile`, `unpick` (the proposer),
@@ -144,7 +144,7 @@ then the same with `--manifest-path crates/dovetail-duckdb/Cargo.toml` for the
 extension's own lock), and commit `Cargo.toml` and both `Cargo.lock` files
 together with the work that triggered it.
 
-The release tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It moves together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`), whose gate refuses a mismatch. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
+The release tag is the FineType release whose attached DuckDB extension dovetail loads, so survey's in-process classifier and the extension type a column the same way. It is meant to move together with Brightfield's `FINETYPE_TAG` (`packaging/finetype-pin.env`). No check compares the two, so whoever moves one checks the other. The release's extension loads only under the file name `finetype.duckdb_extension`, since DuckDB derives its entry point from the file name. To check a release file against the pin, run `DOVETAIL_FINETYPE_EXTENSION=<file> cargo test -p dovetail-core --no-default-features --test duckdb_engine`. A model-backed eval (`DOVETAIL_FINETYPE_MODEL_DIR`) needs a model directory holding `validation_snapshot.json`; without it the model reads the current published validation rules rather than the frozen ones, and its results move for a reason that is not the pin. FineType's `download-model.sh` may not fetch it, so copy it from the tag's `models/<model>/` when it is missing.
 
 ## Style — how to write for the author
 
