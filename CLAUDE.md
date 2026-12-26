@@ -101,6 +101,8 @@ Bundled transform crate: `jaq` (JSON).
 
 DuckDB is 2.0.1, through the `duckdb` crate at `=1.20001.0`. Brightfield links dovetail and must pin the same spec, since Cargo cannot link two `libduckdb-sys` versions, so the two pins move together. dovetail-core takes it without `bundled`; the `dovetail` crate and dovetail-core's tests add `bundled`, and the extension adds `loadable-extension`. The bundled build must report `v2.0.1`, since DuckDB fetches extensions from a path named after its version string; `the_bundled_duckdb_is_2_0_1` in `tests/duckdb_engine.rs` checks it. The dev profile turns debug info off for `libduckdb-sys`, because from 1.20000.0 it switches on DuckDB's `DEBUG` verification paths.
 
+Before writing code that reads SQL (parsing, tokenising, tracing column sources, classifying keywords, reading output schemas, profiling, or sniffing CSVs), check the DuckDB SQL-reading reference guide in the project's private planning repo (search for `duckdb sql reading`) and use DuckDB's own functions (`json_serialize_sql`, `json_deserialize_sql`, `json_serialize_plan`, `sql_tokenize`, `duckdb_keywords()`, `DESCRIBE`, `SUMMARIZE`, `sniff_csv`) where they fit; state in the pull request why any hand-written reading is needed.
+
 ## Build and test
 
 ```bash
