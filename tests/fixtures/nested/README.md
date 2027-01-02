@@ -8,4 +8,4 @@ Small hand-made inputs for survey's landing tests (`crates/dovetail-core/tests/l
 - `places.geojson` - a GeoJSON `FeatureCollection` of five made-up places, each a `Point` with a `name` and `category`.
 - `places.json` - the same bytes as `places.geojson` under a `.json` name; both land the same rows.
 - `nested.parquet` - five rows with an `INTEGER` `id`, a `MAP(VARCHAR, VARCHAR)` `attributes` and a `VARCHAR[]` `tags`, both NULL on every row. Written with the DuckDB 2.0.1 CLI, from this directory: `COPY (SELECT range::INTEGER + 1 AS id, NULL::MAP(VARCHAR, VARCHAR) AS attributes, NULL::VARCHAR[] AS tags FROM range(5)) TO 'nested.parquet' (FORMAT parquet);`
-- `records.xml` - two small records with an attribute and an attributed leaf. Survey holds XML for confirmation and never reads it.
+- `records.xml` - two small records with an attribute and an attributed leaf. Lands through `webbed` as two rows from `/records/record` with all values read as text.

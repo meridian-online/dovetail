@@ -131,8 +131,8 @@ pub enum LandingStep {
     },
     /// The repeating XML element path chosen as the rows (`record_element`),
     /// or the root element when the document stays one row. When `crowded` is
-    /// non-empty, those lists each hold at least [`ENVELOPE_MIN_RATIO`]
-    /// records so picking one would drop the rest.
+    /// non-empty, those repeating lists each hold structured records so
+    /// picking one would drop the rest.
     RecordElement { path: String, crowded: Vec<String> },
     /// The rows are the elements of the list at `path`; the envelope's other
     /// top-level fields are folded onto every row in a `header` struct.
@@ -166,6 +166,26 @@ pub enum LandingStep {
     GeoJsonFeatures,
 }
 
+impl LandingStep {
+    /// Stable, machine-independent text written to the `.sql` provenance header
+    /// (omits run-specific facts such as whether the extension was downloaded
+    /// on this run).
+    fn sql_header_text(&self) -> String {
+        match self {
+            LandingStep::Extension {
+                name,
+                version,
+                sha256,
+                ..
+            } => match sha256 {
+                Some(hash) => format!("extension: {name} {version} (sha256: {hash})"),
+                None => format!("extension: {name} {version}"),
+            },
+            other => other.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for LandingStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -191,7 +211,7 @@ impl fmt::Display for LandingStep {
             }
             LandingStep::RecordElement { path, crowded } => write!(
                 f,
-                "record element: {path} (document stays one row; {} each hold at least {ENVELOPE_MIN_RATIO} records, so choosing one would drop the rest)",
+                "record element: {path} (document stays one row; {} each repeat, so choosing one would drop the rest)",
                 crowded.join(", ")
             ),
             LandingStep::Unwrapped { path, header } if header.is_empty() => {
@@ -545,6 +565,9 @@ fn land_xml(
     }];
     all.extend(steps);
 
+    // Only stable provenance warnings (such as differing from the tested
+    // version) go into the emitted `.sql` header; run-specific change warnings
+    // stay on the report and stderr so re-surveying emits identical SQL.
     let sql = render_sql(
         &probe.version()?,
         &source,
@@ -552,7 +575,7 @@ fn land_xml(
         &plan,
         &all,
         false,
-        &warnings,
+        &warnings.stable,
     );
     Ok(Some(Landing {
         sql,
@@ -560,7 +583,7 @@ fn land_xml(
         steps: all,
         samples,
         probe_skipped_rows: false,
-        warnings,
+        warnings: warnings.all(),
     }))
 }
 
@@ -820,7 +843,7 @@ impl Probe {
     fn ensure_webbed(
         &self,
         state_override: Option<&Path>,
-    ) -> Result<(LandingStep, Vec<String>), LandingError> {
+    ) -> Result<(LandingStep, WebbedWarnings), LandingError> {
         let _guard = WEBBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let installed = self.webbed_installed()?;
         let downloaded = if !installed {
@@ -1545,7 +1568,7 @@ fn write_webbed_state(path: &Path, record: &WebbedRecord) -> std::io::Result<()>
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let mut tmp = match parent {
         Some(dir) => tempfile::NamedTempFile::new_in(dir)?,
-        None => tempfile::NamedTempFile::new()?,
+        None => tempfile::NamedTempFile::new_in(Path::new("."))?,
     };
     tmp.write_all(json.as_bytes())?;
     tmp.write_all(b"\n")?;
@@ -1554,17 +1577,38 @@ fn write_webbed_state(path: &Path, record: &WebbedRecord) -> std::io::Result<()>
     Ok(())
 }
 
+/// Warnings from checking `webbed`'s version and hash, split between
+/// run-specific state transitions (shown in the report and stderr only) and
+/// stable version mismatches against [`WEBBED_TESTED_VERSION`] (also stamped
+/// in the emitted `.sql` header).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WebbedWarnings {
+    transient: Vec<String>,
+    stable: Vec<String>,
+}
+
+impl WebbedWarnings {
+    fn all(self) -> Vec<String> {
+        let mut out = self.transient;
+        out.extend(self.stable);
+        out
+    }
+}
+
 /// Compare `current` against any previously recorded `webbed` version/SHA-256
 /// and against [`WEBBED_TESTED_VERSION`], returning warnings when either
 /// differs, and persist `current` so future runs see it.
-fn check_and_record_webbed_state(state_path: Option<&Path>, current: &WebbedRecord) -> Vec<String> {
-    let mut warnings = Vec::new();
+fn check_and_record_webbed_state(
+    state_path: Option<&Path>,
+    current: &WebbedRecord,
+) -> WebbedWarnings {
+    let mut warnings = WebbedWarnings::default();
     let previous: Option<WebbedRecord> = state_path
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|text| serde_json::from_str(&text).ok());
     let changed = match &previous {
         Some(prev) if prev != current => {
-            warnings.push(format!(
+            warnings.transient.push(format!(
                 "webbed changed from {} to {}; an updated community extension may read the same XML file differently",
                 prev.label(),
                 current.label()
@@ -1575,7 +1619,7 @@ fn check_and_record_webbed_state(state_path: Option<&Path>, current: &WebbedReco
         None => true,
     };
     if !current.version.is_empty() && current.version != WEBBED_TESTED_VERSION {
-        warnings.push(format!(
+        warnings.stable.push(format!(
             "webbed is {} (dovetail was tested with {WEBBED_TESTED_VERSION}); an updated community extension may read XML differently",
             current.version
         ));
@@ -1610,7 +1654,7 @@ fn render_sql(
     sql.push_str(&format!("-- source: {}\n", one_line(source)));
     sql.push_str("-- rung: sql\n");
     for step in steps {
-        sql.push_str(&format!("-- step: {}\n", one_line(&step.to_string())));
+        sql.push_str(&format!("-- step: {}\n", one_line(&step.sql_header_text())));
     }
     for note in notes(steps, skipped) {
         sql.push_str(&format!("-- note: {note}\n"));
@@ -1763,31 +1807,101 @@ mod tests {
             sha256: Some("aaaa1111bbbb2222".to_string()),
         };
         // First run records the version with no warning.
-        assert!(check_and_record_webbed_state(Some(&state), &v1).is_empty());
+        assert!(check_and_record_webbed_state(Some(&state), &v1)
+            .all()
+            .is_empty());
         // Same version and hash again: silent.
-        assert!(check_and_record_webbed_state(Some(&state), &v1).is_empty());
+        assert!(check_and_record_webbed_state(Some(&state), &v1)
+            .all()
+            .is_empty());
 
-        // Same version string, different binary hash: warns about the change.
+        // Same version string, different binary hash: warns about the change
+        // (transient only, never polluting the deterministic `.sql` header).
         let v1_rebuilt = WebbedRecord {
             version: WEBBED_TESTED_VERSION.to_string(),
             sha256: Some("cccc3333dddd4444".to_string()),
         };
         let warnings = check_and_record_webbed_state(Some(&state), &v1_rebuilt);
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("webbed changed from"), "{warnings:?}");
-        assert!(warnings[0].contains("aaaa1111bbbb"), "{warnings:?}");
-        assert!(warnings[0].contains("cccc3333dddd"), "{warnings:?}");
+        assert_eq!(warnings.transient.len(), 1, "{warnings:?}");
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+        assert!(
+            warnings.transient[0].contains("webbed changed from"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.transient[0].contains("aaaa1111bbbb"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.transient[0].contains("cccc3333dddd"),
+            "{warnings:?}"
+        );
 
-        // Newer version string: warns about both the change and differing from tested.
+        // Newer version string: transient change warning + stable version warning.
         let v2 = WebbedRecord {
             version: "v2.99.0".to_string(),
             sha256: Some("eeee5555ffff6666".to_string()),
         };
         let warnings = check_and_record_webbed_state(Some(&state), &v2);
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("webbed changed from"), "{warnings:?}");
-        assert!(warnings[1].contains("v2.99.0"), "{warnings:?}");
-        assert!(warnings[1].contains(WEBBED_TESTED_VERSION), "{warnings:?}");
+        assert_eq!(warnings.transient.len(), 1, "{warnings:?}");
+        assert_eq!(warnings.stable.len(), 1, "{warnings:?}");
+        assert!(
+            warnings.transient[0].contains("webbed changed from"),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable[0].contains("v2.99.0"), "{warnings:?}");
+        assert!(
+            warnings.stable[0].contains(WEBBED_TESTED_VERSION),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn xml_sql_header_is_identical_whether_webbed_was_downloaded_or_cached() {
+        let mut plan = Plan::new(Kind::Xml, "feed.xml");
+        plan.read.record_element = Some("/rss/channel/item".into());
+        let version = ("v2.0.1".to_string(), "8d78114e90".to_string());
+        let make_steps = |downloaded: bool| {
+            vec![
+                LandingStep::Reader {
+                    call: plan.read.call(Mode::Load),
+                },
+                LandingStep::Extension {
+                    name: "webbed".into(),
+                    version: WEBBED_TESTED_VERSION.into(),
+                    sha256: Some("abcd1234".into()),
+                    downloaded,
+                },
+                LandingStep::RecordElement {
+                    path: "/rss/channel/item".into(),
+                    crowded: Vec::new(),
+                },
+            ]
+        };
+        let cold = render_sql(
+            &version,
+            "feed.xml",
+            "feed",
+            &plan,
+            &make_steps(true),
+            false,
+            &[],
+        );
+        let warm = render_sql(
+            &version,
+            "feed.xml",
+            "feed",
+            &plan,
+            &make_steps(false),
+            false,
+            &[],
+        );
+        assert_eq!(cold, warm);
+        assert!(!cold.contains("downloaded"), "{cold}");
+        assert!(
+            make_steps(true)[1].to_string().contains("downloaded"),
+            "report still announces the first-use download"
+        );
     }
 
     #[test]

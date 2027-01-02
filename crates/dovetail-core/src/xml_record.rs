@@ -20,8 +20,6 @@ use std::path::Path;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
-use crate::unpick_run::ENVELOPE_MIN_RATIO;
-
 /// Soft byte budget for scanning an XML file's element tree. Once at least
 /// this many bytes have been read and a repeating candidate has been seen, the
 /// scan stops; small and medium files (RSS, sitemaps, configuration files) are
@@ -34,14 +32,13 @@ pub(crate) const XML_SCAN_HARD_BYTES: u64 = 32 * 1024 * 1024;
 /// Which element path becomes the rows of an XML file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum XmlRecordChoice {
-    /// One repeating element with fields whose ancestors each appear once
-    /// (e.g. `/rss/channel/item`, `/PubmedArticleSet/PubmedArticle`,
-    /// `/labels/label`).
+    /// One repeating non-mixed element with fields whose ancestors each appear
+    /// once and hold no mixed content (e.g. `/rss/channel/item`,
+    /// `/PubmedArticleSet/PubmedArticle`, `/labels/label`).
     Repeating { path: String, seen: u64 },
-    /// The document holds more than one repeating list of records with at
-    /// least [`ENVELOPE_MIN_RATIO`] elements (e.g. a Maven `pom.xml` with
-    /// dependencies and plugins), so it lands as one row at the root element
-    /// rather than picking one list and dropping the rest.
+    /// The document holds more than one repeating list of records (e.g. a
+    /// Maven `pom.xml` with dependencies and plugins), so it lands as one row
+    /// at the root element rather than picking one list and dropping the rest.
     Crowded { root: String, lists: Vec<String> },
     /// No repeating element with fields was found, so the document lands as
     /// one row at its root element.
@@ -216,7 +213,10 @@ fn open(nodes: &mut Vec<Node>, stack: &mut Vec<Frame>, e: &BytesStart<'_>) -> bo
         frame.saw_child = true;
     }
     if !nodes[id].has_attr {
-        for attr in e.attributes() {
+        // Disable duplicate-attribute checks (RUSTSEC-2026-0194): this bounded
+        // tag-tree scan does not validate XML syntax, which webbed enforces
+        // afterwards, and avoids quadratic work on tags with many xmlns:* pairs.
+        for attr in e.attributes().with_checks(false) {
             let Ok(attr) = attr else {
                 return false;
             };
@@ -283,17 +283,29 @@ fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
     let root = *nodes[0].order.first()?;
     let root_path = node_path(nodes, root);
 
-    let mut candidates: Vec<usize> = (1..nodes.len())
-        .filter(|&i| is_candidate(nodes, i))
+    // Prefer structured repeating elements (those with child elements) over
+    // attribute-only elements (such as Atom `<link rel=... href=.../>`), so
+    // metadata link tags never outvote `<entry>` records; fall back to
+    // attribute-only repeating elements when no structured records exist.
+    let structured: Vec<usize> = (1..nodes.len())
+        .filter(|&i| is_candidate(nodes, i) && nodes[i].has_child_element)
         .collect();
+    let mut candidates = if !structured.is_empty() {
+        structured
+    } else {
+        (1..nodes.len())
+            .filter(|&i| is_candidate(nodes, i))
+            .collect()
+    };
     // Most repeated first; ties break by document order (lower node id).
     candidates.sort_by_key(|&i| (std::cmp::Reverse(nodes[i].count), i));
 
-    let crowded_bar = ENVELOPE_MIN_RATIO as u64;
-    if candidates.len() > 1 && nodes[candidates[1]].count >= crowded_bar {
+    // Unlike JSON envelopes, `read_xml` has no header struct to carry sibling
+    // lists: when two or more repeating lists exist in the winning tier, stay
+    // one row at the root rather than dropping the others silently.
+    if candidates.len() > 1 {
         let lists = candidates
             .into_iter()
-            .filter(|&i| nodes[i].count >= crowded_bar)
             .map(|i| node_path(nodes, i))
             .collect();
         return Some(XmlRecordChoice::Crowded {
@@ -341,13 +353,15 @@ mod tests {
     }
 
     #[test]
-    fn config_with_multiple_long_lists_stays_one_root_row() {
-        let mut xml = String::from("<project><name>spark</name><dependencies>");
-        for i in 0..25 {
+    fn config_with_multiple_lists_stays_one_root_row() {
+        // Even a small pom with 12 dependencies and 5 plugins stays one row at
+        // `/project` so sibling record lists are never silently dropped.
+        let mut xml = String::from("<project><name>demo</name><dependencies>");
+        for i in 0..12 {
             xml.push_str(&format!("<dependency><id>d{i}</id></dependency>"));
         }
         xml.push_str("</dependencies><plugins>");
-        for i in 0..22 {
+        for i in 0..5 {
             xml.push_str(&format!("<plugin><id>p{i}</id></plugin>"));
         }
         xml.push_str("</plugins></project>");
@@ -359,6 +373,38 @@ mod tests {
                     "/project/dependencies/dependency".into(),
                     "/project/plugins/plugin".into(),
                 ],
+            })
+        );
+    }
+
+    #[test]
+    fn atom_feed_prefers_entries_over_attribute_only_links() {
+        let atom = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Updates</title>
+  <link rel="self" href="https://example.com/feed.xml"/>
+  <link rel="alternate" href="https://example.com/"/>
+  <link rel="hub" href="https://hub.example.com/"/>
+  <link rel="next" href="https://example.com/feed?p=2"/>
+  <entry><id>1</id><title>First</title></entry>
+  <entry><id>2</id><title>Second</title></entry>
+  <entry><id>3</id><title>Third</title></entry>
+</feed>"#;
+        assert_eq!(
+            pick(atom),
+            Some(XmlRecordChoice::Repeating {
+                path: "/feed/entry".into(),
+                seen: 3,
+            })
+        );
+
+        // When no structured child-element records exist, attribute-only
+        // repeating elements still become the rows.
+        let attr_only = br#"<items><item id="1" name="a"/><item id="2" name="b"/></items>"#;
+        assert_eq!(
+            pick(attr_only),
+            Some(XmlRecordChoice::Repeating {
+                path: "/items/item".into(),
+                seen: 2,
             })
         );
     }
@@ -453,6 +499,17 @@ mod tests {
                     if path == "/labels/label" && *seen >= 10
             ),
             "{choice:?}"
+        );
+
+        // Soft cap below hard cap stops early once parsed bytes reach soft_bytes.
+        let early = pick_from_reader(xml.as_bytes(), 250, 5000);
+        assert!(
+            matches!(
+                &early,
+                Some(XmlRecordChoice::Repeating { path, seen })
+                    if path == "/labels/label" && *seen >= 2 && *seen < 20
+            ),
+            "{early:?}"
         );
 
         // A genuinely malformed tag well before the hard cap (even inside

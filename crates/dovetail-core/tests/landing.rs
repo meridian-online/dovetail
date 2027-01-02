@@ -45,19 +45,44 @@ fn with_isolated_webbed_state<T>(body: impl FnOnce() -> T) -> T {
     body()
 }
 
-/// Land an XML file in tests, skipping cleanly on offline machines without
-/// `webbed` cached unless `CI` or `DOVETAIL_REQUIRE_WEBBED` is set.
+/// Whether DuckDB already has `webbed` installed locally (checked without
+/// touching the network).
+fn webbed_installed_locally() -> bool {
+    let Ok(conn) = duckdb::Connection::open_in_memory() else {
+        return false;
+    };
+    let _ = conn.execute_batch(
+        "SET autoinstall_known_extensions = false; SET autoload_known_extensions = false;",
+    );
+    conn.query_row(
+        "SELECT installed FROM duckdb_extensions() WHERE extension_name = 'webbed'",
+        [],
+        |r| r.get::<_, bool>(0),
+    )
+    .unwrap_or(false)
+}
+
+/// Land an XML file in tests without hitting the live unpinned community
+/// repository during default hermetic `cargo test --workspace` runs. Runs
+/// whenever `webbed` is already cached locally or when `DOVETAIL_LIVE_WEBBED`
+/// is set; skips cleanly otherwise so merge gates do not depend on an
+/// unpinned external extension CDN.
 fn land_xml_or_skip(path: &Path, table: &str) -> Option<Landing> {
+    let live = std::env::var_os("DOVETAIL_LIVE_WEBBED").is_some();
+    if !live && !webbed_installed_locally() {
+        eprintln!(
+            "skipped: webbed is not installed locally (set DOVETAIL_LIVE_WEBBED=1 to download from community)"
+        );
+        return None;
+    }
     match land(path, table) {
         Ok(Some(landing)) => Some(landing),
         Ok(None) => panic!("{} was left to the detector", path.display()),
         Err(LandingError::Held(reason)) => {
-            if std::env::var_os("CI").is_some()
-                || std::env::var_os("DOVETAIL_REQUIRE_WEBBED").is_some()
-            {
-                panic!("XML landing held under CI/DOVETAIL_REQUIRE_WEBBED: {reason}");
+            if live {
+                panic!("XML landing held under DOVETAIL_LIVE_WEBBED: {reason}");
             }
-            eprintln!("skipped: {reason} (set DOVETAIL_REQUIRE_WEBBED=1 to fail instead)");
+            eprintln!("skipped: {reason}");
             None
         }
         Err(e) => panic!("{}: {e}", path.display()),

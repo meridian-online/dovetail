@@ -16,7 +16,8 @@ use crate::unpick_sql::{Template, VALUE_COLUMN};
 /// [`ENVELOPE_MAX_ROWS`] row with exactly one outermost path holding at
 /// least [`ENVELOPE_MIN_RATIO`] times its rows in elements: a list, a map, or
 /// a struct whose field names are values, reached through struct fields. A
-/// path the explorer rejected is none.
+/// path the explorer rejected, or one sitting beside a scalar `#text` sibling
+/// (`beside_text`, inline XML formatting), is none.
 pub(super) fn envelope_paths<'a>(
     evidence: &'a [NestedColumnEvidence],
     rejected: &BTreeSet<(&str, &str)>,
