@@ -1681,15 +1681,44 @@ impl WebbedWarnings {
 
 /// Compare `current` against any previously recorded `webbed` version/SHA-256
 /// and against [`WEBBED_TESTED_VERSION`], returning warnings when either
-/// differs, and persist `current` so future runs see it.
+/// differs, and persist `current` so future runs see it. Only a missing state
+/// file (`ErrorKind::NotFound`) is treated as a silent first run; unreadable,
+/// corrupt, unwritable or unresolvable state paths emit a transient warning so
+/// change tracking never disables itself silently.
 fn check_and_record_webbed_state(
     state_path: Option<&Path>,
     current: &WebbedRecord,
 ) -> WebbedWarnings {
     let mut warnings = WebbedWarnings::default();
-    let previous: Option<WebbedRecord> = state_path
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|text| serde_json::from_str(&text).ok());
+    let previous: Option<WebbedRecord> = match state_path {
+        None => {
+            warnings.transient.push(
+                "could not resolve a state file path for webbed; version and hash changes will not be tracked"
+                    .to_string(),
+            );
+            None
+        }
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(record) => Some(record),
+                Err(e) => {
+                    warnings.transient.push(format!(
+                        "could not parse webbed state at {}: {e}; previous version could not be checked",
+                        path.display()
+                    ));
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                warnings.transient.push(format!(
+                    "could not read webbed state at {}: {e}; previous version could not be checked",
+                    path.display()
+                ));
+                None
+            }
+        },
+    };
     let changed = match &previous {
         Some(prev) if prev != current => {
             warnings.transient.push(format!(
@@ -1710,7 +1739,12 @@ fn check_and_record_webbed_state(
     }
     if changed {
         if let Some(path) = state_path {
-            let _ = write_webbed_state(path, current);
+            if let Err(e) = write_webbed_state(path, current) {
+                warnings.transient.push(format!(
+                    "could not record webbed state at {}: {e}; future version changes will not be detected",
+                    path.display()
+                ));
+            }
         }
     }
     warnings
@@ -1943,6 +1977,46 @@ mod tests {
                 "{version}: {warnings:?}"
             );
         }
+
+        // Corrupt state file emits a transient warning (never silently treated
+        // as a first run) while staying out of stable `.sql` header warnings.
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        let warnings = check_and_record_webbed_state(Some(&corrupt), &v1);
+        assert!(
+            warnings
+                .transient
+                .iter()
+                .any(|w| w.contains("could not parse webbed state")),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+
+        // Unwritable state path (under a regular file) emits transient
+        // warnings rather than silently disabling drift detection.
+        let blocker = dir.path().join("regular-file");
+        std::fs::write(&blocker, "x").unwrap();
+        let unwritable = blocker.join("webbed.json");
+        let warnings = check_and_record_webbed_state(Some(&unwritable), &v1);
+        assert!(
+            warnings
+                .transient
+                .iter()
+                .any(|w| w.contains("could not record webbed state")),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+
+        // Unresolvable state path (`None`) warns once transiently.
+        let warnings = check_and_record_webbed_state(None, &v1);
+        assert!(
+            warnings
+                .transient
+                .iter()
+                .any(|w| w.contains("could not resolve a state file path")),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
     }
 
     #[test]

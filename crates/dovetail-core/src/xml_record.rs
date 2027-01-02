@@ -124,24 +124,35 @@ fn pick_from_reader<R: Read>(
     xml.config_mut().check_end_names = true;
 
     let mut nodes = vec![Node::default()];
+    let mut repeated_nodes: Vec<usize> = Vec::new();
     let mut stack: Vec<Frame> = Vec::new();
     let mut buf = Vec::with_capacity(4096);
     let mut stopped_early = false;
+    // Check for a repeating candidate at `soft_bytes` and then only once per
+    // 256 KiB block (and only over nodes whose count has reached 2), so a file
+    // with hundreds of thousands of unique data-named tags stays linear in the
+    // hard byte cap instead of scanning every node before every event.
+    const SOFT_CHECK_STRIDE_BYTES: u64 = 256 * 1024;
+    let mut next_soft_check = soft_bytes;
 
     loop {
         buf.clear();
-        if xml.buffer_position() >= soft_bytes && has_repeating_candidate(&nodes) {
-            stopped_early = true;
-            break;
+        let pos = xml.buffer_position();
+        if pos >= next_soft_check {
+            if has_repeating_candidate(&nodes, &repeated_nodes) {
+                stopped_early = true;
+                break;
+            }
+            next_soft_check = pos.saturating_add(SOFT_CHECK_STRIDE_BYTES);
         }
         match xml.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                if !open(&mut nodes, &mut stack, &e) {
+                if !open(&mut nodes, &mut repeated_nodes, &mut stack, &e) {
                     return None;
                 }
             }
             Ok(Event::Empty(e)) => {
-                if !open(&mut nodes, &mut stack, &e) {
+                if !open(&mut nodes, &mut repeated_nodes, &mut stack, &e) {
                     return None;
                 }
                 close(&mut nodes, &mut stack);
@@ -215,7 +226,12 @@ fn is_xmlns(key: &[u8]) -> bool {
     key == b"xmlns" || key.starts_with(b"xmlns:")
 }
 
-fn open(nodes: &mut Vec<Node>, stack: &mut Vec<Frame>, e: &BytesStart<'_>) -> bool {
+fn open(
+    nodes: &mut Vec<Node>,
+    repeated_nodes: &mut Vec<usize>,
+    stack: &mut Vec<Frame>,
+    e: &BytesStart<'_>,
+) -> bool {
     let parent = stack.last().map_or(0, |f| f.id);
     let raw = e.name().into_inner();
     let local = local_bytes(raw);
@@ -240,6 +256,9 @@ fn open(nodes: &mut Vec<Node>, stack: &mut Vec<Frame>, e: &BytesStart<'_>) -> bo
         }
     };
     nodes[id].count += 1;
+    if nodes[id].count == 2 {
+        repeated_nodes.push(id);
+    }
     if let Some(frame) = stack.last_mut() {
         frame.saw_child = true;
     }
@@ -318,8 +337,8 @@ fn is_candidate(nodes: &[Node], i: usize) -> bool {
     true
 }
 
-fn has_repeating_candidate(nodes: &[Node]) -> bool {
-    (1..nodes.len()).any(|i| is_candidate(nodes, i))
+fn has_repeating_candidate(nodes: &[Node], repeated_nodes: &[usize]) -> bool {
+    repeated_nodes.iter().any(|&i| is_candidate(nodes, i))
 }
 
 fn node_path(nodes: &[Node], mut id: usize) -> String {
@@ -958,6 +977,20 @@ mod tests {
         }
         broken.push_str("</labels>");
         assert_eq!(pick_from_reader(broken.as_bytes(), 700, 600), None);
+
+        // Many distinct non-repeating tag names past the soft cap finish
+        // linearly at the hard cap and return Root without quadratic work.
+        let mut unique_tags = String::from("<catalog>");
+        for i in 0..500 {
+            unique_tags.push_str(&format!("<item_{i}><name>n{i}</name></item_{i}>"));
+        }
+        unique_tags.push_str("</catalog>");
+        assert_eq!(
+            pick_from_reader(unique_tags.as_bytes(), 256, 4096),
+            Some(XmlRecordChoice::Root {
+                path: "/catalog".into(),
+            })
+        );
     }
 
     #[test]

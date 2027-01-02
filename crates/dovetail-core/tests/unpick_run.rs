@@ -2174,18 +2174,36 @@ fn inline_formatting_beside_text_does_not_become_extra_tables() {
     let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();
     let run = apply(&mut s, &UnpickOptions::default()).unwrap();
 
-    // `title` unwraps to `#text`, and its inline children stay guarded.
+    let col_type = |cols: &[(String, String)], name: &str| -> String {
+        cols.iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no column {name} in {cols:?}"))
+            .1
+            .clone()
+    };
+
+    // `title` unwraps to `#text` (a VARCHAR in the rewritten table), and its
+    // inline children are marked dropped with the unwrap rather than kept.
     let title = decision(&run, "articles", "title");
     assert_eq!(title.action, Action::SimplifyOrRepack);
     assert_eq!(title.simplify, Some(SimplifyKind::UnwrapText));
+    let article_cols = described(s.conn(), &src("articles"));
+    assert_eq!(col_type(&article_cols, "title"), "VARCHAR");
     for tag in ["title.i", "title.sub"] {
         let d = decision(&run, "articles", tag);
         assert_eq!(d.action, Action::KeepNested, "{tag}: {d:?}");
         assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
+        assert_eq!(d.kept_as, None, "{tag} was dropped on unwrap: {d:?}");
+        assert!(
+            d.evidence[0].contains("dropped when title unwraps to #text"),
+            "{tag}: {:?}",
+            d.evidence
+        );
     }
 
     // `abstracts` extracts as one real table, and its inline formatting tags
-    // (`i`, `math`) stay nested in round 2 rather than spawning junk tables.
+    // (`i`, `math`) genuinely stay nested as columns in round 2 rather than
+    // spawning junk tables.
     let abstracts = decision(&run, "articles", "abstracts");
     assert_eq!(abstracts.action, Action::ExtractTable);
     let extracted_names: Vec<&str> = run
@@ -2195,16 +2213,72 @@ fn inline_formatting_beside_text_does_not_become_extra_tables() {
         .map(|d| d.name.as_str())
         .collect();
     assert_eq!(extracted_names, ["articles_abstracts"]);
+    let abstract_cols = described(s.conn(), &src("articles_abstracts"));
     for tag in ["i", "math"] {
         let d = decision(&run, "articles_abstracts", tag);
         assert_eq!(d.action, Action::KeepNested, "{tag}: {d:?}");
         assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
+        assert_eq!(
+            d.kept_as,
+            Some(dovetail_core::nested_key::KeptAs::List),
+            "{tag}: {d:?}"
+        );
+        assert!(
+            col_type(&abstract_cols, tag).ends_with("[]"),
+            "{tag} should exist as a nested list column: {abstract_cols:?}"
+        );
     }
+
+    // Ossie model projection omits paths dropped on unwrap from `kept_nested`
+    // while keeping top-level nested columns that exist in `articles_abstracts`.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = file_db(dir.path(), "pubmed.duckdb", sql);
+    let (model, _) = dovetail_core::ossie::run_model(&dovetail_core::ossie::ModelRequest {
+        db: db_path,
+        packages: None,
+        pass: dovetail_core::ossie::Verified::Sample,
+        base: None,
+        verify: None,
+        name: "pubmed".into(),
+        typing: TypingRequest::Floor,
+        unpick: true,
+    })
+    .unwrap();
+    let ds = |name: &str| {
+        model
+            .datasets
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("no dataset {name}"))
+    };
+    let articles_ds = ds("articles");
+    assert!(
+        articles_ds.meta.kept_nested.is_empty(),
+        "dropped unwrap_text children must not appear in kept_nested: {:?}",
+        articles_ds.meta.kept_nested
+    );
+    assert!(
+        articles_ds
+            .meta
+            .simplified_columns
+            .iter()
+            .any(|c| c.column == "title" && c.action == "unwrap_text"),
+        "{:?}",
+        articles_ds.meta.simplified_columns
+    );
+    let kept_abstract_cols: Vec<&str> = ds("articles_abstracts")
+        .meta
+        .kept_nested
+        .iter()
+        .map(|k| k.column.as_str())
+        .collect();
+    assert_eq!(kept_abstract_cols, ["i", "math"]);
 }
 
 /// A single-row XML document holding a `TextStruct` whose inline formatting
 /// list has 20 or more entries (`>= ENVELOPE_MIN_RATIO`) must not be unwrapped
-/// as an envelope: `body` still unwraps to `#text` and `body.i` stays guarded.
+/// as an envelope: `body` still unwraps to `#text` and `body.i` is dropped with
+/// the unwrap rather than extracted.
 #[test]
 fn inline_formatting_on_a_single_row_is_not_unwrapped_as_an_envelope() {
     let sql = "
@@ -2227,12 +2301,26 @@ fn inline_formatting_on_a_single_row_is_not_unwrapped_as_an_envelope() {
         count(s.conn(), &format!("SELECT count(*) FROM {}", src("doc"))),
         1
     );
+    let doc_cols = described(s.conn(), &src("doc"));
+    assert_eq!(
+        doc_cols
+            .iter()
+            .find(|(n, _)| n == "body")
+            .map(|(_, t)| t.as_str()),
+        Some("VARCHAR")
+    );
     let body = decision(&run, "doc", "body");
     assert_eq!(body.action, Action::SimplifyOrRepack);
     assert_eq!(body.simplify, Some(SimplifyKind::UnwrapText));
     let inline = decision(&run, "doc", "body.i");
     assert_eq!(inline.action, Action::KeepNested, "{inline:?}");
     assert_eq!(inline.guard, Some("inline_markup"), "{inline:?}");
+    assert_eq!(inline.kept_as, None, "{inline:?}");
+    assert!(
+        inline.evidence[0].contains("dropped when body unwraps to #text"),
+        "{:?}",
+        inline.evidence
+    );
     assert!(
         run.derived.iter().all(|d| d.extraction.is_none()),
         "{:?}",
