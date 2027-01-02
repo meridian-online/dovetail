@@ -85,7 +85,7 @@ The emitted `.sql` header records Dovetail's version, DuckDB's version and sourc
 Separately, XML failures emit no SQL and route through `survey` to suggest-and-confirm with the reason via two `LandingError` variants:
 
 - When `webbed` has no build for the platform (such as Intel Macs) or cannot be installed or loaded, `land` returns `LandingError::Held`.
-- When `webbed` loads but DuckDB fails to read a malformed `.xml` file, `land` returns `LandingError::DuckdbWithContext`, so the report still prints the `webbed` extension step and any version or hash drift warnings, plus the `record_element` step when the tag scan chose one before hitting the malformed markup.
+- When `webbed` loads but DuckDB fails to read a malformed `.xml` file, `land` returns `LandingError::DuckdbWithContext`, so the report still prints the `webbed` extension step and any version or hash drift warnings, plus the `record_element` step when the tag scan finished or reached its byte cap without hitting a parse error (if the scan itself hits a parse error within the scanned prefix, no `record_element` step is printed).
 
 ## Stage 2: unpicking
 
@@ -172,9 +172,9 @@ Recurring keys alone do not identify a bag of options: translations (`{"en": ...
 
 #### Key-value repacking rules
 
-A key-value list whose key repeats within a row in the measured element sample is never repacked into either a struct or a map, because repacking would drop values; it falls through to the remaining record-list rules (a two-field list pointing at no table is kept under `small_pair`, whereas a list with extra fields or a pointer can extract as a table). A key-value list with any populated field beyond key and value (`KeyValue::populated_extras`, such as `type` or `lang`) is kept nested under `small_pair`.
+A key-value list whose key repeats within a row in the measured element sample is never repacked into either a struct or a map, because repacking would drop values; it skips the key-value guards and falls through to the remaining record-list rules (a two-field list pointing at no table is kept under `small_pair`, whereas a list with extra fields or a pointer can extract as a table). When no key repeats within a row in the sample, a key-value list with any populated field beyond key and value (`KeyValue::populated_extras`, such as `type` or `lang`) is kept nested under `small_pair`.
 
-Otherwise, a repackable key-value list becomes a struct when it has at most `REPACK_STRUCT_MAX_KEYS` (`20`) distinct keys and at least `REPACK_STRUCT_MIN_KEY_REUSE` (`0.5`) of its keys appear on more than one row, and becomes a map otherwise. Before any repack is emitted, the rewrite scans every row of the session and keeps the list nested (with an evidence sentence naming the field and row count) if full rows reveal either a repeated key missed by the sample or a populated extra field.
+Otherwise, a repackable key-value list becomes a struct when it has at most `REPACK_STRUCT_MAX_KEYS` (`20`) distinct keys and at least `REPACK_STRUCT_MIN_KEY_REUSE` (`0.5`) of its keys appear on more than one row, and becomes a map otherwise. Before any repack is emitted, the rewrite scans every row of the session and keeps the list nested if full rows reveal either a repeated key missed by the sample (reporting the affected row count) or a populated extra field (reporting the field name and its row count).
 
 Plain `JSON` columns and lists of lists stay nested with an evidence sentence and no guard. Paths inside an extracted path travel with that table; structs holding an extracted path are not neatened; paths inside a neatened path are not neatened twice; and a path inside a `TextStruct` that unwraps to `#text` is marked dropped with the unwrap and omitted from `kept_nested` rather than reported as kept in the rewritten table.
 

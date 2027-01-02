@@ -1,6 +1,6 @@
 # Lake enrichment (`dovetail enrich`)
 
-You have a local DuckDB table with postal codes, company IDs, or country codes, and you want to know which reference tables in a DuckLake catalogue can enrich it without scanning the entire lake. `dovetail enrich` reads each lake's `meta.descriptors` and `meta.fields` metadata tables, prunes candidate keys locally by FineType label and field constraints, confirms matches with a bounded sampled semi-join, and prints the runnable `LEFT JOIN` SQL plus the columns each reference table adds. Discovery is read-only.
+You have a local DuckDB table with postal codes, company IDs, or country codes, and you want to know which reference tables in a DuckLake catalogue can enrich it without scanning the entire lake. `dovetail enrich` reads each lake's `meta.descriptors` and `meta.fields` metadata tables, prunes candidate keys locally by FineType label and field constraints, confirms matches with a bounded sampled semi-join, and prints suggested `LEFT JOIN` SQL (ready to run once the lake is attached under the same alias) plus the columns each reference table adds. Discovery is read-only.
 
 ## Use it
 
@@ -91,7 +91,7 @@ Enrichment runs in three stages:
 - **Confirmed (`CONFIRM`):** overlap `>= 0.80`, at least two distinct sampled values matched, and the target column is the table's sole primary key (`sole_key = true`, so joining cannot fan out rows).
 - **Suggested (`SUGGEST`):** overlap clears `--min-overlap` (default `0.50`), but overlap is below `0.80`, the target column belongs to a composite key (such as a crosswalk table where joining may duplicate rows), or only one distinct value matched.
 
-Suggestions are sorted deterministically by `source_table`, `source_column`, `status` (`confirmed` before `suggested`), `sole_key`, `overlap` descending, `match_basis`, `lake_alias`, `target_table`, and `target_column`. Each suggestion reports the table title, description, homepage, enrichment columns (`meta.fields` columns other than the join key), evidence counts, and a runnable `LEFT JOIN` query.
+Suggestions are sorted deterministically by `source_table`, `source_column`, `status` (`confirmed` before `suggested`), `sole_key`, `overlap` descending, `match_basis`, `lake_alias`, `target_table`, and `target_column`. Each suggestion reports the table title, description, homepage, enrichment columns (`meta.fields` columns other than the join key), evidence counts, and a suggested `LEFT JOIN` query that runs once the lake is attached under the printed alias.
 
 ## Design decisions
 
