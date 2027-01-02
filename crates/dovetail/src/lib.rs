@@ -103,16 +103,16 @@ applies to the whole file), reads a discriminated payload as JSON cast to
 VARIANT, and reads a struct of like records under names that are data (one per
 platform, say) as a map from name to JSON. Such a struct is the one thing read
 past the 10,000 rows: that column is checked over the whole file first, and
-lands as inferred if any value is not a map. For XML, dovetail picks the
-repeating row element (or the root element when no element repeats, when two or
-more lists of records repeat, or when the only repeating elements are
-attribute-only tags beside other content, naming any sibling elements left
-outside a chosen repeating element), downloads DuckDB's community webbed
-extension on first use (saying so, recording its version and SHA-256, and
-warning if they change), and reads every
-record as text first (inference_mode := 'sax', all_varchar := true) so a late
-field is not lost; where webbed has no build (such as Intel Macs), XML stays
-unread. The load itself infers over every row, so the table may hold columns
+lands as inferred if any value is not a map. For XML, dovetail picks the repeating row element (or the root element when no
+element repeats, when two or more lists of records repeat, when the only
+repeating elements are attribute-only tags beside other content, or when a
+short repeating list sits inside a single record beneath outer metadata, naming
+any ancestor attributes and sibling elements left outside a chosen repeating
+element), downloads DuckDB's community webbed extension on first use (saying
+so, recording its version and SHA-256, and warning if they change), and reads
+every record as text first (inference_mode := 'sax', all_varchar := true) so a
+late field is not lost; where webbed has no build (such as Intel Macs), XML
+stays unread. The load itself infers over every row, so the table may hold columns
 the descriptor does not list, or a column of another type; the .sql header says
 so, and says when the probe had to skip rows it could not read.
 The report prints one line per step, note and warning, and the emitted .sql

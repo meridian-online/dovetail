@@ -53,10 +53,12 @@ pub(crate) enum XmlRecordChoice {
     /// lists), so it lands as one row at the root element rather than picking
     /// one list and dropping the rest.
     Crowded { root: String, lists: Vec<String> },
-    /// No eligible repeating record element was chosen (either no element
-    /// repeats with fields, or the only repeating elements are attribute-only
-    /// tags beside other content such as `<link/>` in a one-entry feed), so
-    /// the document lands as one row at its root element.
+    /// No eligible repeating record element was chosen (no element repeats
+    /// with fields, the only repeating elements are short attribute-only tags
+    /// beside other content such as `<link/>` in a one-entry feed, or a short
+    /// lone structured list sits inside a single record beneath outer metadata
+    /// such as two `<author>` children in a one-entry feed), so the document
+    /// lands as one row at its root element.
     Root { path: String },
 }
 
