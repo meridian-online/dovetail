@@ -14,7 +14,7 @@ cd dovetail
 cargo install --path crates/dovetail --locked
 ```
 
-The build compiles DuckDB into the binary, so the first build takes a few minutes and needs no separate DuckDB installation. Running the `.sql` files that `survey` emits uses your own `duckdb` CLI.
+The build compiles DuckDB into the binary, so the first build takes a few minutes and needs no separate DuckDB installation. Running the SQL that `survey` prints uses your own `duckdb` CLI.
 
 ## First use
 
@@ -78,15 +78,15 @@ SELECT * FROM read_csv('tests/fixtures/csv-simple/data.csv', header = true, deli
 }
 ```
 
-That prints the detection verdict, a standalone DuckDB load, and a Frictionless Data Package descriptor typed with FineType. Run `dovetail --help` or `dovetail <command> --help` for full options, or follow the worked example at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail).
+That prints the detection verdict, a standalone DuckDB load, and a Frictionless Data Package descriptor typed with FineType to stdout (`survey` writes no files). Copy the SQL block into a file such as `data.sql` and run it with `duckdb` from the repository root to load the `data` table, or follow the worked example at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail). Run `dovetail --help` or `dovetail <command> --help` for full options.
 
 ## Commands
 
-- **`dovetail survey <paths...>`** - Detects each file's format and row structure, emitting a standalone `.sql` load and a Frictionless `datapackage.json` descriptor. Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing, while `.xml` files are held for confirmation ([docs/nested-unpicking.md](docs/nested-unpicking.md)).
+- **`dovetail survey <paths...>`** - Detects each file's format and row structure, printing a standalone DuckDB SQL load and a Frictionless Data Package descriptor to stdout (writing no files). Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing, while `.xml` files are held for confirmation ([docs/nested-unpicking.md](docs/nested-unpicking.md)).
 - **`dovetail relate <db> [--out <path>] [--no-unpick]`** - Unpicks nested columns (unless `--no-unpick` is set), discovers and verifies foreign keys, classifies each table's role (`entity`, `event`, `reference`, `bridge`, `snapshot`, or `unclear`), and proposes lookup folds and table combinations. Prints views for proposed tables and constraint DDL for accepted joins, and can write `foreignKeys` into a `datapackage.json` with `--out` ([docs/table-roles.md](docs/table-roles.md), [docs/nested-unpicking.md](docs/nested-unpicking.md)).
 - **`dovetail model --db <duckdb> --pass <sample|full> --out <file>`** - Writes an Apache Ossie semantic model of a loaded DuckDB from a quick `sample` pass or verifies a proposal on every row in the `full` pass, carrying table roles, join grades and evidence, and unpicking decisions (`--no-unpick` models tables as they landed) ([docs/ossie-model.md](docs/ossie-model.md)).
 - **`dovetail enrich <db> --lake <[alias=]path-or-url>`** - Reads DuckLake catalogues' `meta.descriptors` and `meta.fields`, narrows candidate reference keys by FineType label and field constraints before reading lake data, confirms matches with a sampled semi-join, and prints suggested `LEFT JOIN` queries and enrichment columns ([docs/lake-enrichment.md](docs/lake-enrichment.md)).
-- **`dovetail jaq <program> <file>`** - Runs a jq program through the embedded, pinned `jaq` engine and emits NDJSON, so emitted scripts and manual runs use the same engine.
+- **`dovetail jaq <program> <file>`** - Runs a jq program through the embedded, pinned `jaq` engine and emits NDJSON, so scripts that call it do not depend on a system `jq`.
 
 Inside DuckDB, `LOAD 'dovetail.duckdb_extension'` exposes the same measurement, unpicking, relationship, role, and enrichment logic as seven table functions (`dovetail_columns`, `dovetail_relate`, `dovetail_roles`, `dovetail_folds`, `dovetail_combinations`, `dovetail_unpick`, and `dovetail_enrich`); see [docs/duckdb-extension.md](docs/duckdb-extension.md).
 
