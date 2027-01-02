@@ -132,10 +132,11 @@ pub enum LandingStep {
     /// The repeating XML element path chosen as the rows (`record_element`),
     /// or the root element when the document stays one row. When `crowded` is
     /// non-empty, those repeating lists each hold records so picking one would
-    /// drop the rest. When `omitted` is non-empty, those sibling elements
-    /// along the ancestor path lie outside the chosen record element and are
-    /// not loaded. When `scan_truncated` is true, the bounded tag scan stopped
-    /// before EOF so `omitted` covers only the scanned prefix.
+    /// drop the rest. When `omitted` is non-empty, those non-`xmlns` ancestor
+    /// attributes and sibling elements along the ancestor path lie outside the
+    /// chosen record element and are not loaded. When `scan_truncated` is true,
+    /// the bounded tag scan stopped before EOF so `omitted` covers only the
+    /// scanned prefix.
     RecordElement {
         path: String,
         crowded: Vec<String>,
@@ -1663,7 +1664,7 @@ fn check_and_record_webbed_state(
     let changed = match &previous {
         Some(prev) if prev != current => {
             warnings.transient.push(format!(
-                "webbed changed from {} to {}; an updated community extension may read the same XML file differently",
+                "webbed changed from {} to {}; a different version of the community extension may read the same XML file differently",
                 prev.label(),
                 current.label()
             ));
@@ -1674,7 +1675,7 @@ fn check_and_record_webbed_state(
     };
     if !current.version.is_empty() && current.version != WEBBED_TESTED_VERSION {
         warnings.stable.push(format!(
-            "webbed is {} (dovetail was tested with {WEBBED_TESTED_VERSION}); an updated community extension may read XML differently",
+            "webbed is {} (dovetail was tested with {WEBBED_TESTED_VERSION}); a different version of the community extension may read XML differently (run `FORCE INSTALL webbed FROM community;` in DuckDB to refresh it)",
             current.version
         ));
     }
@@ -1891,23 +1892,28 @@ mod tests {
             "{warnings:?}"
         );
 
-        // Newer version string: transient change warning + stable version warning.
-        let v2 = WebbedRecord {
-            version: "v2.99.0".to_string(),
-            sha256: Some("eeee5555ffff6666".to_string()),
-        };
-        let warnings = check_and_record_webbed_state(Some(&state), &v2);
-        assert_eq!(warnings.transient.len(), 1, "{warnings:?}");
-        assert_eq!(warnings.stable.len(), 1, "{warnings:?}");
-        assert!(
-            warnings.transient[0].contains("webbed changed from"),
-            "{warnings:?}"
-        );
-        assert!(warnings.stable[0].contains("v2.99.0"), "{warnings:?}");
-        assert!(
-            warnings.stable[0].contains(WEBBED_TESTED_VERSION),
-            "{warnings:?}"
-        );
+        // Older or newer version string: transient change warning + stable
+        // version warning with refresh instructions (accurate in either direction).
+        for version in ["v2.17.0", "v2.99.0"] {
+            let other = WebbedRecord {
+                version: version.to_string(),
+                sha256: Some(format!("hash-{version}")),
+            };
+            let warnings = check_and_record_webbed_state(Some(&state), &other);
+            assert_eq!(warnings.transient.len(), 1, "{version}: {warnings:?}");
+            assert_eq!(warnings.stable.len(), 1, "{version}: {warnings:?}");
+            assert!(
+                warnings.transient[0].contains("webbed changed from"),
+                "{version}: {warnings:?}"
+            );
+            assert!(
+                warnings.stable[0].contains(version)
+                    && warnings.stable[0].contains(WEBBED_TESTED_VERSION)
+                    && warnings.stable[0].contains("a different version")
+                    && warnings.stable[0].contains("FORCE INSTALL webbed FROM community;"),
+                "{version}: {warnings:?}"
+            );
+        }
     }
 
     #[test]

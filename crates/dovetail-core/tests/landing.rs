@@ -631,7 +631,11 @@ fn xml_rss_config_flat_and_broken_shapes() {
             landing.steps.contains(&LandingStep::RecordElement {
                 path: "/rss/channel/item".into(),
                 crowded: Vec::new(),
-                omitted: vec!["/rss/channel/title".into(), "/rss/channel/language".into()],
+                omitted: vec![
+                    "/rss/@version".into(),
+                    "/rss/channel/title".into(),
+                    "/rss/channel/language".into(),
+                ],
                 scan_truncated: false,
             }),
             "{:?}",
@@ -640,7 +644,7 @@ fn xml_rss_config_flat_and_broken_shapes() {
         assert!(
             landing
                 .sql
-                .contains("leaves out: /rss/channel/title, /rss/channel/language"),
+                .contains("leaves out: /rss/@version, /rss/channel/title, /rss/channel/language"),
             "{}",
             landing.sql
         );

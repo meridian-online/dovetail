@@ -37,10 +37,11 @@ pub(crate) enum XmlRecordChoice {
     /// One repeating non-mixed element with fields whose ancestors each appear
     /// once and hold no mixed content (e.g. `/rss/channel/item`,
     /// `/PubmedArticleSet/PubmedArticle`, `/labels/label`). `omitted` lists
-    /// any direct sibling elements along the ancestor path seen outside the
-    /// chosen element (empty for plain wrappers). `scan_truncated` is true
-    /// when the scan stopped at the byte budget before reaching EOF, so
-    /// elements after the scanned prefix may also have been left out.
+    /// any non-`xmlns` attributes on ancestors and direct sibling elements
+    /// along the ancestor path seen outside the chosen element (empty for plain
+    /// wrappers with no non-`xmlns` attributes). `scan_truncated` is true when
+    /// the scan stopped at the byte budget before reaching EOF, so elements
+    /// after the scanned prefix may also have been left out.
     Repeating {
         path: String,
         seen: u64,
@@ -81,6 +82,10 @@ struct Node {
     count: u64,
     has_child_element: bool,
     has_attr: bool,
+    /// Non-`xmlns` attribute names seen on this node's first occurrence (used
+    /// when this node is a single-occurrence ancestor of the chosen row
+    /// element).
+    attrs: Vec<String>,
     has_text: bool,
     mixed: bool,
 }
@@ -236,10 +241,32 @@ fn open(nodes: &mut Vec<Node>, stack: &mut Vec<Frame>, e: &BytesStart<'_>) -> bo
     if let Some(frame) = stack.last_mut() {
         frame.saw_child = true;
     }
-    if !nodes[id].has_attr {
-        // Disable duplicate-attribute checks (RUSTSEC-2026-0194): this bounded
-        // tag-tree scan does not validate XML syntax, which webbed enforces
-        // afterwards, and avoids quadratic work on tags with many xmlns:* pairs.
+    // Disable duplicate-attribute checks (RUSTSEC-2026-0194): this bounded
+    // tag-tree scan does not validate XML syntax, which webbed enforces
+    // afterwards, and avoids quadratic work on tags with many xmlns:* pairs.
+    // On a node's first occurrence we collect its non-`xmlns` attribute names
+    // so omitted ancestor attributes (e.g. `<Cube time="..."/>`) are reported;
+    // any candidate's ancestors must have `count == 1`, so later occurrences
+    // only need to set `has_attr` once.
+    if nodes[id].count == 1 {
+        const MAX_RECORDED_ATTRS: usize = 64;
+        for attr in e.attributes().with_checks(false) {
+            let Ok(attr) = attr else {
+                return false;
+            };
+            let key = attr.key.into_inner();
+            if !is_xmlns(key) {
+                nodes[id].has_attr = true;
+                if nodes[id].attrs.len() < MAX_RECORDED_ATTRS {
+                    if let Ok(name) = std::str::from_utf8(key) {
+                        if !nodes[id].attrs.iter().any(|existing| existing == name) {
+                            nodes[id].attrs.push(name.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    } else if !nodes[id].has_attr {
         for attr in e.attributes().with_checks(false) {
             let Ok(attr) = attr else {
                 return false;
@@ -303,10 +330,11 @@ fn node_path(nodes: &[Node], mut id: usize) -> String {
     format!("/{}", parts.join("/"))
 }
 
-/// Direct sibling elements along the ancestor chain from root down to `target`
-/// that lie outside the chosen `target` path (in document order). Empty for a
-/// plain wrapper such as `<records><record>...</record></records>`.
-fn omitted_siblings(nodes: &[Node], target: usize) -> Vec<String> {
+/// Non-`xmlns` attributes on ancestors and direct sibling elements along the
+/// ancestor chain from root down to `target` that lie outside the chosen
+/// `target` path (in document order). Empty for a plain wrapper with no
+/// non-`xmlns` attributes such as `<records><record>...</record></records>`.
+fn omitted_along_path(nodes: &[Node], target: usize) -> Vec<String> {
     let mut chain = Vec::new();
     let mut cur = target;
     while cur != 0 {
@@ -317,6 +345,10 @@ fn omitted_siblings(nodes: &[Node], target: usize) -> Vec<String> {
     let mut omitted = Vec::new();
     for pair in chain.windows(2) {
         let (ancestor, on_path) = (pair[0], pair[1]);
+        let ancestor_path = node_path(nodes, ancestor);
+        for attr in &nodes[ancestor].attrs {
+            omitted.push(format!("{ancestor_path}/@{attr}"));
+        }
         for &child in &nodes[ancestor].order {
             if child != on_path {
                 omitted.push(node_path(nodes, child));
@@ -324,6 +356,27 @@ fn omitted_siblings(nodes: &[Node], target: usize) -> Vec<String> {
         }
     }
     omitted
+}
+
+/// How many ancestor levels along the chain from root down to `target` have at
+/// least one sibling element outside the chosen path. Plain wrappers have 0,
+/// a feed/envelope with metadata beside its items has 1, and a repeating child
+/// inside a single record inside a feed with metadata has 2 or more.
+fn omitted_sibling_levels(nodes: &[Node], target: usize) -> usize {
+    let mut chain = Vec::new();
+    let mut cur = target;
+    while cur != 0 {
+        chain.push(cur);
+        cur = nodes[cur].parent;
+    }
+    chain.reverse();
+    chain
+        .windows(2)
+        .filter(|pair| {
+            let (ancestor, on_path) = (pair[0], pair[1]);
+            nodes[ancestor].order.iter().any(|&child| child != on_path)
+        })
+        .count()
 }
 
 /// Whether `candidate` is an attribute-only repeating element whose parent
@@ -385,7 +438,7 @@ fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
             .collect();
         if standalone.len() == 1
             && nodes[standalone[0]].count < ENVELOPE_MIN_RATIO as u64
-            && !omitted_siblings(nodes, standalone[0]).is_empty()
+            && omitted_sibling_levels(nodes, standalone[0]) > 0
         {
             Vec::new()
         } else {
@@ -409,10 +462,23 @@ fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
         });
     }
     if let Some(&best) = candidates.first() {
+        // A short lone structured candidate (`< ENVELOPE_MIN_RATIO`) nested
+        // below two or more ancestor levels that carry sibling elements is
+        // typically a repeating child inside a single record (e.g. two
+        // `<author><name/></author>` or structured `<media:content>` elements
+        // inside a one-entry feed). Keep the document at its root rather than
+        // dropping the single record and flipping table shape when a second
+        // record arrives.
+        if nodes[best].has_child_element
+            && nodes[best].count < ENVELOPE_MIN_RATIO as u64
+            && omitted_sibling_levels(nodes, best) >= 2
+        {
+            return Some(XmlRecordChoice::Root { path: root_path });
+        }
         return Some(XmlRecordChoice::Repeating {
             path: node_path(nodes, best),
             seen: nodes[best].count,
-            omitted: omitted_siblings(nodes, best),
+            omitted: omitted_along_path(nodes, best),
             scan_truncated,
         });
     }
@@ -445,7 +511,11 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/rss/channel/item".into(),
                 seen: 2,
-                omitted: vec!["/rss/channel/title".into(), "/rss/channel/language".into()],
+                omitted: vec![
+                    "/rss/@version".into(),
+                    "/rss/channel/title".into(),
+                    "/rss/channel/language".into(),
+                ],
                 scan_truncated: false,
             })
         );
@@ -553,7 +623,35 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/Envelope/Cube/Cube/Cube".into(),
                 seen: 25,
-                omitted: vec!["/Envelope/subject".into(), "/Envelope/Sender".into()],
+                omitted: vec![
+                    "/Envelope/subject".into(),
+                    "/Envelope/Sender".into(),
+                    "/Envelope/Cube/Cube/@time".into(),
+                ],
+                scan_truncated: false,
+            })
+        );
+
+        // Non-xmlns attributes on a wrapper ancestor are reported in omitted,
+        // while plain wrappers with only xmlns declarations report nothing.
+        let dated_rates =
+            br#"<rates date="2026-12-01"><rate cur="USD" val="1.1"/><rate cur="GBP" val="0.8"/></rates>"#;
+        assert_eq!(
+            pick(dated_rates),
+            Some(XmlRecordChoice::Repeating {
+                path: "/rates/rate".into(),
+                seen: 2,
+                omitted: vec!["/rates/@date".into()],
+                scan_truncated: false,
+            })
+        );
+        let xmlns_rates = br#"<rates xmlns="https://example.com/rates"><rate cur="USD" val="1.1"/><rate cur="GBP" val="0.8"/></rates>"#;
+        assert_eq!(
+            pick(xmlns_rates),
+            Some(XmlRecordChoice::Repeating {
+                path: "/rates/rate".into(),
+                seen: 2,
+                omitted: Vec::new(),
                 scan_truncated: false,
             })
         );
@@ -685,6 +783,45 @@ mod tests {
                 path: "/rss".into(),
             })
         );
+
+        // One-item RSS feed whose sole <item> holds repeating structured
+        // <media:content> elements: must stay at /rss rather than dropping
+        // the item's title and flipping table shape once a second item arrives.
+        let rss_structured_media =
+            br#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <title>Feed</title>
+    <item>
+      <title>Photo essay</title>
+      <media:content url="https://example.com/1.jpg"><media:title>One</media:title></media:content>
+      <media:content url="https://example.com/2.jpg"><media:title>Two</media:title></media:content>
+    </item>
+  </channel>
+</rss>"#;
+        assert_eq!(
+            pick(rss_structured_media),
+            Some(XmlRecordChoice::Root {
+                path: "/rss".into(),
+            })
+        );
+
+        // One-entry Atom feed with two structured <author><name/></author>
+        // children: must stay at /feed rather than landing two author rows.
+        let atom_two_authors = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Updates</title>
+  <entry>
+    <id>1</id>
+    <title>Joint post</title>
+    <author><name>Ada</name></author>
+    <author><name>Bob</name></author>
+  </entry>
+</feed>"#;
+        assert_eq!(
+            pick(atom_two_authors),
+            Some(XmlRecordChoice::Root {
+                path: "/feed".into(),
+            })
+        );
     }
 
     #[test]
@@ -742,7 +879,7 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/rss/channel/item".into(),
                 seen: 2,
-                omitted: vec!["/rss/channel/description".into()],
+                omitted: vec!["/rss/@version".into(), "/rss/channel/description".into(),],
                 scan_truncated: false,
             })
         );
