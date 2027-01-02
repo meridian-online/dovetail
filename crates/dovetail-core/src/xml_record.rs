@@ -345,35 +345,6 @@ fn is_standalone_attr_list(nodes: &[Node], candidate: usize) -> bool {
             .all(|&c| is_candidate(nodes, c) && !nodes[c].has_child_element)
 }
 
-/// Whether `nodes` holds any structured branch (a node with child elements)
-/// outside `candidate`'s ancestor chain and outside other standalone
-/// attribute-only list wrappers. Used so a short wrapped attribute-only list
-/// (such as `<links><link/><link/></links>` beside a single `<entry>`) does
-/// not displace a single structured record, while a long attribute-only table
-/// (`>= ENVELOPE_MIN_RATIO`, such as ECB daily rates beside `<Sender>`) or
-/// multiple pure attribute-only containers (`<users>` + `<roles>`) still qualify.
-fn has_external_structured_branch(nodes: &[Node], candidate: usize) -> bool {
-    let mut ancestors = Vec::new();
-    let mut p = nodes[candidate].parent;
-    while p != 0 {
-        ancestors.push(p);
-        p = nodes[p].parent;
-    }
-    let is_attr_wrapper = |id: usize| {
-        !nodes[id].order.is_empty()
-            && nodes[id]
-                .order
-                .iter()
-                .all(|&c| is_candidate(nodes, c) && !nodes[c].has_child_element)
-    };
-    (1..nodes.len()).any(|i| {
-        i != candidate
-            && !ancestors.contains(&i)
-            && nodes[i].has_child_element
-            && !is_attr_wrapper(i)
-    })
-}
-
 fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
     let root = *nodes[0].order.first()?;
     let root_path = node_path(nodes, root);
@@ -382,12 +353,7 @@ fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
     // short attribute-only metadata tags (such as Atom `<link rel=... href=.../>`),
     // while still counting large attribute-only record lists (`>= ENVELOPE_MIN_RATIO`,
     // such as OpenStreetMap `<node id lat lon/>` beside `<way>`) alongside
-    // structured lists so they are never dropped silently. When no structured
-    // list repeats, standalone attribute-only lists compete instead; if a
-    // structured record sits outside the list (such as a single `<entry>` or
-    // ECB `<Sender>`), the attribute-only list needs at least
-    // `ENVELOPE_MIN_RATIO` entries so a short `<links>` wrapper never drops a
-    // single structured record.
+    // structured lists so they are never dropped silently.
     let structured: Vec<usize> = (1..nodes.len())
         .filter(|&i| is_candidate(nodes, i) && nodes[i].has_child_element)
         .collect();
@@ -403,15 +369,28 @@ fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
         combined.extend(large_attr_lists);
         combined
     } else {
-        (1..nodes.len())
+        // When no structured list repeats, collect all standalone
+        // attribute-only lists first so multiple such lists (even at different
+        // wrapper depths) report Crowded together. When only one exists and it
+        // leaves sibling content outside its path (such as a wrapped `<links>`
+        // or `<media:group>` beside a single `<entry>` or `<title>`), require
+        // at least `ENVELOPE_MIN_RATIO` entries so a short attribute-only list
+        // never drops a single record while real rate tables (ECB) still land.
+        let standalone: Vec<usize> = (1..nodes.len())
             .filter(|&i| {
                 is_candidate(nodes, i)
                     && !nodes[i].has_child_element
                     && is_standalone_attr_list(nodes, i)
-                    && (nodes[i].count >= ENVELOPE_MIN_RATIO as u64
-                        || !has_external_structured_branch(nodes, i))
             })
-            .collect()
+            .collect();
+        if standalone.len() == 1
+            && nodes[standalone[0]].count < ENVELOPE_MIN_RATIO as u64
+            && !omitted_siblings(nodes, standalone[0]).is_empty()
+        {
+            Vec::new()
+        } else {
+            standalone
+        }
     };
     // Most repeated first; ties break by document order (lower node id).
     candidates.sort_by_key(|&i| (std::cmp::Reverse(nodes[i].count), i));
@@ -579,14 +558,59 @@ mod tests {
             })
         );
 
-        // Wrapped short attribute-only list beside a single structured record:
-        // must stay at /feed rather than discarding <entry> for two <link/>s.
+        // Two attribute-only lists at different wrapper depths still report Crowded.
+        let nested_wrappers = br#"<config>
+  <security><users><user id="1"/><user id="2"/></users></security>
+  <roles><role id="1"/><role id="2"/></roles>
+</config>"#;
+        assert_eq!(
+            pick(nested_wrappers),
+            Some(XmlRecordChoice::Crowded {
+                root: "/config".into(),
+                lists: vec![
+                    "/config/security/users/user".into(),
+                    "/config/roles/role".into(),
+                ],
+            })
+        );
+
+        // Wrapped short attribute-only list beside a single structured record
+        // (whether sibling or nested inside the single record beside a scalar
+        // leaf such as `<title>`): must stay at root rather than dropping it.
         let wrapped_links = br#"<feed>
   <entry><title>T</title><author><name>N</name></author></entry>
   <links><link href="a"/><link href="b"/></links>
 </feed>"#;
         assert_eq!(
             pick(wrapped_links),
+            Some(XmlRecordChoice::Root {
+                path: "/feed".into(),
+            })
+        );
+
+        let wrapped_media = br#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>T</title>
+      <media:group>
+        <media:content url="1"/>
+        <media:content url="2"/>
+      </media:group>
+    </item>
+  </channel>
+</rss>"#;
+        assert_eq!(
+            pick(wrapped_media),
+            Some(XmlRecordChoice::Root {
+                path: "/rss".into(),
+            })
+        );
+
+        let nested_links = br#"<feed>
+  <entry><title>T</title><links><link href="a"/><link href="b"/></links></entry>
+</feed>"#;
+        assert_eq!(
+            pick(nested_links),
             Some(XmlRecordChoice::Root {
                 path: "/feed".into(),
             })
