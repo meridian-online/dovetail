@@ -93,28 +93,38 @@ structure, emits a standalone .sql load plus a datapackage.json descriptor, and
 reports which fallback-ladder rung it chose and why. Under-confident detections
 are surfaced for confirmation rather than emitted blind.
 
-A JSON, NDJSON, GeoJSON or Parquet file with a nested column or a wrapper is
-landed through DuckDB first: a bounded probe (at most 10,000 rows, nothing
-installed) reads it, unwraps a .json envelope's list of objects into rows with
-the rest in a header struct (a document holding two such lists lands as its one
-row, and says why), re-reads an exploded struct with map_inference_threshold = 1
-(which applies to the whole file), reads a discriminated payload as JSON cast
-to VARIANT, and reads a struct of like records under names that are data (one
-per platform, say) as a map from name to JSON. Such a struct is the one thing
-read past the 10,000 rows: that column is checked over the whole file first,
-and lands as inferred if any value is not a map. The load itself infers over
-every row, so the table may hold columns the descriptor does not list, or a
-column of another type; the .sql header says so, and says when the probe had
-to skip rows it could not read.
-The report prints one line per step and note, and the emitted .sql names
-dovetail's and DuckDB's versions, each step and note. Flat files load as
-before; one the probe cannot read gains one line saying so. XML is held for
-confirmation: it needs DuckDB's community webbed extension, which no release
-pins.
+A JSON, NDJSON, GeoJSON, Parquet or XML file is landed through DuckDB first
+(JSON, NDJSON and Parquet when nested or wrapped; GeoJSON and XML always).
+For non-XML files, a bounded probe (at most 10,000 rows, nothing installed)
+reads it, unwraps a .json envelope's list of objects into rows with the rest in
+a header struct (a document holding two such lists lands as its one row, and
+says why), re-reads an exploded struct with map_inference_threshold = 1 (which
+applies to the whole file), reads a discriminated payload as JSON cast to
+VARIANT, and reads a struct of like records under names that are data (one per
+platform, say) as a map from name to JSON. Such a struct is the one thing read
+past the 10,000 rows: that column is checked over the whole file first, and
+lands as inferred if any value is not a map. For XML, dovetail picks the repeating row element (or the root element when no
+element repeats, when two or more lists of records repeat, when the only
+repeating elements are attribute-only tags beside other content, or when a
+short repeating list sits inside a single record beneath outer metadata, naming
+any ancestor attributes and sibling elements left outside a chosen repeating
+element), downloads DuckDB's community webbed extension on first use (saying
+so, recording its version and SHA-256, and warning if they change), and reads
+every record as text first (inference_mode := 'sax', all_varchar := true) so a
+late field is not lost; where webbed has no build (such as Intel Macs), XML
+stays unread. The load itself infers over every row, so the table may hold columns
+the descriptor does not list, or a column of another type; the .sql header says
+so, and says when the probe had to skip rows it could not read.
+The report prints one line per step, note and warning, and the emitted .sql
+names dovetail's and DuckDB's versions, each step, each note and any mismatch
+with the tested webbed version (while a first-use download notice appears in
+the report, and a version or hash change since the last run appears in the
+report and on stderr, so re-surveying emits identical SQL). Flat non-XML files
+load as before; one the probe cannot read gains one line saying so.
 
 ARGS:
     <paths...>                One or more input files (csv, tsv, parquet, ndjson,
-                              json, geojson; xml is held).
+                              json, geojson, xml).
 
 OPTIONS:
     --nominations <file>       A declaration file naming a column's type by file
@@ -431,6 +441,9 @@ fn run_survey(paths: &[PathBuf], nominations: Option<&Nominations>) -> ExitCode 
             nominations,
         ) {
             Ok(report) => {
+                for warning in &report.warnings {
+                    eprintln!("dovetail survey: warning: {warning}");
+                }
                 print!("{}", report.render());
                 if let Outcome::Emitted {
                     sql, descriptor, ..

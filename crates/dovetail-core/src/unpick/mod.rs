@@ -485,6 +485,13 @@ fn score<'a>(ev: &'a NestedColumnEvidence, cx: &Context) -> Scored<'a> {
         );
         return s;
     }
+    if ev.beside_text {
+        s.guard(
+            "inline_markup",
+            "inline formatting beside #text, which already holds the element's text".into(),
+        );
+        return s;
+    }
     match ev.shape {
         Shape::Variant | Shape::Union => s.guard(
             "discriminated_union",
@@ -1313,6 +1320,7 @@ mod tests {
             fields: Vec::new(),
             all_fields_same_type: false,
             field_names_look_like_values: false,
+            beside_text: false,
             key_overlaps: Vec::new(),
             inner_ids: Vec::new(),
             parallel_group: Vec::new(),

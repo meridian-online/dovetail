@@ -25,7 +25,7 @@ fn sql_str(s: &str) -> String {
 }
 
 /// Build the `read_*` table function call for a detection, with the parameters
-/// the detector resolved. XML has none: survey holds it.
+/// the detector resolved. XML lands through [`crate::landing`] instead.
 fn read_call(det: &Detection, source: &str) -> Option<String> {
     Some(match det.format {
         Format::Csv => format!("read_csv({}, header = true, delim = ',')", sql_str(source)),
@@ -76,7 +76,9 @@ pub fn emit_sql(
     sql.push('\n');
 
     let Some(read) = read_call(det, source) else {
-        sql.push_str("-- XML is held for confirmation: no load is emitted\n");
+        sql.push_str(
+            "-- XML is landed through DuckDB's webbed extension; no flat load is emitted\n",
+        );
         return sql;
     };
     let table = quote_ident(table_name);

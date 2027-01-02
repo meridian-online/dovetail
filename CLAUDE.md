@@ -19,7 +19,10 @@ brightfield (insight — interactive visualisation).
   `datapackage.json` descriptor plus the executable load, a standalone `.sql`.
   An arcform `.yaml` for files that need a non-SQL step is planned, not built.
   A wrapped or nested JSON, NDJSON, GeoJSON or Parquet file is landed as rows
-  through a bounded DuckDB probe; XML is held. Read `docs/nested-unpicking.md`
+  through a bounded DuckDB probe; an XML file is landed through DuckDB's
+  community `webbed` extension (downloaded on first use, reading every record as
+  text with dovetail choosing the row element; left unread where `webbed` has
+  no build). Read `docs/nested-unpicking.md`
   before changing how files are landed.
 - `dovetail relate` — run relationship discovery across DuckDB tables to find
   candidate joins. Each edge carries evidence (value overlap, cardinality,

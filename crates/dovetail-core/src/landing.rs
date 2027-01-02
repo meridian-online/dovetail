@@ -39,7 +39,8 @@
 //!
 //! The probe reads at most [`PROBE_ROWS`] rows, with `sample_size` pinned to
 //! the same number, and every other decision is made on those rows. The emitted load
-//! infers over the whole file (`sample_size = -1`) wherever its reader infers,
+//! infers over the whole file (`sample_size = -1` for JSON, `inference_mode := 'sax'`
+//! for XML) wherever its reader infers,
 //! so a key first seen after the probed rows still lands; the descriptor lists
 //! the probe's columns, and the header and the report say the table may hold
 //! more, and that a column's type may differ. The VARIANT and map reads pin
@@ -47,19 +48,30 @@
 //! so the other columns infer over the whole file too; that load sets
 //! `preserve_insertion_order = true` first, and its header says so. A probe that cannot
 //! read every row it reads tries again with `ignore_errors = true`, drops the
-//! all-NULL rows that leaves, and says so; the load never ignores errors. The
-//! probe never installs or autoloads an extension. XML is held: [`land`] refuses it
-//! without touching the engine.
+//! all-NULL rows that leaves, and says so; the load never ignores errors.
+//!
+//! Non-XML probes never install or autoload an extension. XML is the one
+//! exception: [`land`] chooses the repeating row element from a bounded scan of
+//! the file's tag tree, downloads DuckDB's community `webbed` extension on
+//! first use (saying so, recording its version and SHA-256, and warning when
+//! they change), and reads every record as text (`all_varchar := true`). Where
+//! `webbed` has no build (such as Intel Macs) or cannot be installed, XML stays
+//! unread.
 
 use std::fmt;
-use std::path::Path;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use duckdb::Connection;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::nested_evidence::VALUE_NAMES_MIN_FIELDS;
 use crate::nested_type::{parse_type, path_sql, path_text, NestedType};
 use crate::relate::quote;
 use crate::unpick_run::ENVELOPE_MIN_RATIO;
+use crate::xml_record::{pick_record_element, XmlRecordChoice};
 
 /// Rows the probe reads.
 pub const PROBE_ROWS: u64 = 10_000;
@@ -90,14 +102,47 @@ const KEYED_TYPE: &str = "MAP(VARCHAR, JSON)";
 /// survey to type, as many as the detector types a column from.
 pub const TYPING_SAMPLE_VALUES: usize = 50;
 
-/// Why survey does not land XML.
-pub const XML_HELD: &str = "XML needs DuckDB's community webbed extension, which no release pins; load it yourself with read_xml and run dovetail relate over the result";
+/// The version of DuckDB's community `webbed` extension this build was tested
+/// with. Community extensions cannot be pinned by URL, so dovetail records the
+/// version and SHA-256 it loads and warns when they change.
+pub const WEBBED_TESTED_VERSION: &str = "v2.19.0";
+
+/// Environment variable overriding the file where dovetail records the last
+/// seen `webbed` version and SHA-256. Defaults to `$XDG_STATE_HOME/dovetail/webbed.json`
+/// (or `$HOME/.local/state/dovetail/webbed.json` on Unix,
+/// `$LOCALAPPDATA/dovetail/webbed.json` on Windows).
+pub const WEBBED_STATE_ENV: &str = "DOVETAIL_WEBBED_STATE";
+
+/// Serialises `INSTALL webbed FROM community` and state-file updates across
+/// threads in the same process so parallel callers do not race on a cold cache.
+static WEBBED_LOCK: Mutex<()> = Mutex::new(());
 
 /// One decision the probe made, in the order it made them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandingStep {
     /// The table function the load reads with.
     Reader { call: String },
+    /// A DuckDB community extension loaded for the read (`webbed` for XML).
+    Extension {
+        name: String,
+        version: String,
+        sha256: Option<String>,
+        downloaded: bool,
+    },
+    /// The repeating XML element path chosen as the rows (`record_element`),
+    /// or the root element when the document stays one row. When `crowded` is
+    /// non-empty, those repeating lists each hold records so picking one would
+    /// drop the rest. When `omitted` is non-empty, those non-`xmlns` ancestor
+    /// attributes and sibling elements along the ancestor path lie outside the
+    /// chosen record element and are not loaded. When `scan_truncated` is true,
+    /// the bounded tag scan stopped before EOF so `omitted` covers only the
+    /// scanned prefix.
+    RecordElement {
+        path: String,
+        crowded: Vec<String>,
+        omitted: Vec<String>,
+        scan_truncated: bool,
+    },
     /// The rows are the elements of the list at `path`; the envelope's other
     /// top-level fields are folded onto every row in a `header` struct.
     Unwrapped { path: String, header: Vec<String> },
@@ -130,10 +175,93 @@ pub enum LandingStep {
     GeoJsonFeatures,
 }
 
+impl LandingStep {
+    /// Stable, machine-independent text written to the `.sql` provenance header
+    /// (omits run-specific facts such as whether the extension was downloaded
+    /// on this run).
+    fn sql_header_text(&self) -> String {
+        match self {
+            LandingStep::Extension {
+                name,
+                version,
+                sha256,
+                ..
+            } => match sha256 {
+                Some(hash) => format!("extension: {name} {version} (sha256: {hash})"),
+                None => format!("extension: {name} {version}"),
+            },
+            other => other.to_string(),
+        }
+    }
+}
+
 impl fmt::Display for LandingStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             LandingStep::Reader { call } => write!(f, "reader: {call}"),
+            LandingStep::Extension {
+                name,
+                version,
+                sha256,
+                downloaded,
+            } => {
+                let prefix = if *downloaded {
+                    "downloaded DuckDB community extension "
+                } else {
+                    ""
+                };
+                match sha256 {
+                    Some(hash) => write!(f, "extension: {prefix}{name} {version} (sha256: {hash})"),
+                    None => write!(f, "extension: {prefix}{name} {version}"),
+                }
+            }
+            LandingStep::RecordElement {
+                path,
+                crowded,
+                omitted,
+                scan_truncated,
+            } if crowded.is_empty() && omitted.is_empty() => {
+                if *scan_truncated {
+                    write!(
+                        f,
+                        "record element: {path} (scanned prefix only; elements after the scan limit are not listed)"
+                    )
+                } else {
+                    write!(f, "record element: {path}")
+                }
+            }
+            LandingStep::RecordElement {
+                path,
+                crowded,
+                omitted,
+                scan_truncated,
+            } if crowded.is_empty() => {
+                const SHOW: usize = 8;
+                let label = if *scan_truncated {
+                    "leaves out, from scanned prefix"
+                } else {
+                    "leaves out"
+                };
+                if omitted.len() <= SHOW {
+                    write!(
+                        f,
+                        "record element: {path} ({label}: {})",
+                        omitted.join(", ")
+                    )
+                } else {
+                    write!(
+                        f,
+                        "record element: {path} ({label}: {}, and {} more)",
+                        omitted[..SHOW].join(", "),
+                        omitted.len() - SHOW
+                    )
+                }
+            }
+            LandingStep::RecordElement { path, crowded, .. } => write!(
+                f,
+                "record element: {path} (document stays one row; {} each repeat, so choosing one would drop the rest)",
+                crowded.join(", ")
+            ),
             LandingStep::Unwrapped { path, header } if header.is_empty() => {
                 write!(f, "unwrapped: one row per element of {path}")
             }
@@ -192,6 +320,9 @@ pub struct Landing {
     /// The strict probe could not read the file, so it probed again skipping
     /// the rows it could not read.
     pub probe_skipped_rows: bool,
+    /// Warnings raised while landing (such as a community extension changing
+    /// version or hash).
+    pub warnings: Vec<String>,
 }
 
 impl Landing {
@@ -203,6 +334,14 @@ impl Landing {
 }
 
 fn notes(steps: &[LandingStep], skipped: bool) -> Vec<String> {
+    let xml = steps
+        .iter()
+        .any(|s| matches!(s, LandingStep::Reader { call } if call.starts_with("read_xml(")));
+    if xml {
+        return vec![format!(
+            "the descriptor lists the columns DuckDB found in the first {PROBE_ROWS} rows (or the whole file when smaller); the load scans every record as text (inference_mode := 'sax', all_varchar := true) so a late field is not lost"
+        )];
+    }
     let json = steps
         .iter()
         .any(|s| matches!(s, LandingStep::Reader { call } if call.starts_with("read_json(")));
@@ -242,6 +381,17 @@ pub enum LandingError {
     Duckdb(#[from] duckdb::Error),
     #[error("{0}")]
     Held(String),
+    /// DuckDB loaded the extension needed for the file (such as `webbed` for
+    /// XML) but then failed to read it. Carries the steps taken and warnings
+    /// raised before the failure so download notices and extension-change
+    /// warnings are never lost.
+    #[error("DuckDB: {error}")]
+    DuckdbWithContext {
+        #[source]
+        error: duckdb::Error,
+        steps: Vec<LandingStep>,
+        warnings: Vec<String>,
+    },
 }
 
 /// The file extensions survey hands to [`land`] before its detector.
@@ -258,13 +408,13 @@ fn extension(path: &Path) -> Option<String> {
         .map(|e| e.to_ascii_lowercase())
 }
 
-/// Whether survey lands `path` through DuckDB: .geojson and .xml always,
-/// .json/.jsonl/.ndjson/.parquet when the probe finds a nested column or a
-/// wrapper. `None` leaves the file to survey's detector. `table` names the
-/// table the SQL creates.
+/// Whether survey lands `path` through DuckDB: `.geojson` and `.xml` always,
+/// `.json`/`.jsonl`/`.ndjson`/`.parquet` when the probe finds a nested column
+/// or a wrapper. `None` leaves the file to survey's detector. `table` names
+/// the table the SQL creates.
 pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
     let kind = match extension(path).as_deref() {
-        Some("xml") => return Err(LandingError::Held(XML_HELD.to_string())),
+        Some("xml") => Kind::Xml,
         Some("parquet") => Kind::Parquet,
         Some("ndjson" | "jsonl") => Kind::Json("newline_delimited"),
         Some("geojson") => Kind::GeoJson,
@@ -275,6 +425,9 @@ pub fn land(path: &Path, table: &str) -> Result<Option<Landing>, LandingError> {
         }),
         _ => return Ok(None),
     };
+    if kind == Kind::Xml {
+        return land_xml(path, table, None, true, None);
+    }
     match land_as(path, table, kind, false) {
         // A row the reader cannot read stops the strict probe. Probe again
         // skipping such rows, and say so; the load never skips them.
@@ -421,13 +574,100 @@ fn land_as(
     }
     all.extend(unions);
 
-    let sql = render_sql(&probe.version()?, &source, table, &plan, &all, lenient);
+    let sql = render_sql(&probe.version()?, &source, table, &plan, &all, lenient, &[]);
     Ok(Some(Landing {
         sql,
         columns: landed,
         steps: all,
         samples,
         probe_skipped_rows: lenient,
+        warnings: Vec::new(),
+    }))
+}
+
+/// Land an XML file through DuckDB's community `webbed` extension.
+///
+/// `home_dir`, `allow_community` and `state_path` take defaults in production
+/// runs (`None`, `true`, `None`) and are overridden by unit tests to isolate
+/// extension installation, simulate missing platform builds or test
+/// version-change warnings without touching the user's home directory.
+fn land_xml(
+    path: &Path,
+    table: &str,
+    home_dir: Option<&Path>,
+    allow_community: bool,
+    state_path: Option<&Path>,
+) -> Result<Option<Landing>, LandingError> {
+    let source = path.to_string_lossy().into_owned();
+    let probe = Probe::open_xml(home_dir, allow_community)?;
+    let (ext_step, warnings) = probe.ensure_webbed(state_path)?;
+
+    let choice = pick_record_element(path);
+    let mut plan = Plan::new(Kind::Xml, &source);
+    let mut steps = vec![ext_step];
+    if let Some(choice) = choice {
+        plan.read.record_element = Some(choice.path().to_string());
+        let (crowded, omitted, scan_truncated) = match &choice {
+            XmlRecordChoice::Crowded { lists, .. } => (lists.clone(), Vec::new(), false),
+            XmlRecordChoice::Repeating {
+                omitted,
+                scan_truncated,
+                ..
+            } => (Vec::new(), omitted.clone(), *scan_truncated),
+            XmlRecordChoice::Root { .. } => (Vec::new(), Vec::new(), false),
+        };
+        steps.push(LandingStep::RecordElement {
+            path: choice.path().to_string(),
+            crowded,
+            omitted,
+            scan_truncated,
+        });
+    }
+
+    let landed = match probe.describe_text(&plan) {
+        Ok(cols) => cols,
+        Err(error) => {
+            return Err(LandingError::DuckdbWithContext {
+                error,
+                steps,
+                warnings: warnings.all(),
+            });
+        }
+    };
+    let samples = match probe.samples(&landed) {
+        Ok(samples) => samples,
+        Err(error) => {
+            return Err(LandingError::DuckdbWithContext {
+                error,
+                steps,
+                warnings: warnings.all(),
+            });
+        }
+    };
+    let mut all = vec![LandingStep::Reader {
+        call: plan.read.call(Mode::Load),
+    }];
+    all.extend(steps);
+
+    // Only stable provenance warnings (such as differing from the tested
+    // version) go into the emitted `.sql` header; run-specific change warnings
+    // stay on the report and stderr so re-surveying emits identical SQL.
+    let sql = render_sql(
+        &probe.version()?,
+        &source,
+        table,
+        &plan,
+        &all,
+        false,
+        &warnings.stable,
+    );
+    Ok(Some(Landing {
+        sql,
+        columns: landed,
+        steps: all,
+        samples,
+        probe_skipped_rows: false,
+        warnings: warnings.all(),
     }))
 }
 
@@ -449,11 +689,13 @@ enum Kind {
     /// `read_json` with this `format`.
     Json(&'static str),
     GeoJson,
+    /// `read_xml` via DuckDB's community `webbed` extension.
+    Xml,
 }
 
 impl Kind {
     fn is_json(self) -> bool {
-        !matches!(self, Kind::Parquet)
+        matches!(self, Kind::Json(_) | Kind::GeoJson)
     }
 }
 
@@ -467,6 +709,8 @@ struct Read {
     columns: Option<Vec<(String, String)>>,
     /// Probe with `ignore_errors = true`.
     lenient: bool,
+    /// Chosen XML `record_element` path (local names from root, e.g. `/rss/channel/item`).
+    record_element: Option<String>,
 }
 
 /// Whether a query is for the bounded probe or the emitted load.
@@ -484,6 +728,17 @@ impl Read {
         let mut args = vec![path];
         match self.kind {
             Kind::Parquet => return format!("read_parquet({})", args[0]),
+            Kind::Xml => {
+                if let Some(el) = &self.record_element {
+                    args.push(format!("record_element := {}", literal(el)));
+                }
+                match mode {
+                    Mode::Probe => args.push(format!("sample_size := {PROBE_ROWS}")),
+                    Mode::Load => args.push("inference_mode := 'sax'".to_string()),
+                }
+                args.push("all_varchar := true".to_string());
+                return format!("read_xml({})", args.join(", "));
+            }
             Kind::Json(format) => args.push(format!("format = '{format}'")),
             Kind::GeoJson => args.push("geojson = true".to_string()),
         }
@@ -555,6 +810,7 @@ impl Plan {
                 map_threshold_one: false,
                 columns: None,
                 lenient: false,
+                record_element: None,
             },
             unwrap: None,
             variants: Vec::new(),
@@ -644,6 +900,105 @@ impl Probe {
              SET autoload_known_extensions = false;",
         )?;
         Ok(Probe { conn })
+    }
+
+    /// Open a probe for XML: autoinstall and autoload stay off so DuckDB never
+    /// fetches anything silently, while [`Probe::ensure_webbed`] installs and
+    /// loads `webbed` explicitly.
+    fn open_xml(home_dir: Option<&Path>, allow_community: bool) -> Result<Self, duckdb::Error> {
+        let probe = Self::open()?;
+        if let Some(dir) = home_dir {
+            probe.conn.execute_batch(&format!(
+                "SET home_directory = {};",
+                literal(&dir.to_string_lossy())
+            ))?;
+        }
+        if !allow_community {
+            probe
+                .conn
+                .execute_batch("SET allow_community_extensions = false;")?;
+        }
+        Ok(probe)
+    }
+
+    /// Ensure DuckDB's community `webbed` extension is installed and loaded,
+    /// downloading it on first use, hashing the installed file, and comparing
+    /// its version and hash against the last recorded state.
+    fn ensure_webbed(
+        &self,
+        state_override: Option<&Path>,
+    ) -> Result<(LandingStep, WebbedWarnings), LandingError> {
+        let _guard = WEBBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let installed = self.webbed_installed()?;
+        let downloaded = if !installed {
+            self.conn
+                .execute_batch("INSTALL webbed FROM community;")
+                .map_err(|e| {
+                    LandingError::Held(format!(
+                        "XML stays unread: could not install DuckDB's community webbed extension \
+                         (no build for this platform, such as Intel Macs, or offline): {e}"
+                    ))
+                })?;
+            true
+        } else {
+            false
+        };
+        self.conn.execute_batch("LOAD webbed;").map_err(|e| {
+            LandingError::Held(format!(
+                "XML stays unread: could not load DuckDB's community webbed extension: {e}"
+            ))
+        })?;
+
+        let (version, install_path) = self.webbed_metadata()?;
+        let sha256 = if !install_path.is_empty() {
+            sha256_file(Path::new(&install_path)).ok()
+        } else {
+            None
+        };
+        let state_path = state_override
+            .map(PathBuf::from)
+            .or_else(default_webbed_state_path);
+        let warnings = check_and_record_webbed_state(
+            state_path.as_deref(),
+            &WebbedRecord {
+                version: version.clone(),
+                sha256: sha256.clone(),
+            },
+        );
+        Ok((
+            LandingStep::Extension {
+                name: "webbed".to_string(),
+                version,
+                sha256,
+                downloaded,
+            },
+            warnings,
+        ))
+    }
+
+    fn webbed_installed(&self) -> Result<bool, duckdb::Error> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT installed FROM duckdb_extensions() WHERE extension_name = 'webbed'")?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok(row.get::<_, bool>(0)?)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn webbed_metadata(&self) -> Result<(String, String), duckdb::Error> {
+        let mut stmt = self.conn.prepare(
+            "SELECT coalesce(extension_version, ''), coalesce(install_path, '') \
+             FROM duckdb_extensions() WHERE extension_name = 'webbed'",
+        )?;
+        let mut rows = stmt.query([])?;
+        if let Some(row) = rows.next()? {
+            Ok((row.get(0)?, row.get(1)?))
+        } else {
+            Ok((String::new(), String::new()))
+        }
     }
 
     /// DuckDB's version and source id, as `pragma_version()` gives them.
@@ -1214,6 +1569,187 @@ fn widest_struct(ty: &NestedType) -> usize {
     }
 }
 
+/// The last `webbed` version and SHA-256 dovetail recorded, persisted so a
+/// change in the community registry raises a warning on the next survey.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct WebbedRecord {
+    version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+impl WebbedRecord {
+    fn label(&self) -> String {
+        let ver = if self.version.is_empty() {
+            "unknown"
+        } else {
+            &self.version
+        };
+        match &self.sha256 {
+            Some(hash) => format!("{ver} (sha256: {})", &hash[..hash.len().min(12)]),
+            None => ver.to_string(),
+        }
+    }
+}
+
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn default_webbed_state_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(WEBBED_STATE_ENV) {
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_STATE_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("dovetail").join("webbed.json"));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        if !local.is_empty() {
+            return Some(PathBuf::from(local).join("dovetail").join("webbed.json"));
+        }
+    }
+    let home = std::env::var_os("HOME")?;
+    if home.is_empty() {
+        return None;
+    }
+    Some(
+        PathBuf::from(home)
+            .join(".local")
+            .join("state")
+            .join("dovetail")
+            .join("webbed.json"),
+    )
+}
+
+fn write_webbed_state(path: &Path, record: &WebbedRecord) -> std::io::Result<()> {
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
+    if let Some(dir) = parent {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_string_pretty(record)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let mut tmp = match parent {
+        Some(dir) => tempfile::NamedTempFile::new_in(dir)?,
+        None => tempfile::NamedTempFile::new_in(Path::new("."))?,
+    };
+    tmp.write_all(json.as_bytes())?;
+    tmp.write_all(b"\n")?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Warnings from checking `webbed`'s version and hash, split between
+/// run-specific state transitions (shown in the report and stderr only) and
+/// stable version mismatches against [`WEBBED_TESTED_VERSION`] (also stamped
+/// in the emitted `.sql` header).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct WebbedWarnings {
+    transient: Vec<String>,
+    stable: Vec<String>,
+}
+
+impl WebbedWarnings {
+    fn all(self) -> Vec<String> {
+        let mut out = self.transient;
+        out.extend(self.stable);
+        out
+    }
+}
+
+/// Compare `current` against any previously recorded `webbed` version/SHA-256
+/// and against [`WEBBED_TESTED_VERSION`], returning warnings when either
+/// differs, and persist `current` so future runs see it. Only a missing state
+/// file (`ErrorKind::NotFound`) is treated as a silent first run; unreadable,
+/// corrupt, unwritable or unresolvable state paths emit a transient warning so
+/// change tracking never disables itself silently.
+fn check_and_record_webbed_state(
+    state_path: Option<&Path>,
+    current: &WebbedRecord,
+) -> WebbedWarnings {
+    let mut warnings = WebbedWarnings::default();
+    let previous: Option<WebbedRecord> = match state_path {
+        None => {
+            warnings.transient.push(
+                "could not resolve a state file path for webbed; version and hash changes will not be tracked"
+                    .to_string(),
+            );
+            None
+        }
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(record) => Some(record),
+                Err(e) => {
+                    warnings.transient.push(format!(
+                        "could not parse webbed state at {}: {e}; previous version could not be checked",
+                        path.display()
+                    ));
+                    None
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                warnings.transient.push(format!(
+                    "could not read webbed state at {}: {e}; previous version could not be checked",
+                    path.display()
+                ));
+                None
+            }
+        },
+    };
+    let changed = match &previous {
+        Some(prev) if prev != current => {
+            warnings.transient.push(format!(
+                "webbed changed from {} to {}; a different version of the community extension may read the same XML file differently",
+                prev.label(),
+                current.label()
+            ));
+            true
+        }
+        Some(_) => false,
+        None => true,
+    };
+    if !current.version.is_empty() && current.version != WEBBED_TESTED_VERSION {
+        warnings.stable.push(format!(
+            "webbed is {} (dovetail was tested with {WEBBED_TESTED_VERSION}); a different version of the community extension may read XML differently (run `FORCE INSTALL webbed FROM community;` in DuckDB to refresh it)",
+            current.version
+        ));
+    }
+    if changed {
+        if let Some(path) = state_path {
+            if let Err(e) = write_webbed_state(path, current) {
+                warnings.transient.push(format!(
+                    "could not record webbed state at {}: {e}; future version changes will not be detected",
+                    path.display()
+                ));
+            }
+        }
+    }
+    warnings
+}
+
 /// The emitted `.sql`: a provenance header naming what produced it, then the
 /// load.
 fn render_sql(
@@ -1223,6 +1759,7 @@ fn render_sql(
     plan: &Plan,
     steps: &[LandingStep],
     skipped: bool,
+    warnings: &[String],
 ) -> String {
     let one_line = |s: &str| s.replace('\r', "\\r").replace('\n', "\\n");
     let mut sql = String::new();
@@ -1235,12 +1772,19 @@ fn render_sql(
     sql.push_str(&format!("-- source: {}\n", one_line(source)));
     sql.push_str("-- rung: sql\n");
     for step in steps {
-        sql.push_str(&format!("-- step: {}\n", one_line(&step.to_string())));
+        sql.push_str(&format!("-- step: {}\n", one_line(&step.sql_header_text())));
     }
     for note in notes(steps, skipped) {
         sql.push_str(&format!("-- note: {note}\n"));
     }
+    for warning in warnings {
+        sql.push_str(&format!("-- warning: {}\n", one_line(warning)));
+    }
     sql.push('\n');
+    if plan.read.kind == Kind::Xml {
+        sql.push_str("INSTALL webbed FROM community;\n");
+        sql.push_str("LOAD webbed;\n");
+    }
     if !plan.variants.is_empty() || !plan.keyed.is_empty() {
         sql.push_str("SET preserve_insertion_order = true;\n");
     }
@@ -1360,6 +1904,246 @@ mod tests {
         );
         plan.read.kind = Kind::Parquet;
         assert_eq!(plan.read.call(Mode::Load), "read_parquet('it''s.json')");
+        plan.read.kind = Kind::Xml;
+        plan.read.record_element = Some("/rss/channel/item".into());
+        assert_eq!(
+            plan.read.call(Mode::Probe),
+            "read_xml('it''s.json', record_element := '/rss/channel/item', sample_size := 10000, all_varchar := true)"
+        );
+        assert_eq!(
+            plan.read.call(Mode::Load),
+            "read_xml('it''s.json', record_element := '/rss/channel/item', inference_mode := 'sax', all_varchar := true)"
+        );
+    }
+
+    #[test]
+    fn webbed_state_records_version_and_warns_when_it_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("webbed.json");
+        let v1 = WebbedRecord {
+            version: WEBBED_TESTED_VERSION.to_string(),
+            sha256: Some("aaaa1111bbbb2222".to_string()),
+        };
+        // First run records the version with no warning.
+        assert!(check_and_record_webbed_state(Some(&state), &v1)
+            .all()
+            .is_empty());
+        // Same version and hash again: silent.
+        assert!(check_and_record_webbed_state(Some(&state), &v1)
+            .all()
+            .is_empty());
+
+        // Same version string, different binary hash: warns about the change
+        // (transient only, never polluting the deterministic `.sql` header).
+        let v1_rebuilt = WebbedRecord {
+            version: WEBBED_TESTED_VERSION.to_string(),
+            sha256: Some("cccc3333dddd4444".to_string()),
+        };
+        let warnings = check_and_record_webbed_state(Some(&state), &v1_rebuilt);
+        assert_eq!(warnings.transient.len(), 1, "{warnings:?}");
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+        assert!(
+            warnings.transient[0].contains("webbed changed from"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.transient[0].contains("aaaa1111bbbb"),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.transient[0].contains("cccc3333dddd"),
+            "{warnings:?}"
+        );
+
+        // Older or newer version string: transient change warning + stable
+        // version warning with refresh instructions (accurate in either direction).
+        for version in ["v2.17.0", "v2.99.0"] {
+            let other = WebbedRecord {
+                version: version.to_string(),
+                sha256: Some(format!("hash-{version}")),
+            };
+            let warnings = check_and_record_webbed_state(Some(&state), &other);
+            assert_eq!(warnings.transient.len(), 1, "{version}: {warnings:?}");
+            assert_eq!(warnings.stable.len(), 1, "{version}: {warnings:?}");
+            assert!(
+                warnings.transient[0].contains("webbed changed from"),
+                "{version}: {warnings:?}"
+            );
+            assert!(
+                warnings.stable[0].contains(version)
+                    && warnings.stable[0].contains(WEBBED_TESTED_VERSION)
+                    && warnings.stable[0].contains("a different version")
+                    && warnings.stable[0].contains("FORCE INSTALL webbed FROM community;"),
+                "{version}: {warnings:?}"
+            );
+        }
+
+        // Corrupt state file emits a transient warning (never silently treated
+        // as a first run) while staying out of stable `.sql` header warnings.
+        let corrupt = dir.path().join("corrupt.json");
+        std::fs::write(&corrupt, "{not valid json").unwrap();
+        let warnings = check_and_record_webbed_state(Some(&corrupt), &v1);
+        assert!(
+            warnings
+                .transient
+                .iter()
+                .any(|w| w.contains("could not parse webbed state")),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+
+        // Unwritable state path (under a regular file) emits transient
+        // warnings rather than silently disabling drift detection.
+        let blocker = dir.path().join("regular-file");
+        std::fs::write(&blocker, "x").unwrap();
+        let unwritable = blocker.join("webbed.json");
+        let warnings = check_and_record_webbed_state(Some(&unwritable), &v1);
+        assert!(
+            warnings
+                .transient
+                .iter()
+                .any(|w| w.contains("could not record webbed state")),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+
+        // Unresolvable state path (`None`) warns once transiently.
+        let warnings = check_and_record_webbed_state(None, &v1);
+        assert!(
+            warnings
+                .transient
+                .iter()
+                .any(|w| w.contains("could not resolve a state file path")),
+            "{warnings:?}"
+        );
+        assert!(warnings.stable.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn xml_sql_header_is_identical_whether_webbed_was_downloaded_or_cached() {
+        let mut plan = Plan::new(Kind::Xml, "feed.xml");
+        plan.read.record_element = Some("/rss/channel/item".into());
+        let version = ("v2.0.1".to_string(), "8d78114e90".to_string());
+        let make_steps = |downloaded: bool| {
+            vec![
+                LandingStep::Reader {
+                    call: plan.read.call(Mode::Load),
+                },
+                LandingStep::Extension {
+                    name: "webbed".into(),
+                    version: WEBBED_TESTED_VERSION.into(),
+                    sha256: Some("abcd1234".into()),
+                    downloaded,
+                },
+                LandingStep::RecordElement {
+                    path: "/rss/channel/item".into(),
+                    crowded: Vec::new(),
+                    omitted: vec!["/rss/channel/title".into()],
+                    scan_truncated: false,
+                },
+            ]
+        };
+        let cold = render_sql(
+            &version,
+            "feed.xml",
+            "feed",
+            &plan,
+            &make_steps(true),
+            false,
+            &[],
+        );
+        let warm = render_sql(
+            &version,
+            "feed.xml",
+            "feed",
+            &plan,
+            &make_steps(false),
+            false,
+            &[],
+        );
+        assert_eq!(cold, warm);
+        assert!(!cold.contains("downloaded"), "{cold}");
+        assert!(
+            make_steps(true)[1].to_string().contains("downloaded"),
+            "report still announces the first-use download"
+        );
+    }
+
+    #[test]
+    fn record_element_display_distinguishes_prefix_truncation_and_omissions() {
+        let plain_whole = LandingStep::RecordElement {
+            path: "/records/record".into(),
+            crowded: Vec::new(),
+            omitted: Vec::new(),
+            scan_truncated: false,
+        }
+        .to_string();
+        assert_eq!(plain_whole, "record element: /records/record");
+
+        let plain_truncated = LandingStep::RecordElement {
+            path: "/export/item".into(),
+            crowded: Vec::new(),
+            omitted: Vec::new(),
+            scan_truncated: true,
+        }
+        .to_string();
+        assert!(
+            plain_truncated.contains("scanned prefix only"),
+            "{plain_truncated}"
+        );
+        assert!(!plain_truncated.contains("leaves out"), "{plain_truncated}");
+
+        let omitted_whole = LandingStep::RecordElement {
+            path: "/rss/channel/item".into(),
+            crowded: Vec::new(),
+            omitted: vec!["/rss/channel/title".into()],
+            scan_truncated: false,
+        }
+        .to_string();
+        assert_eq!(
+            omitted_whole,
+            "record element: /rss/channel/item (leaves out: /rss/channel/title)"
+        );
+
+        let omitted_truncated = LandingStep::RecordElement {
+            path: "/rss/channel/item".into(),
+            crowded: Vec::new(),
+            omitted: vec!["/rss/channel/title".into()],
+            scan_truncated: true,
+        }
+        .to_string();
+        assert_eq!(
+            omitted_truncated,
+            "record element: /rss/channel/item (leaves out, from scanned prefix: /rss/channel/title)"
+        );
+    }
+
+    #[test]
+    fn missing_webbed_build_holds_xml_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("empty-home");
+        std::fs::create_dir_all(&home).unwrap();
+        let xml = dir.path().join("sample.xml");
+        std::fs::write(&xml, "<records><record><id>1</id></record></records>").unwrap();
+        // Disabling community extensions with an empty home directory simulates
+        // an environment where `INSTALL webbed FROM community` cannot succeed
+        // (such as a platform with no build, like Intel Macs, or an offline
+        // machine without a cached extension).
+        let err = land_xml(
+            &xml,
+            "sample",
+            Some(&home),
+            false,
+            Some(&dir.path().join("webbed.json")),
+        )
+        .unwrap_err();
+        match err {
+            LandingError::Held(msg) => {
+                assert!(msg.contains("webbed"), "{msg}");
+                assert!(msg.contains("XML stays unread"), "{msg}");
+            }
+            other => panic!("expected Held, got {other:?}"),
+        }
     }
 
     /// A field populated only in rows without a kind gives no kind a second

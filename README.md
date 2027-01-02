@@ -82,7 +82,7 @@ SELECT * FROM read_csv('tests/fixtures/csv-simple/data.csv', header = true, deli
 }
 ```
 
-`survey` writes no files. To land that table yourself, save the `CREATE OR REPLACE TABLE` block as `data.sql` and run `duckdb sample.duckdb < data.sql`.
+`survey` writes no output files (surveying an `.xml` file caches DuckDB's `webbed` extension and a small version record on disk; see [docs/nested-unpicking.md](docs/nested-unpicking.md)). To land that table yourself, save the `CREATE OR REPLACE TABLE` block as `data.sql` and run `duckdb sample.duckdb < data.sql`.
 
 ### 2. Discover foreign keys and table roles
 
@@ -186,7 +186,7 @@ Run `dovetail --help` or `dovetail <command> --help` for full flag documentation
 
 | Command | What it does |
 |---|---|
-| `dovetail survey <paths...> [--nominations <file>]` | Detects each file's format (CSV, TSV, Parquet, NDJSON, JSON, GeoJSON; XML is held) and row structure, then prints a standalone DuckDB SQL load and Frictionless Data Package 2.0 descriptor to stdout. Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing. |
+| `dovetail survey <paths...> [--nominations <file>]` | Detects each file's format (CSV, TSV, Parquet, NDJSON, JSON, GeoJSON, XML) and row structure, then prints a standalone DuckDB SQL load and Frictionless Data Package 2.0 descriptor to stdout (writing no output files). Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing; `.xml` files are landed through DuckDB's community `webbed` extension (downloaded on first use along with a small version record on disk, reading records as text, and held where `webbed` has no build; see [docs/nested-unpicking.md](docs/nested-unpicking.md) for the state file path and `DOVETAIL_WEBBED_STATE`). |
 | `dovetail relate <duckdb-path> [--out <path>] [--no-unpick]` | Unpicks nested columns (unless `--no-unpick` is set), discovers and verifies foreign keys, classifies each table's role (`entity`, `event`, `reference`, `bridge`, `snapshot`, or `unclear`), and proposes lookup folds and table combinations. Prints views for proposed tables and constraint DDL for accepted joins, and writes `foreignKeys` to a descriptor with `--out`. |
 | `dovetail model --db <duckdb> --pass <sample\|full> --out <file>` | Writes an Apache Ossie semantic model atomically. `--pass sample` proposes from a sample; `--pass full` checks every row (`--verify`, `--packages`, `--base`, `--name`, `--no-unpick`). |
 | `dovetail enrich <duckdb-path> --lake <[alias=]path-or-url>` | Reads DuckLake catalogues' `meta.descriptors` and `meta.fields`, filters candidate reference keys by FineType label and field constraints before scanning lake data, confirms matches by sampled semi-join, and prints suggested `LEFT JOIN` queries and enrichment columns (`--table`, `--column`, `--sample`, `--min-overlap`, `--json`). |
@@ -214,7 +214,7 @@ Within [Meridian](https://meridian.online), Dovetail sits between [FineType](htt
 
 - **Constraint DDL is for reference, not direct execution in DuckDB.** Only the views block of `dovetail relate`'s printed SQL runs as printed: accepted foreign keys are emitted as `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept.
 - **Derived tables use a custom descriptor field.** In a descriptor written by `dovetail relate --out` for a database with nested columns, tables produced by unpicking carry their SQL in `x-dovetailDerived` instead of `path` or `data`, so a strict Frictionless validator rejects that descriptor.
-- **XML files are held for confirmation.** `dovetail survey` does not emit an automatic load for `.xml` files because reading XML requires DuckDB's community `webbed` extension, which no release pins.
+- **XML requires DuckDB's community `webbed` extension.** `dovetail survey` downloads `webbed` on first use (recording its version and SHA-256 and warning if they change) and reads records as text; on platforms where `webbed` has no build (such as Intel Macs), XML files stay unread via suggest-and-confirm.
 - **FineType's DuckDB extension is optional.** Without `DOVETAIL_FINETYPE_EXTENSION` pointing to the pinned release file and `FINETYPE_MODEL_DIR` pointing to its model directory, `relate`, `model`, and `enrich` fall back to Dovetail's deterministic, model-free typing floor and report that fallback in their output.
 - **Local builds only.** Neither the CLI binary nor `dovetail.duckdb_extension` ships as a signed release yet; loading the extension requires a DuckDB session that allows unsigned extensions.
 
