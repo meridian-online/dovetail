@@ -441,10 +441,8 @@ fn run_survey(paths: &[PathBuf], nominations: Option<&Nominations>) -> ExitCode 
             nominations,
         ) {
             Ok(report) => {
-                if let Some(landing) = &report.landing {
-                    for warning in &landing.warnings {
-                        eprintln!("dovetail survey: warning: {warning}");
-                    }
+                for warning in &report.warnings {
+                    eprintln!("dovetail survey: warning: {warning}");
                 }
                 print!("{}", report.render());
                 if let Outcome::Emitted {

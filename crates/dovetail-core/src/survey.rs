@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use crate::datapackage::{assemble, assemble_landed, DataPackage, DataPackageError};
 use crate::detect::{Detector, SampledInput};
 use crate::emit::{emit_sql, DuplicatePolicy};
-use crate::landing::{land, lands_extension, Landing, LandingError};
+use crate::landing::{land, lands_extension, Landing, LandingError, LandingStep};
 use crate::nominations::Nominations;
 use crate::structure::{Column, Detection, Format, Structure};
 
@@ -74,6 +74,13 @@ pub struct SurveyReport {
     pub outcome: Outcome,
     /// How the file was landed through DuckDB, when it was.
     pub landing: Option<Landing>,
+    /// Steps taken before landing failed (for example, downloading and loading
+    /// `webbed` before DuckDB rejected a malformed XML file). Empty when
+    /// `landing` is `Some` or no landing steps ran.
+    pub failed_landing_steps: Vec<LandingStep>,
+    /// Warnings raised while surveying (from either a succeeded or failed
+    /// landing, such as `webbed` changing version or hash).
+    pub warnings: Vec<String>,
     /// Why the landing probe could not read a file the detector then surveyed
     /// on its own, when it could not.
     pub probe_error: Option<String>,
@@ -146,6 +153,8 @@ pub fn survey_file(
         policy,
         outcome,
         landing: None,
+        failed_landing_steps: Vec::new(),
+        warnings: Vec::new(),
         probe_error,
     })
 }
@@ -175,33 +184,61 @@ fn survey_landed(
         .and_then(|e| e.to_str())
         .and_then(Format::from_extension)
         .unwrap_or(Format::Json);
-    let held = |reason: String| SurveyReport {
-        source: path.to_path_buf(),
-        detection: Detection {
-            format,
-            structure: Structure::SingleObject,
-            columns: Vec::new(),
-            confidence: 0.0,
-            duplicate_columns: Vec::new(),
-        },
-        policy,
-        outcome: Outcome::SuggestConfirm { reason },
-        landing: None,
-        probe_error: None,
+    let held = |reason: String, failed_landing_steps: Vec<LandingStep>, warnings: Vec<String>| {
+        SurveyReport {
+            source: path.to_path_buf(),
+            detection: Detection {
+                format,
+                structure: Structure::SingleObject,
+                columns: Vec::new(),
+                confidence: 0.0,
+                duplicate_columns: Vec::new(),
+            },
+            policy,
+            outcome: Outcome::SuggestConfirm { reason },
+            landing: None,
+            failed_landing_steps,
+            warnings,
+            probe_error: None,
+        }
     };
     let landing = match land(path, name) {
         Ok(Some(landing)) => landing,
         Ok(None) => return Ok(Landed::Detector(None)),
-        Err(LandingError::Held(reason)) => return Ok(Landed::Report(Box::new(held(reason)))),
+        Err(LandingError::Held(reason)) => {
+            return Ok(Landed::Report(Box::new(held(
+                reason,
+                Vec::new(),
+                Vec::new(),
+            ))))
+        }
+        Err(LandingError::DuckdbWithContext {
+            error,
+            steps,
+            warnings,
+        }) if format == Format::Xml => {
+            return Ok(Landed::Report(Box::new(held(
+                format!("DuckDB could not read it as XML: {error}"),
+                steps,
+                warnings,
+            ))))
+        }
+        Err(LandingError::DuckdbWithContext { error, .. }) => {
+            return Ok(Landed::Detector(Some(error.to_string())))
+        }
         Err(LandingError::Duckdb(e)) if format == Format::GeoJson => {
-            return Ok(Landed::Report(Box::new(held(format!(
-                "DuckDB could not read it as GeoJSON: {e}"
-            )))))
+            return Ok(Landed::Report(Box::new(held(
+                format!("DuckDB could not read it as GeoJSON: {e}"),
+                Vec::new(),
+                Vec::new(),
+            ))))
         }
         Err(LandingError::Duckdb(e)) if format == Format::Xml => {
-            return Ok(Landed::Report(Box::new(held(format!(
-                "DuckDB could not read it as XML: {e}"
-            )))))
+            return Ok(Landed::Report(Box::new(held(
+                format!("DuckDB could not read it as XML: {e}"),
+                Vec::new(),
+                Vec::new(),
+            ))))
         }
         Err(LandingError::Duckdb(e)) => return Ok(Landed::Detector(Some(e.to_string()))),
     };
@@ -270,6 +307,7 @@ fn survey_landed(
         created,
         nominations,
     )?;
+    let warnings = landing.warnings.clone();
     Ok(Landed::Report(Box::new(SurveyReport {
         source: path.to_path_buf(),
         detection,
@@ -280,6 +318,8 @@ fn survey_landed(
             descriptor,
         },
         landing: Some(landing),
+        failed_landing_steps: Vec::new(),
+        warnings,
         probe_error: None,
     })))
 }
@@ -308,7 +348,7 @@ impl SurveyReport {
                 for note in landing.notes() {
                     s.push_str(&format!("  note: {note}\n"));
                 }
-                for warning in &landing.warnings {
+                for warning in &self.warnings {
                     s.push_str(&format!("  warning: {warning}\n"));
                 }
             }
@@ -329,6 +369,12 @@ impl SurveyReport {
             }
             (Outcome::SuggestConfirm { reason }, _) => {
                 s.push_str(&format!("{src}: suggest-and-confirm — {reason}\n"));
+                for step in &self.failed_landing_steps {
+                    s.push_str(&format!("  step: {step}\n"));
+                }
+                for warning in &self.warnings {
+                    s.push_str(&format!("  warning: {warning}\n"));
+                }
             }
         }
         if let Some(error) = &self.probe_error {

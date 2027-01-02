@@ -698,7 +698,15 @@ fn xml_rss_config_flat_and_broken_shapes() {
         assert_eq!(type_of(&cols, "loc"), "VARCHAR");
         assert_eq!(type_of(&cols, "lastmod"), "VARCHAR");
 
-        // Malformed XML routes to suggest-and-confirm rather than panicking.
+        // Malformed XML routes to suggest-and-confirm rather than panicking,
+        // and still surfaces the webbed extension step and any version-change
+        // warning so a broken read never swallows them.
+        let state_path = std::env::var(WEBBED_STATE_ENV).unwrap();
+        std::fs::write(
+            &state_path,
+            "{\"version\":\"v0.0.1\",\"sha256\":\"deadbeef0000\"}\n",
+        )
+        .unwrap();
         let broken = dir.path().join("broken.xml");
         std::fs::write(&broken, "<records><record><id>1</id>").unwrap();
         let report = survey_file(
@@ -715,6 +723,28 @@ fn xml_rss_config_flat_and_broken_shapes() {
             }
             Outcome::Emitted { sql, .. } => panic!("broken XML was emitted:\n{sql}"),
         }
+        assert!(
+            report
+                .failed_landing_steps
+                .iter()
+                .any(|s| matches!(s, LandingStep::Extension { name, .. } if name == "webbed")),
+            "{:?}",
+            report.failed_landing_steps
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("webbed changed from v0.0.1")),
+            "{:?}",
+            report.warnings
+        );
+        let rendered = report.render();
+        assert!(rendered.contains("  step: extension:"), "{rendered}");
+        assert!(
+            rendered.contains("  warning: webbed changed from v0.0.1"),
+            "{rendered}"
+        );
     });
 }
 

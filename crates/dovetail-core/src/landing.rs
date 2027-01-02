@@ -381,6 +381,17 @@ pub enum LandingError {
     Duckdb(#[from] duckdb::Error),
     #[error("{0}")]
     Held(String),
+    /// DuckDB loaded the extension needed for the file (such as `webbed` for
+    /// XML) but then failed to read it. Carries the steps taken and warnings
+    /// raised before the failure so download notices and extension-change
+    /// warnings are never lost.
+    #[error("DuckDB: {error}")]
+    DuckdbWithContext {
+        #[source]
+        error: duckdb::Error,
+        steps: Vec<LandingStep>,
+        warnings: Vec<String>,
+    },
 }
 
 /// The file extensions survey hands to [`land`] before its detector.
@@ -613,8 +624,26 @@ fn land_xml(
         });
     }
 
-    let landed = probe.describe_text(&plan)?;
-    let samples = probe.samples(&landed)?;
+    let landed = match probe.describe_text(&plan) {
+        Ok(cols) => cols,
+        Err(error) => {
+            return Err(LandingError::DuckdbWithContext {
+                error,
+                steps,
+                warnings: warnings.all(),
+            });
+        }
+    };
+    let samples = match probe.samples(&landed) {
+        Ok(samples) => samples,
+        Err(error) => {
+            return Err(LandingError::DuckdbWithContext {
+                error,
+                steps,
+                warnings: warnings.all(),
+            });
+        }
+    };
     let mut all = vec![LandingStep::Reader {
         call: plan.read.call(Mode::Load),
     }];
