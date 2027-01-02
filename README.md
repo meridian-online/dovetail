@@ -1,17 +1,102 @@
 # dovetail
 
-The modelling layer of Meridian. dovetail discovers how to load unfamiliar data and how it relates, then compiles those decisions into runnable, auditable artifacts. It never executes a pipeline itself.
+The modelling layer of [Meridian](https://meridian.online). dovetail discovers how to load unfamiliar data and how datasets relate, then compiles those decisions into runnable, auditable artefacts. It never executes a pipeline itself.
 
-`dovetail survey` says how to load a file into DuckDB and emits that load as a standalone `.sql` with a Frictionless descriptor. A JSON, NDJSON, GeoJSON or Parquet file with a nested column or a wrapper is landed through DuckDB first, in a bounded probe that reads at most 10,000 rows (one column is checked over the whole file before a struct of like records lands as a map) and installs nothing: a `.json` file that is one object wrapping a list of objects (an envelope) lands that list's elements as rows, with the envelope's other fields in a `header` struct on each, unless a second list of 20 or more objects beside it would be copied onto every row, when it lands as its one row and says why; a struct that explodes into hundreds of fields is re-read with `map_inference_threshold = 1` when that collapses it into a map, and since that setting applies to the whole file, a small struct of like values beside it can become a map too, which the step names; a payload whose keys change with an event's kind is read as JSON and cast to `VARIANT`; and a GeoJSON `FeatureCollection` lands one row per feature under either file name. Decisions are made on the probed rows, but the load reads and infers over every row, so the table may hold columns the descriptor (taken from the probe) does not list, or a column of another type, and the header says so; the VARIANT load reads the payload as JSON in a second read of the file joined by position, so its other columns are inferred over every row too. Scalar columns are typed as the detector types them. The report and the `.sql` header list each step and these notes, and the header names the dovetail and DuckDB versions that produced it. Flat files load exactly as before; one the probe cannot read gains one report line saying so. XML is held: `survey` refuses an `.xml` file with a reason, since reading it needs DuckDB's community `webbed` extension, which no release pins. [docs/nested-unpicking.md](docs/nested-unpicking.md) describes landing and unpicking.
+Documentation and a multi-table walkthrough live at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail).
 
-`dovetail relate` finds the joins between a database's tables and says what each table is for: an entity, an event, a lookup, a link between two others, a snapshot over time, or unclear, each with the evidence behind it. [docs/table-roles.md](docs/table-roles.md) describes how.
+## Install
 
-A table with nested columns is unpicked first: each nested column is extracted into a table of its own, neatened in place or kept nested, and the tables it proposes are related and scored with the rest. `dovetail relate` lists each decision and prints the SQL that makes the proposed tables as views over the file's own tables; a table of the file that unpicking rewrote, or replaced by an envelope's rows, is printed as a commented query, since a view of that name would hide the explorer's table. `--no-unpick` relates the tables as they landed, and so does a run whose unpicking fails, with a warning saying why. The DuckDB extension's `dovetail_unpick` returns the same decisions as rows ([docs/duckdb-extension.md](docs/duckdb-extension.md)). [docs/nested-unpicking.md](docs/nested-unpicking.md) describes the actions, the guards that keep a column nested, and the baseline on a real catalogue.
+There is no published release binary yet; build dovetail from source with Rust and a C++ compiler:
 
-Two limits to know. Only the views block of the printed SQL is meant to run as it is: the constraints are `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept, as before unpicking. And in the descriptor (`--out`) a table unpicking made has neither `path` nor `data`, carrying its SQL in `x-dovetailDerived` instead, so a strict Frictionless validator rejects the descriptor of a database with nested columns.
+```sh
+git clone https://github.com/meridian-online/dovetail
+cd dovetail
+cargo install --path crates/dovetail --locked
+```
 
-`dovetail model` writes an Apache Ossie model of those tables, from a quick sample first and then verified on every row, carrying each role and each join's grade and evidence, and on a database with nested columns the tables unpicking proposes and what it kept or neatened. `--no-unpick` models the tables as they landed. [docs/ossie-model.md](docs/ossie-model.md) describes it.
+The build compiles DuckDB into the binary, so the first build takes a few minutes and needs no separate DuckDB installation. Running the `.sql` files that `survey` emits uses your own `duckdb` CLI.
 
-To report a problem or send a change, read [CONTRIBUTING.md](CONTRIBUTING.md).
+## First use
+
+From the cloned repository, survey a sample CSV:
+
+```sh
+dovetail survey tests/fixtures/csv-simple/data.csv
+```
+
+```text
+tests/fixtures/csv-simple/data.csv: rung=sql — Csv FlatTable detected at 85% confidence; loadable by DuckDB natively
+-- Generated by dovetail survey
+-- source: tests/fixtures/csv-simple/data.csv
+-- format: Csv  structure: FlatTable  rung: sql
+
+CREATE OR REPLACE TABLE "data" AS
+SELECT * FROM read_csv('tests/fixtures/csv-simple/data.csv', header = true, delim = ',');
+
+
+-- datapackage.json
+{
+  "$schema": "https://datapackage.org/profiles/2.0/datapackage.json",
+  "resources": [
+    {
+      "name": "data",
+      "path": "data.csv",
+      "format": "csv",
+      "mediatype": "text/csv",
+      "bytes": 154,
+      "hash": "sha256:5f6203663502006d937df0a0078b0dc7032c18f90201e7d0bcdc1d667959f333",
+      "schema": {
+        "fields": [
+          {
+            "name": "id",
+            "type": "string"
+          },
+          {
+            "name": "name",
+            "type": "string"
+          },
+          {
+            "name": "email",
+            "type": "string",
+            "format": "email",
+            "x-dovetailSemanticType": "identity.person.email"
+          },
+          {
+            "name": "signup_date",
+            "type": "date",
+            "format": "%Y-%m-%d",
+            "x-dovetailSemanticType": "datetime.date.iso"
+          }
+        ]
+      },
+      "x-dovetailLoadRecipe": {
+        "rung": "sql",
+        "sql": "data.sql"
+      }
+    }
+  ]
+}
+```
+
+That prints the detection verdict, a standalone DuckDB load, and a Frictionless Data Package descriptor typed with FineType. Run `dovetail --help` or `dovetail <command> --help` for full options, or follow the worked example at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail).
+
+## Commands
+
+- **`dovetail survey <paths...>`** - Detects each file's format and row structure, emitting a standalone `.sql` load and a Frictionless `datapackage.json` descriptor. Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing, while `.xml` files are held for confirmation ([docs/nested-unpicking.md](docs/nested-unpicking.md)).
+- **`dovetail relate <db> [--out <path>] [--no-unpick]`** - Unpicks nested columns (unless `--no-unpick` is set), discovers and verifies foreign keys, classifies each table's role (`entity`, `event`, `reference`, `bridge`, `snapshot`, or `unclear`), and proposes lookup folds and table combinations. Prints views for proposed tables and constraint DDL for accepted joins, and can write `foreignKeys` into a `datapackage.json` with `--out` ([docs/table-roles.md](docs/table-roles.md), [docs/nested-unpicking.md](docs/nested-unpicking.md)).
+- **`dovetail model --db <duckdb> --pass <sample|full> --out <file>`** - Writes an Apache Ossie semantic model of a loaded DuckDB from a quick `sample` pass or verifies a proposal on every row in the `full` pass, carrying table roles, join grades and evidence, and unpicking decisions (`--no-unpick` models tables as they landed) ([docs/ossie-model.md](docs/ossie-model.md)).
+- **`dovetail enrich <db> --lake <[alias=]path-or-url>`** - Reads DuckLake catalogues' `meta.descriptors` and `meta.fields`, narrows candidate reference keys by FineType label and field constraints before reading lake data, confirms matches with a sampled semi-join, and prints suggested `LEFT JOIN` queries and enrichment columns ([docs/lake-enrichment.md](docs/lake-enrichment.md)).
+- **`dovetail jaq <program> <file>`** - Runs a jq program through the embedded, pinned `jaq` engine and emits NDJSON, so emitted scripts and manual runs use the same engine.
+
+Inside DuckDB, `LOAD 'dovetail.duckdb_extension'` exposes the same measurement, unpicking, relationship, role, and enrichment logic as seven table functions (`dovetail_columns`, `dovetail_relate`, `dovetail_roles`, `dovetail_folds`, `dovetail_combinations`, `dovetail_unpick`, and `dovetail_enrich`); see [docs/duckdb-extension.md](docs/duckdb-extension.md).
+
+## Limits to know
+
+- Only the views block of `dovetail relate`'s printed SQL runs as printed: accepted foreign keys are emitted as `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept.
+- In a descriptor written by `dovetail relate --out` for a database with nested columns, tables produced by unpicking carry their SQL in `x-dovetailDerived` instead of `path` or `data`, so a strict Frictionless validator rejects that descriptor.
+
+## Contributing
+
+To report a problem or send a change, read [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the [MIT licence](LICENSE).
 
 Part of the [Meridian](https://meridian.online) project.
