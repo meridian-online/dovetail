@@ -13,7 +13,7 @@ dovetail enrich shipments.duckdb \
   --table shipments --column dest_zip
 ```
 
-`dovetail enrich` filters indexed lake keys from metadata, confirms the surviving candidates via sampled semi-joins, and prints the matching reference tables with ready-to-run `LEFT JOIN` queries (excerpt):
+`dovetail enrich` filters indexed lake keys from metadata, confirms the surviving candidates via sampled semi-joins, and prints the matching reference tables with suggested `LEFT JOIN` queries (excerpt):
 
 ```text
 CONFIRM  shipments.dest_zip -> open.census.acs_zcta.zcta - American Community Survey by ZCTA, 2020 to 2024: population, income, housing and education
@@ -24,6 +24,21 @@ CONFIRM  shipments.dest_zip -> open.census.zcta_2020.zcta - ZIP Code Tabulation 
        3/3 sampled distinct values (100.0%) found in sole key; matched by constraints of geography.address.postal_code
        adds: geoid, land_area_sq_m, water_area_sq_m, land_area_sq_mi, water_area_sq_mi, latitude, longitude, release
        sql:  SELECT s.*, r.* EXCLUDE ("zcta") FROM "shipments" s LEFT JOIN "open"."census"."zcta_2020" r ON s."dest_zip" = r."zcta"
+```
+
+Because `dovetail enrich` attaches the lake only inside its own discovery session, attach the lake under the same alias in your DuckDB session (`duckdb shipments.duckdb`) before running a printed `sql:` query:
+
+```sql
+INSTALL ducklake;
+LOAD ducklake;
+INSTALL httpfs;
+LOAD httpfs;
+ATTACH 'ducklake:https://openlake.meridian.online/catalog/open.ducklake' AS open (READ_ONLY);
+
+SELECT s.*, r.* EXCLUDE ("zcta")
+FROM "shipments" s
+LEFT JOIN "open"."census"."acs_zcta" r
+  ON s."dest_zip" = r."zcta";
 ```
 
 Remove the scratch database when you finish:

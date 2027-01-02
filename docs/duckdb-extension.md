@@ -64,7 +64,7 @@ rm -f nested-orders.duckdb shipments.duckdb
 
 ### Shared engine and derived rows
 
-The extension runs the same Rust core as the CLI without forking it. Each call attaches the database file read-only to a private in-memory DuckDB, unpicks nested columns ([nested-unpicking.md](nested-unpicking.md)), measures and types columns, discovers joins and combinations, and scores roles ([table-roles.md](table-roles.md)). Writing artefacts (descriptors, SQL files, and Ossie models) stays in the CLI.
+The extension runs the same Rust core as the CLI without forking it. Each of the six discovery functions (`dovetail_columns`, `dovetail_relate`, `dovetail_roles`, `dovetail_folds`, `dovetail_combinations`, and `dovetail_unpick`) attaches the database file read-only to a private in-memory DuckDB, unpicks nested columns ([nested-unpicking.md](nested-unpicking.md)), measures and types columns, discovers joins and combinations, and scores roles ([table-roles.md](table-roles.md)). `dovetail_enrich` runs the `dovetail enrich` path instead: it types the source columns as they stand, attaches the lake catalogue, and probes lake keys without unpicking, join discovery, or role scoring ([lake-enrichment.md](lake-enrichment.md)). Writing artefacts (descriptors, SQL files, and Ossie models) stays in the CLI.
 
 On a database with a `STRUCT`, `LIST`, `MAP`, `JSON`, or `VARIANT` column, `dovetail_columns` and `dovetail_relate` cover both proposed tables and rewritten base tables:
 

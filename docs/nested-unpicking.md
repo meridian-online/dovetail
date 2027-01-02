@@ -85,11 +85,11 @@ The emitted `.sql` header records Dovetail's version, DuckDB's version and sourc
 Separately, XML failures emit no SQL and route through `survey` to suggest-and-confirm with the reason via two `LandingError` variants:
 
 - When `webbed` has no build for the platform (such as Intel Macs) or cannot be installed or loaded, `land` returns `LandingError::Held`.
-- When `webbed` loads but DuckDB fails to read a malformed `.xml` file, `land` returns `LandingError::DuckdbWithContext`, so the report still prints the `webbed` extension step, `record_element` step, and any version or hash drift warnings.
+- When `webbed` loads but DuckDB fails to read a malformed `.xml` file, `land` returns `LandingError::DuckdbWithContext`, so the report still prints the `webbed` extension step and any version or hash drift warnings, plus the `record_element` step when the tag scan chose one before hitting the malformed markup.
 
 ## Stage 2: unpicking
 
-`dovetail relate`, `dovetail model`, and every DuckDB table function unpick any database holding a `STRUCT`, `LIST`, `MAP`, `JSON`, or `VARIANT` column before measuring columns, joins, or roles. Databases with no nested columns follow the flat path unchanged. Pass `--no-unpick` on `relate` or `model` to measure tables as they landed.
+`dovetail relate`, `dovetail model`, and every DuckDB table function except `dovetail_enrich` unpick any database holding a `STRUCT`, `LIST`, `MAP`, `JSON`, or `VARIANT` column before measuring columns, joins, or roles. Databases with no nested columns follow the flat path unchanged. Pass `--no-unpick` on `relate` or `model` to measure tables as they landed.
 
 Unpicking rewrites the session's `src` catalogue. The source DuckDB file is attached read-only, `src` becomes an in-memory catalogue containing a view per table, and `unpick_run::apply` runs up to `UNPICK_ROUNDS` (`2`) rounds:
 
@@ -172,9 +172,9 @@ Recurring keys alone do not identify a bag of options: translations (`{"en": ...
 
 #### Key-value repacking rules
 
-A key-value list repacks to a struct when it has at most `REPACK_STRUCT_MAX_KEYS` (`20`) distinct keys, no key repeats within a row, and at least `REPACK_STRUCT_MIN_KEY_REUSE` (`0.5`) of its keys appear on more than one row; otherwise it repacks to a map.
+A key-value list whose key repeats within a row in the measured element sample is never repacked into either a struct or a map, because repacking would drop values; it falls through to the remaining record-list rules (a two-field list pointing at no table is kept under `small_pair`, whereas a list with extra fields or a pointer can extract as a table). A key-value list with any populated field beyond key and value (`KeyValue::populated_extras`, such as `type` or `lang`) is kept nested under `small_pair`.
 
-Before any repack is emitted, the rewrite scans every row of the session for two disqualifiers that would lose data: repeated keys within a single row, or any populated field beyond key and value (`KeyValue::populated_extras`, such as `type` or `lang`). Either disqualifier keeps the list nested with an evidence sentence naming the field and row count.
+Otherwise, a repackable key-value list becomes a struct when it has at most `REPACK_STRUCT_MAX_KEYS` (`20`) distinct keys and at least `REPACK_STRUCT_MIN_KEY_REUSE` (`0.5`) of its keys appear on more than one row, and becomes a map otherwise. Before any repack is emitted, the rewrite scans every row of the session and keeps the list nested (with an evidence sentence naming the field and row count) if full rows reveal either a repeated key missed by the sample or a populated extra field.
 
 Plain `JSON` columns and lists of lists stay nested with an evidence sentence and no guard. Paths inside an extracted path travel with that table; structs holding an extracted path are not neatened; paths inside a neatened path are not neatened twice; and a path inside a `TextStruct` that unwraps to `#text` is marked dropped with the unwrap and omitted from `kept_nested` rather than reported as kept in the rewritten table.
 
@@ -336,7 +336,7 @@ Weights are starting values unit-tested on hand-built evidence rows in `unpick/m
 
 ### Proposing
 
-- **Key-value lists repack to a struct up to 20 keys, else a map**, and stay lists whenever any row repeats a key or populates extra fields beyond key and value.
+- **Key-value lists repack to a struct up to 20 keys (with `>= 0.5` reuse), else a map.** A key repeating within a row in the measured sample rules out repacking altogether so the list falls through to the record-list rules; if the full-row rewrite check catches a repeated key missed by the sample or any populated extra field beyond key and value, the list stays nested.
 - **Sampling long lists (`ELEMENT_SAMPLE`) estimates rather than triggers `bounded`.** Only wide structs (`> 1,000` fields) or excessive sibling lists (`> 32`) set `bounded`.
 - **Sibling lists group only on shared targets**, and parallel lists align only on rows populating both (never on 1 row, and requiring 100% co-fill below 5 co-filled rows plus either chance exclusion or an extracting anchor).
 - **Small heterogeneous option bags stay maps**, with text-valued bags kept as the safer default for explorer override.
