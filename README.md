@@ -215,7 +215,7 @@ Within [Meridian](https://meridian.online), Dovetail sits between [FineType](htt
 - **Constraint DDL is for reference, not direct execution in DuckDB.** Only the views block of `dovetail relate`'s printed SQL runs as printed: accepted foreign keys are emitted as `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept.
 - **Derived tables use a custom descriptor field.** In a descriptor written by `dovetail relate --out` for a database with nested columns, tables produced by unpicking carry their SQL in `x-dovetailDerived` instead of `path` or `data`, so a strict Frictionless validator rejects that descriptor.
 - **XML files are held for confirmation.** `dovetail survey` does not emit an automatic load for `.xml` files because reading XML requires DuckDB's community `webbed` extension, which no release pins.
-- **FineType's DuckDB extension is optional.** Without `DOVETAIL_FINETYPE_EXTENSION` pointing to the pinned release file, `relate`, `model`, and `enrich` fall back to Dovetail's deterministic, model-free typing floor and report that fallback in their output.
+- **FineType's DuckDB extension is optional.** Without `DOVETAIL_FINETYPE_EXTENSION` pointing to the pinned release file and `FINETYPE_MODEL_DIR` pointing to its model directory, `relate`, `model`, and `enrich` fall back to Dovetail's deterministic, model-free typing floor and report that fallback in their output.
 - **Local builds only.** Neither the CLI binary nor `dovetail.duckdb_extension` ships as a signed release yet; loading the extension requires a DuckDB session that allows unsigned extensions.
 
 ## Contributing and licence
