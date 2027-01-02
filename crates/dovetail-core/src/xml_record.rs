@@ -345,6 +345,35 @@ fn is_standalone_attr_list(nodes: &[Node], candidate: usize) -> bool {
             .all(|&c| is_candidate(nodes, c) && !nodes[c].has_child_element)
 }
 
+/// Whether `nodes` holds any structured branch (a node with child elements)
+/// outside `candidate`'s ancestor chain and outside other standalone
+/// attribute-only list wrappers. Used so a short wrapped attribute-only list
+/// (such as `<links><link/><link/></links>` beside a single `<entry>`) does
+/// not displace a single structured record, while a long attribute-only table
+/// (`>= ENVELOPE_MIN_RATIO`, such as ECB daily rates beside `<Sender>`) or
+/// multiple pure attribute-only containers (`<users>` + `<roles>`) still qualify.
+fn has_external_structured_branch(nodes: &[Node], candidate: usize) -> bool {
+    let mut ancestors = Vec::new();
+    let mut p = nodes[candidate].parent;
+    while p != 0 {
+        ancestors.push(p);
+        p = nodes[p].parent;
+    }
+    let is_attr_wrapper = |id: usize| {
+        !nodes[id].order.is_empty()
+            && nodes[id]
+                .order
+                .iter()
+                .all(|&c| is_candidate(nodes, c) && !nodes[c].has_child_element)
+    };
+    (1..nodes.len()).any(|i| {
+        i != candidate
+            && !ancestors.contains(&i)
+            && nodes[i].has_child_element
+            && !is_attr_wrapper(i)
+    })
+}
+
 fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
     let root = *nodes[0].order.first()?;
     let root_path = node_path(nodes, root);
@@ -354,9 +383,11 @@ fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
     // while still counting large attribute-only record lists (`>= ENVELOPE_MIN_RATIO`,
     // such as OpenStreetMap `<node id lat lon/>` beside `<way>`) alongside
     // structured lists so they are never dropped silently. When no structured
-    // list repeats, standalone attribute-only lists (whose parent holds only
-    // attribute-only lists, excluding `<link/>` beside a single `<entry>`)
-    // compete instead.
+    // list repeats, standalone attribute-only lists compete instead; if a
+    // structured record sits outside the list (such as a single `<entry>` or
+    // ECB `<Sender>`), the attribute-only list needs at least
+    // `ENVELOPE_MIN_RATIO` entries so a short `<links>` wrapper never drops a
+    // single structured record.
     let structured: Vec<usize> = (1..nodes.len())
         .filter(|&i| is_candidate(nodes, i) && nodes[i].has_child_element)
         .collect();
@@ -377,6 +408,8 @@ fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
                 is_candidate(nodes, i)
                     && !nodes[i].has_child_element
                     && is_standalone_attr_list(nodes, i)
+                    && (nodes[i].count >= ENVELOPE_MIN_RATIO as u64
+                        || !has_external_structured_branch(nodes, i))
             })
             .collect()
     };
@@ -526,24 +559,36 @@ mod tests {
             })
         );
 
-        // ECB daily rates: small structured <Sender> header beside a standalone
-        // attribute-only rate table lands the rates and names the omitted header.
-        let ecb = br#"<Envelope>
-  <subject>Reference rates</subject>
-  <Sender><name>European Central Bank</name></Sender>
-  <Cube><Cube time="2026-12-01">
-    <Cube currency="USD" rate="1.05"/>
-    <Cube currency="AUD" rate="1.62"/>
-    <Cube currency="JPY" rate="158.4"/>
-  </Cube></Cube>
-</Envelope>"#;
+        // ECB daily rates: small structured <Sender> header beside a long
+        // (>= ENVELOPE_MIN_RATIO) standalone attribute-only rate table lands
+        // the rates and names the omitted header.
+        let mut ecb = String::from(
+            "<Envelope><subject>Reference rates</subject><Sender><name>European Central Bank</name></Sender><Cube><Cube time=\"2026-12-01\">",
+        );
+        for i in 0..25 {
+            ecb.push_str(&format!("<Cube currency=\"C{i:02}\" rate=\"1.{i:02}\"/>"));
+        }
+        ecb.push_str("</Cube></Cube></Envelope>");
         assert_eq!(
-            pick(ecb),
+            pick(ecb.as_bytes()),
             Some(XmlRecordChoice::Repeating {
                 path: "/Envelope/Cube/Cube/Cube".into(),
-                seen: 3,
+                seen: 25,
                 omitted: vec!["/Envelope/subject".into(), "/Envelope/Sender".into()],
                 scan_truncated: false,
+            })
+        );
+
+        // Wrapped short attribute-only list beside a single structured record:
+        // must stay at /feed rather than discarding <entry> for two <link/>s.
+        let wrapped_links = br#"<feed>
+  <entry><title>T</title><author><name>N</name></author></entry>
+  <links><link href="a"/><link href="b"/></links>
+</feed>"#;
+        assert_eq!(
+            pick(wrapped_links),
+            Some(XmlRecordChoice::Root {
+                path: "/feed".into(),
             })
         );
 

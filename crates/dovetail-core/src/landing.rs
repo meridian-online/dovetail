@@ -1961,6 +1961,55 @@ mod tests {
     }
 
     #[test]
+    fn record_element_display_distinguishes_prefix_truncation_and_omissions() {
+        let plain_whole = LandingStep::RecordElement {
+            path: "/records/record".into(),
+            crowded: Vec::new(),
+            omitted: Vec::new(),
+            scan_truncated: false,
+        }
+        .to_string();
+        assert_eq!(plain_whole, "record element: /records/record");
+
+        let plain_truncated = LandingStep::RecordElement {
+            path: "/export/item".into(),
+            crowded: Vec::new(),
+            omitted: Vec::new(),
+            scan_truncated: true,
+        }
+        .to_string();
+        assert!(
+            plain_truncated.contains("scanned prefix only"),
+            "{plain_truncated}"
+        );
+        assert!(!plain_truncated.contains("leaves out"), "{plain_truncated}");
+
+        let omitted_whole = LandingStep::RecordElement {
+            path: "/rss/channel/item".into(),
+            crowded: Vec::new(),
+            omitted: vec!["/rss/channel/title".into()],
+            scan_truncated: false,
+        }
+        .to_string();
+        assert_eq!(
+            omitted_whole,
+            "record element: /rss/channel/item (leaves out: /rss/channel/title)"
+        );
+
+        let omitted_truncated = LandingStep::RecordElement {
+            path: "/rss/channel/item".into(),
+            crowded: Vec::new(),
+            omitted: vec!["/rss/channel/title".into()],
+            scan_truncated: true,
+        }
+        .to_string();
+        assert_eq!(
+            omitted_truncated,
+            "record element: /rss/channel/item (leaves out, from scanned prefix: /rss/channel/title)"
+        );
+    }
+
+    #[test]
     fn missing_webbed_build_holds_xml_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().join("empty-home");
