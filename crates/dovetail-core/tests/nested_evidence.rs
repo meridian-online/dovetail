@@ -641,6 +641,7 @@ fn evidence_is_written_to_duckdb() {
             "fields",
             "all_fields_same_type",
             "field_names_look_like_values",
+            "beside_text",
             "key_overlaps",
             "inner_ids",
             "parallel_group",

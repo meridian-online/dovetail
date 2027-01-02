@@ -9,9 +9,10 @@
 //! - **Duplicate-column policy:** duplicates are surfaced with the
 //!   explicit policy applied, never dropped silently.
 //!
-//! A JSON, NDJSON, GeoJSON or Parquet file goes to [`crate::landing`] first:
-//! one with a nested column or an envelope is landed through DuckDB, and the
-//! rest fall through to the detector unchanged. XML is held.
+//! A JSON, NDJSON, GeoJSON, Parquet or XML file goes to [`crate::landing`]
+//! first: one with a nested column or an envelope (and any GeoJSON or XML
+//! file) is landed through DuckDB, and the rest fall through to the detector
+//! unchanged.
 
 use std::path::{Path, PathBuf};
 
@@ -151,15 +152,16 @@ pub fn survey_file(
 
 /// Land `path` through DuckDB when [`land`] takes it. `None` leaves the file to
 /// the detector: a flat file, or a JSON or Parquet file DuckDB could not read,
-/// which the detector then reports on as it always has. A GeoJSON file DuckDB
-/// could not read, and XML, route to suggest-and-confirm with the reason.
+/// which the detector then reports on as it always has. A GeoJSON or XML file
+/// DuckDB could not read, or XML where `webbed` has no build, routes to
+/// suggest-and-confirm with the reason.
 ///
 /// A landed file's scalar columns are typed as the detector types them: a
 /// column the detector saw at the top level of the file and typed keeps the
 /// detector's semantic type, and any other (an envelope's rows, a GeoJSON
-/// feature's properties, a Parquet column, which the detector does not sample,
-/// or a column the detector saw but could not type) is typed by
-/// [`Detector::type_values`] over the values the probe read.
+/// feature's properties, an XML column, a Parquet column, which the detector
+/// does not sample, or a column the detector saw but could not type) is typed
+/// by [`Detector::type_values`] over the values the probe read.
 fn survey_landed(
     path: &Path,
     name: &str,
@@ -196,6 +198,11 @@ fn survey_landed(
                 "DuckDB could not read it as GeoJSON: {e}"
             )))))
         }
+        Err(LandingError::Duckdb(e)) if format == Format::Xml => {
+            return Ok(Landed::Report(Box::new(held(format!(
+                "DuckDB could not read it as XML: {e}"
+            )))))
+        }
         Err(LandingError::Duckdb(e)) => return Ok(Landed::Detector(Some(e.to_string()))),
     };
 
@@ -218,11 +225,12 @@ fn survey_landed(
 
     // The detector's own types for the columns it saw at the file's top
     // level, when that level is the rows.
-    let seen: Vec<Column> = if unwrapped || features || format == Format::GeoJson {
-        Vec::new()
-    } else {
-        detector.detect(&SampledInput::from_path(path)?).columns
-    };
+    let seen: Vec<Column> =
+        if unwrapped || features || matches!(format, Format::GeoJson | Format::Xml) {
+            Vec::new()
+        } else {
+            detector.detect(&SampledInput::from_path(path)?).columns
+        };
     let typed: Vec<(Column, String)> = landing
         .columns
         .iter()
@@ -284,10 +292,14 @@ impl SurveyReport {
         let src = self.source.display();
         match (&self.outcome, &self.landing) {
             (Outcome::Emitted { rung, .. }, Some(landing)) => {
+                let what = if self.detection.format == Format::Xml {
+                    "XML".to_string()
+                } else {
+                    format!("nested or wrapped {:?}", self.detection.format)
+                };
                 s.push_str(&format!(
-                    "{src}: rung={}; nested or wrapped {:?}, read by DuckDB first and landed as {} columns\n",
+                    "{src}: rung={}; {what}, read by DuckDB first and landed as {} columns\n",
                     rung.label(),
-                    self.detection.format,
                     landing.columns.len(),
                 ));
                 for step in &landing.steps {
@@ -295,6 +307,9 @@ impl SurveyReport {
                 }
                 for note in landing.notes() {
                     s.push_str(&format!("  note: {note}\n"));
+                }
+                for warning in &landing.warnings {
+                    s.push_str(&format!("  warning: {warning}\n"));
                 }
             }
             (Outcome::Emitted { rung, .. }, None) => {

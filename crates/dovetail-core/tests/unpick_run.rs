@@ -18,7 +18,7 @@ use dovetail_core::packages::SourceTable;
 use dovetail_core::relate::{EdgeStatus, Unpicked};
 use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::{run_path_with, run_session};
-use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
+use dovetail_core::unpick::{Action, ExtractKind, SimplifyKind, PARENT_ROW};
 use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, FAILED, HEADER_COLUMN};
 use dovetail_core::unpick_sql::RowNumbering;
 
@@ -2120,4 +2120,84 @@ fn a_keyed_parents_tables_number_nothing() {
     let (mut s, _) = orders_session(dir.path(), "");
     let run = apply(&mut s, &UnpickOptions::default()).unwrap();
     assert!(run.derived.iter().all(|d| d.numbering.is_none()));
+}
+
+/// Inline XML formatting tags (`<i>`, `<sub>`, `<math>`) beside `#text` never
+/// become extra tables, neither inside a `TextStruct` (which still unwraps to
+/// `#text`) nor in a second-round table extracted from a list of mixed-content
+/// elements such as PubMed's `AbstractText`.
+#[test]
+fn inline_formatting_beside_text_does_not_become_extra_tables() {
+    let sql = "
+        CREATE TABLE articles AS
+        SELECT
+            i AS pmid,
+            {
+                '#text': 'Study of CO2 and x' || i,
+                'i': [
+                    {'#text': 'ital1', 'b': 'bold1', 'sup': '1'},
+                    {'#text': 'ital2', 'b': 'bold2', 'sup': '2'}
+                ],
+                'sub': [
+                    {'#text': '2', 'i': 'x', 'b': 'y'},
+                    {'#text': '3', 'i': 'z', 'b': 'w'}
+                ]
+            } AS title,
+            [
+                {
+                    '#text': 'Background for ' || i,
+                    'label': 'BACKGROUND',
+                    'i': [
+                        {'#text': 'term1', 'b': 'b1', 'sup': 's1'},
+                        {'#text': 'term2', 'b': 'b2', 'sup': 's2'}
+                    ],
+                    'math': [
+                        {'mi': 'R', 'mn': '2', 'mo': '='},
+                        {'mi': 'x', 'mn': '1', 'mo': '+'}
+                    ]
+                },
+                {
+                    '#text': 'Results for ' || i,
+                    'label': 'RESULTS',
+                    'i': [
+                        {'#text': 'term3', 'b': 'b3', 'sup': 's3'},
+                        {'#text': 'term4', 'b': 'b4', 'sup': 's4'}
+                    ],
+                    'math': [
+                        {'mi': 'p', 'mn': '0.01', 'mo': '<'},
+                        {'mi': 'n', 'mn': '50', 'mo': '='}
+                    ]
+                }
+            ] AS abstracts
+        FROM range(1, 31) t(i);
+    ";
+    let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+
+    // `title` unwraps to `#text`, and its inline children stay guarded.
+    let title = decision(&run, "articles", "title");
+    assert_eq!(title.action, Action::SimplifyOrRepack);
+    assert_eq!(title.simplify, Some(SimplifyKind::UnwrapText));
+    for tag in ["title.i", "title.sub"] {
+        let d = decision(&run, "articles", tag);
+        assert_eq!(d.action, Action::KeepNested, "{tag}: {d:?}");
+        assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
+    }
+
+    // `abstracts` extracts as one real table, and its inline formatting tags
+    // (`i`, `math`) stay nested in round 2 rather than spawning junk tables.
+    let abstracts = decision(&run, "articles", "abstracts");
+    assert_eq!(abstracts.action, Action::ExtractTable);
+    let extracted_names: Vec<&str> = run
+        .derived
+        .iter()
+        .filter(|d| d.extraction.is_some())
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(extracted_names, ["articles_abstracts"]);
+    for tag in ["i", "math"] {
+        let d = decision(&run, "articles_abstracts", tag);
+        assert_eq!(d.action, Action::KeepNested, "{tag}: {d:?}");
+        assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
+    }
 }
