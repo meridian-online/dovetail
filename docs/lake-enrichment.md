@@ -91,7 +91,7 @@ Enrichment runs in three stages:
 - **Confirmed (`CONFIRM`):** overlap `>= 0.80`, at least two distinct sampled values matched, and the target column is the table's sole primary key (`sole_key = true`, so joining cannot fan out rows).
 - **Suggested (`SUGGEST`):** overlap clears `--min-overlap` (default `0.50`), but overlap is below `0.80`, the target column belongs to a composite key (such as a crosswalk table where joining may duplicate rows), or only one distinct value matched.
 
-Suggestions are sorted deterministically by `source_table`, `source_column`, `status` (`confirmed` before `suggested`), `sole_key`, `overlap` descending, `match_basis`, `lake_alias`, `target_table`, and `target_column`. Each suggestion reports the table title, description, homepage, enrichment columns (`meta.fields` columns other than the join key), evidence counts, and a suggested `LEFT JOIN` query that runs once the lake is attached under the printed alias.
+Suggestions are sorted deterministically by `source_table`, `source_column`, `status` (`confirmed` before `suggested`), `sole_key`, `overlap` descending, `match_basis`, `lake_alias`, `target_table`, and `target_column`. Default text output prints the table title, evidence counts, enrichment columns (`meta.fields` columns other than the join key), and a suggested `LEFT JOIN` query that runs once the lake is attached under the printed alias; `--json` also includes the table description and homepage.
 
 ## Design decisions
 

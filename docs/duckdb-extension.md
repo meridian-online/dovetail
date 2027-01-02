@@ -86,7 +86,7 @@ Joins discovered via unpicking record their provenance in `reason`:
 
 ### FineType typing
 
-Columns are typed by FineType's DuckDB extension when `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` point to the pinned release (`scripts/fetch-finetype.sh` fetches both), and by Dovetail's deterministic model-free floor otherwise. Every row's `typing` column records which ran.
+Columns are typed by FineType's DuckDB extension when `DOVETAIL_FINETYPE_EXTENSION` and `FINETYPE_MODEL_DIR` point to the pinned release (`scripts/fetch-finetype.sh` fetches both), and by Dovetail's deterministic model-free floor otherwise. The `typing` column on `dovetail_columns`, `dovetail_roles`, `dovetail_unpick` (`NULL` on warning rows), and `dovetail_enrich` records which ran; to see which typing ran for `dovetail_relate`, `dovetail_folds`, or `dovetail_combinations`, query `dovetail_columns` or `dovetail_roles` on the same file.
 
 ## How the build works
 
