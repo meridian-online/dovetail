@@ -538,6 +538,7 @@ fn xml_lands_with_webbed_and_chosen_record_element() {
             landing.steps.contains(&LandingStep::RecordElement {
                 path: "/records/record".into(),
                 crowded: Vec::new(),
+                omitted: Vec::new(),
             }),
             "{:?}",
             landing.steps
@@ -629,9 +630,17 @@ fn xml_rss_config_flat_and_broken_shapes() {
             landing.steps.contains(&LandingStep::RecordElement {
                 path: "/rss/channel/item".into(),
                 crowded: Vec::new(),
+                omitted: vec!["/rss/channel/title".into(), "/rss/channel/language".into()],
             }),
             "{:?}",
             landing.steps
+        );
+        assert!(
+            landing
+                .sql
+                .contains("leaves out: /rss/channel/title, /rss/channel/language"),
+            "{}",
+            landing.sql
         );
         let conn = run(&landing);
         assert_eq!(count(&conn, "SELECT count(*) FROM feed"), 2);
@@ -654,7 +663,7 @@ fn xml_rss_config_flat_and_broken_shapes() {
         assert!(
             landing.steps.iter().any(|s| matches!(
                 s,
-                LandingStep::RecordElement { path, crowded }
+                LandingStep::RecordElement { path, crowded, .. }
                     if path == "/project" && crowded.len() == 2
             )),
             "{:?}",

@@ -34,8 +34,14 @@ pub(crate) const XML_SCAN_HARD_BYTES: u64 = 32 * 1024 * 1024;
 pub(crate) enum XmlRecordChoice {
     /// One repeating non-mixed element with fields whose ancestors each appear
     /// once and hold no mixed content (e.g. `/rss/channel/item`,
-    /// `/PubmedArticleSet/PubmedArticle`, `/labels/label`).
-    Repeating { path: String, seen: u64 },
+    /// `/PubmedArticleSet/PubmedArticle`, `/labels/label`). `omitted` lists
+    /// any direct sibling elements along the ancestor path left outside the
+    /// chosen element (empty for plain wrappers).
+    Repeating {
+        path: String,
+        seen: u64,
+        omitted: Vec<String>,
+    },
     /// The document holds more than one repeating list of records (e.g. a
     /// Maven `pom.xml` with dependencies and plugins), so it lands as one row
     /// at the root element rather than picking one list and dropping the rest.
@@ -279,6 +285,50 @@ fn node_path(nodes: &[Node], mut id: usize) -> String {
     format!("/{}", parts.join("/"))
 }
 
+/// Direct sibling elements along the ancestor chain from root down to `target`
+/// that lie outside the chosen `target` path (in document order). Empty for a
+/// plain wrapper such as `<records><record>...</record></records>`.
+fn omitted_siblings(nodes: &[Node], target: usize) -> Vec<String> {
+    let mut chain = Vec::new();
+    let mut cur = target;
+    while cur != 0 {
+        chain.push(cur);
+        cur = nodes[cur].parent;
+    }
+    chain.reverse();
+    let mut omitted = Vec::new();
+    for pair in chain.windows(2) {
+        let (ancestor, on_path) = (pair[0], pair[1]);
+        for &child in &nodes[ancestor].order {
+            if child != on_path {
+                omitted.push(node_path(nodes, child));
+            }
+        }
+    }
+    omitted
+}
+
+/// Whether `candidate` is an attribute-only repeating element that stands
+/// alone as the document's rows: its parent holds no sibling elements (so
+/// metadata `<link/>` beside `<entry>` or `<media:content/>` beside `<title>`
+/// cannot win), and no non-ancestor node in the document holds child elements
+/// (so a single structured `<item>` or `<entry>` is never dropped for
+/// attribute-only tags).
+fn valid_attr_only_candidate(nodes: &[Node], candidate: usize) -> bool {
+    let parent = nodes[candidate].parent;
+    if nodes[parent].order.len() != 1 {
+        return false;
+    }
+    let mut ancestors = Vec::new();
+    let mut p = parent;
+    while p != 0 {
+        ancestors.push(p);
+        p = nodes[p].parent;
+    }
+    !(1..nodes.len())
+        .any(|i| i != candidate && !ancestors.contains(&i) && nodes[i].has_child_element)
+}
+
 fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
     let root = *nodes[0].order.first()?;
     let root_path = node_path(nodes, root);
@@ -286,7 +336,8 @@ fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
     // Prefer structured repeating elements (those with child elements) over
     // attribute-only elements (such as Atom `<link rel=... href=.../>`), so
     // metadata link tags never outvote `<entry>` records; fall back to
-    // attribute-only repeating elements when no structured records exist.
+    // attribute-only repeating elements only when the document holds no
+    // structured records outside them.
     let structured: Vec<usize> = (1..nodes.len())
         .filter(|&i| is_candidate(nodes, i) && nodes[i].has_child_element)
         .collect();
@@ -294,7 +345,7 @@ fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
         structured
     } else {
         (1..nodes.len())
-            .filter(|&i| is_candidate(nodes, i))
+            .filter(|&i| is_candidate(nodes, i) && valid_attr_only_candidate(nodes, i))
             .collect()
     };
     // Most repeated first; ties break by document order (lower node id).
@@ -317,6 +368,7 @@ fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
         return Some(XmlRecordChoice::Repeating {
             path: node_path(nodes, best),
             seen: nodes[best].count,
+            omitted: omitted_siblings(nodes, best),
         });
     }
     Some(XmlRecordChoice::Root { path: root_path })
@@ -348,6 +400,7 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/rss/channel/item".into(),
                 seen: 2,
+                omitted: vec!["/rss/channel/title".into(), "/rss/channel/language".into()],
             })
         );
     }
@@ -394,6 +447,7 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/feed/entry".into(),
                 seen: 3,
+                omitted: vec!["/feed/title".into(), "/feed/link".into()],
             })
         );
 
@@ -405,6 +459,58 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/items/item".into(),
                 seen: 2,
+                omitted: Vec::new(),
+            })
+        );
+    }
+
+    #[test]
+    fn single_record_feeds_do_not_pick_attribute_only_links_or_media() {
+        // One-item RSS feed with <link> + <atom:link> (merged by local name):
+        // must stay at /rss rather than landing /rss/channel/link and dropping <item>.
+        let rss_one = br#"<rss version="2.0" xmlns:atom="http://www.w3.org/2005/Atom">
+  <channel>
+    <title>Solo</title>
+    <link>https://example.com/</link>
+    <atom:link rel="self" href="https://example.com/rss.xml"/>
+    <item><title>Only story</title></item>
+  </channel>
+</rss>"#;
+        assert_eq!(
+            pick(rss_one),
+            Some(XmlRecordChoice::Root {
+                path: "/rss".into(),
+            })
+        );
+
+        // One-entry Atom feed with two <link/> elements: must stay at /feed.
+        let atom_one = br#"<feed xmlns="http://www.w3.org/2005/Atom">
+  <link rel="self" href="https://example.com/atom.xml"/>
+  <link rel="alternate" href="https://example.com/"/>
+  <entry><id>1</id><title>Only entry</title></entry>
+</feed>"#;
+        assert_eq!(
+            pick(atom_one),
+            Some(XmlRecordChoice::Root {
+                path: "/feed".into(),
+            })
+        );
+
+        // One-item RSS feed whose sole <item> holds repeated <media:content/>
+        // tags beside <title>: must stay at /rss rather than dropping <title>.
+        let rss_media = br#"<rss version="2.0" xmlns:media="http://search.yahoo.com/mrss/">
+  <channel>
+    <item>
+      <title>Photo essay</title>
+      <media:content url="https://example.com/1.jpg" width="800"/>
+      <media:content url="https://example.com/2.jpg" width="800"/>
+    </item>
+  </channel>
+</rss>"#;
+        assert_eq!(
+            pick(rss_media),
+            Some(XmlRecordChoice::Root {
+                path: "/rss".into(),
             })
         );
     }
@@ -420,6 +526,7 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/feed/entry".into(),
                 seen: 2,
+                omitted: Vec::new(),
             })
         );
     }
@@ -462,6 +569,7 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/rss/channel/item".into(),
                 seen: 2,
+                omitted: vec!["/rss/channel/description".into()],
             })
         );
     }
@@ -478,6 +586,7 @@ mod tests {
             Some(XmlRecordChoice::Repeating {
                 path: "/items/item".into(),
                 seen: 2,
+                omitted: Vec::new(),
             })
         );
     }
@@ -495,7 +604,7 @@ mod tests {
         assert!(
             matches!(
                 &choice,
-                Some(XmlRecordChoice::Repeating { path, seen })
+                Some(XmlRecordChoice::Repeating { path, seen, .. })
                     if path == "/labels/label" && *seen >= 10
             ),
             "{choice:?}"
@@ -506,7 +615,7 @@ mod tests {
         assert!(
             matches!(
                 &early,
-                Some(XmlRecordChoice::Repeating { path, seen })
+                Some(XmlRecordChoice::Repeating { path, seen, .. })
                     if path == "/labels/label" && *seen >= 2 && *seen < 20
             ),
             "{early:?}"

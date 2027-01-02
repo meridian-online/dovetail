@@ -57,6 +57,12 @@ cargo test -p dovetail-core --test role_eval_harness tier1_
 cargo test -p dovetail-core --test unpick_run the_pinned_finetype
 ```
 
+The XML landing integration tests (`xml_` in `tests/landing.rs`) run automatically when DuckDB's community `webbed` extension is already installed locally and skip when offline with no cached extension, so default `cargo test --workspace` stays hermetic. To download `webbed` and require those tests to run rather than skip (as the scheduled [xml-live](.github/workflows/xml-live.yml) workflow does):
+
+```sh
+DOVETAIL_LIVE_WEBBED=1 cargo test -p dovetail-core --no-default-features --test landing xml_
+```
+
 dovetail's own DuckDB extension is a separate Cargo workspace, which the main checks do not reach. If you changed it, or what its functions return, also run these in the same shell:
 
 ```sh

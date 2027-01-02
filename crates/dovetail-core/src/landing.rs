@@ -132,8 +132,14 @@ pub enum LandingStep {
     /// The repeating XML element path chosen as the rows (`record_element`),
     /// or the root element when the document stays one row. When `crowded` is
     /// non-empty, those repeating lists each hold structured records so
-    /// picking one would drop the rest.
-    RecordElement { path: String, crowded: Vec<String> },
+    /// picking one would drop the rest. When `omitted` is non-empty, those
+    /// sibling elements along the ancestor path lie outside the chosen record
+    /// element and are not loaded.
+    RecordElement {
+        path: String,
+        crowded: Vec<String>,
+        omitted: Vec<String>,
+    },
     /// The rows are the elements of the list at `path`; the envelope's other
     /// top-level fields are folded onto every row in a `header` struct.
     Unwrapped { path: String, header: Vec<String> },
@@ -206,10 +212,35 @@ impl fmt::Display for LandingStep {
                     None => write!(f, "extension: {prefix}{name} {version}"),
                 }
             }
-            LandingStep::RecordElement { path, crowded } if crowded.is_empty() => {
+            LandingStep::RecordElement {
+                path,
+                crowded,
+                omitted,
+            } if crowded.is_empty() && omitted.is_empty() => {
                 write!(f, "record element: {path}")
             }
-            LandingStep::RecordElement { path, crowded } => write!(
+            LandingStep::RecordElement {
+                path,
+                crowded,
+                omitted,
+            } if crowded.is_empty() => {
+                const SHOW: usize = 8;
+                if omitted.len() <= SHOW {
+                    write!(
+                        f,
+                        "record element: {path} (leaves out: {})",
+                        omitted.join(", ")
+                    )
+                } else {
+                    write!(
+                        f,
+                        "record element: {path} (leaves out: {}, and {} more)",
+                        omitted[..SHOW].join(", "),
+                        omitted.len() - SHOW
+                    )
+                }
+            }
+            LandingStep::RecordElement { path, crowded, .. } => write!(
                 f,
                 "record element: {path} (document stays one row; {} each repeat, so choosing one would drop the rest)",
                 crowded.join(", ")
@@ -548,13 +579,15 @@ fn land_xml(
     let mut steps = vec![ext_step];
     if let Some(choice) = choice {
         plan.read.record_element = Some(choice.path().to_string());
-        let crowded = match &choice {
-            XmlRecordChoice::Crowded { lists, .. } => lists.clone(),
-            XmlRecordChoice::Repeating { .. } | XmlRecordChoice::Root { .. } => Vec::new(),
+        let (crowded, omitted) = match &choice {
+            XmlRecordChoice::Crowded { lists, .. } => (lists.clone(), Vec::new()),
+            XmlRecordChoice::Repeating { omitted, .. } => (Vec::new(), omitted.clone()),
+            XmlRecordChoice::Root { .. } => (Vec::new(), Vec::new()),
         };
         steps.push(LandingStep::RecordElement {
             path: choice.path().to_string(),
             crowded,
+            omitted,
         });
     }
 
@@ -1875,6 +1908,7 @@ mod tests {
                 LandingStep::RecordElement {
                     path: "/rss/channel/item".into(),
                     crowded: Vec::new(),
+                    omitted: vec!["/rss/channel/title".into()],
                 },
             ]
         };
