@@ -1,12 +1,12 @@
-# dovetail
+# Dovetail
 
-The modelling layer of [Meridian](https://meridian.online). dovetail discovers how to load unfamiliar data and how datasets relate, then compiles those decisions into runnable, auditable artefacts. It never executes a pipeline itself.
+You have a folder of unfamiliar data files and need two answers before you query them: how each file loads into DuckDB, and how the tables relate. Dovetail discovers both and writes standalone DuckDB SQL, a Frictionless Data Package, or an Apache Ossie semantic model. It compiles those artefacts and never runs a pipeline itself.
 
-Documentation and a multi-table walkthrough live at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail).
+Part of [Meridian](https://meridian.online), under the [MIT licence](LICENSE). Dovetail is at `v0.1.0` and builds from source, with no prebuilt binary yet. Product documentation and a walkthrough live at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail).
 
 ## Install
 
-There is no published release binary yet; build dovetail from source with Rust and a C++ compiler:
+Build `dovetail` from source with Rust and a C++ compiler:
 
 ```sh
 git clone https://github.com/meridian-online/dovetail
@@ -14,11 +14,15 @@ cd dovetail
 cargo install --path crates/dovetail --locked
 ```
 
-The build compiles DuckDB into the binary, so the first build takes a few minutes and needs no separate DuckDB installation. Running the SQL that `survey` prints uses your own `duckdb` CLI.
+The build compiles DuckDB 2.0.1 into the binary, so the first compile takes a few minutes and needs no separate DuckDB installation. Running the SQL that `survey` prints uses your own `duckdb` CLI.
 
-## First use
+## Quick start
 
-From the cloned repository, survey a sample CSV:
+Every step below runs from the cloned repository root.
+
+### 1. Survey a file
+
+Inspect a CSV file to get a detection verdict, a standalone DuckDB load statement, and a Frictionless Data Package 2.0 descriptor typed with FineType:
 
 ```sh
 dovetail survey tests/fixtures/csv-simple/data.csv
@@ -78,25 +82,142 @@ SELECT * FROM read_csv('tests/fixtures/csv-simple/data.csv', header = true, deli
 }
 ```
 
-That prints the detection verdict, a standalone DuckDB load, and a Frictionless Data Package descriptor typed with FineType to stdout (`survey` writes no files). To load the `data` table, save the SQL block as `data.sql` and run `duckdb sample.duckdb < data.sql` from the repository root, or follow the worked example at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail). Run `dovetail --help` or `dovetail <command> --help` for full options.
+`survey` writes no files. To land that table yourself, save the `CREATE OR REPLACE TABLE` block as `data.sql` and run `duckdb sample.duckdb < data.sql`.
+
+### 2. Discover foreign keys and table roles
+
+Load the repository's 15-table retail fixture into a local DuckDB database and run `relate` against it:
+
+```sh
+duckdb retail.duckdb < tests/role-fixtures/retail/build.sql
+dovetail relate retail.duckdb
+```
+
+`relate` prints 11 verified foreign keys, their `ALTER TABLE` statements, a role score for each dataset after combining split tables, one lookup fold, and three table combinations (excerpt of stdout):
+
+```text
+ACCEPT  customer_segments.customer_id -> customers.customer_id  (verified: 0 orphans, parent is unique, confidence 0.86 ≥ 0.60)
+ACCEPT  loyalty_visits.customer_id -> customers.customer_id  (verified: 0 orphans, parent is unique, confidence 0.86 ≥ 0.60)
+ACCEPT  loyalty_visits.store_id -> stores.store_id  (verified: 0 orphans, parent is unique, confidence 0.86 ≥ 0.60)
+...
+
+typing: floor: DOVETAIL_FINETYPE_EXTENSION is not set; expected the path of FineType v0.6.72's release .duckdb_extension
+entity    customers          0.85, next event 0.00: customer_id unique across 400 rows; pointed at by customer_segments, loyalty_visits, transactions
+entity    products           1.00, next event 0.20: sku unique across 120 rows; pointed at by price_list, transactions
+entity    stores             1.00, next reference 0.20: store_id unique across 12 rows; pointed at by loyalty_visits, transactions
+entity    suppliers          1.00, next reference 0.20: supplier_id unique across 60 rows; pointed at by products
+event     loyalty_visits     1.00, next entity 0.10: visit_id unique across 1500 rows
+event     member_visits      0.80, next entity 0.10: member_visit_id unique across 2000 rows
+event     transactions       1.00, next entity 0.10: txn_id unique across 5000 rows
+reference categories         1.00, next entity 0.80: category_id unique across 8 rows; pointed at by products
+snapshot  customer_segments  1.00, next event 0.40: customer_id, assessed_on unique across 2400 rows
+snapshot  members            0.70, next entity 0.30: member_id, year unique across 600 rows; carried by member_visits
+snapshot  price_list         1.00, next event 0.40: sku, year unique across 200 rows
+unclear   promo_codes        entity 0.20, next event 0.00: code unique across 20 rows
+fold categories into products as category, along products.category_id -> categories.category_id
+combine members from members_2024, members_2025: snapshot by year
+combine price_list from price_list_2024, price_list_2025: snapshot by year
+combine suppliers from suppliers_north, suppliers_south: partition by region
+```
+
+Pass `--out datapackage.json` to write the discovered `foreignKeys` into a Frictionless descriptor.
+
+### 3. Emit an Apache Ossie semantic model
+
+Propose a model from a fast sample of `retail.duckdb`, then verify that proposal across every row:
+
+```sh
+dovetail model --db retail.duckdb --pass sample --out retail.sample.ossie.yaml
+dovetail model --db retail.duckdb --pass full --verify retail.sample.ossie.yaml --out retail.full.ossie.yaml
+```
+
+Each dataset and relationship in `retail.full.ossie.yaml` records its primary key, fields, role scores, and row-level verification evidence (excerpt):
+
+```yaml
+version: 0.2.0.dev0
+name: retail
+datasets:
+- name: categories
+  source: categories
+  primary_key:
+  - category_id
+  fields:
+  - name: category_id
+    expression:
+      sql: category_id
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  - name: name
+    expression:
+      sql: name
+    custom_extensions:
+    - vendor_name: MERIDIAN
+      data: '{"decided_by":"dovetail"}'
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"role":"reference","role_evidence":["typing: floor (DOVETAIL_FINETYPE_EXTENSION is not set; expected the path of FineType v0.6.72''s release .duckdb_extension)","category_id unique across 8 rows; pointed at by products","label columns: name","reference 1.00, ahead of entity 0.80"],"role_scores":{"entity":0.8,"event":0.0,"reference":1.0,"bridge":0.0,"snapshot":0.0,"unclear":0.0},"folded_into":"products","fold_column":"category","excluded":false,"decided_by":"dovetail","source_file":"","rows":8}'
+```
+
+And under `relationships:`:
+
+```yaml
+- name: customer_segments_customers
+  from: customer_segments
+  to: customers
+  from_columns:
+  - customer_id
+  to_columns:
+  - customer_id
+  custom_extensions:
+  - vendor_name: MERIDIAN
+    data: '{"grade":"likely","evidence":{"value_overlap":1.0,"orphans":0,"child_rows":2400,"types_agree":true,"name_similarity":0.9},"cardinality":"N:1","verified":"full","decided_by":"dovetail"}'
+```
+
+Remove the scratch files when you are done:
+
+```sh
+rm -f retail.duckdb retail.sample.ossie.yaml retail.full.ossie.yaml
+```
 
 ## Commands
 
-- **`dovetail survey <paths...>`** - Detects each file's format and row structure, printing a standalone DuckDB SQL load and a Frictionless Data Package descriptor to stdout (writing no files). Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing, while `.xml` files are held for confirmation ([docs/nested-unpicking.md](docs/nested-unpicking.md)).
-- **`dovetail relate <db> [--out <path>] [--no-unpick]`** - Unpicks nested columns (unless `--no-unpick` is set), discovers and verifies foreign keys, classifies each table's role (`entity`, `event`, `reference`, `bridge`, `snapshot`, or `unclear`), and proposes lookup folds and table combinations. Prints views for proposed tables and constraint DDL for accepted joins, and can write `foreignKeys` into a `datapackage.json` with `--out` ([docs/table-roles.md](docs/table-roles.md), [docs/nested-unpicking.md](docs/nested-unpicking.md)).
-- **`dovetail model --db <duckdb> --pass <sample|full> --out <file>`** - Writes an Apache Ossie semantic model of a loaded DuckDB from a quick `sample` pass or verifies a proposal on every row in the `full` pass, carrying table roles, join grades and evidence, and unpicking decisions (`--no-unpick` models tables as they landed) ([docs/ossie-model.md](docs/ossie-model.md)).
-- **`dovetail enrich <db> --lake <[alias=]path-or-url>`** - Reads DuckLake catalogues' `meta.descriptors` and `meta.fields`, narrows candidate reference keys by FineType label and field constraints before reading lake data, confirms matches with a sampled semi-join, and prints suggested `LEFT JOIN` queries and enrichment columns ([docs/lake-enrichment.md](docs/lake-enrichment.md)).
-- **`dovetail jaq <program> <file>`** - Runs a jq program through the embedded, pinned `jaq` engine and emits NDJSON, so scripts that call it do not depend on a system `jq`.
+Run `dovetail --help` or `dovetail <command> --help` for full flag documentation.
 
-Inside DuckDB, `LOAD 'dovetail.duckdb_extension'` exposes the same measurement, unpicking, relationship, role, and enrichment logic as seven table functions (`dovetail_columns`, `dovetail_relate`, `dovetail_roles`, `dovetail_folds`, `dovetail_combinations`, `dovetail_unpick`, and `dovetail_enrich`); see [docs/duckdb-extension.md](docs/duckdb-extension.md).
+| Command | What it does |
+|---|---|
+| `dovetail survey <paths...> [--nominations <file>]` | Detects each file's format (CSV, TSV, Parquet, NDJSON, JSON, GeoJSON; XML is held) and row structure, then prints a standalone DuckDB SQL load and Frictionless Data Package 2.0 descriptor to stdout. Wrapped or nested JSON, NDJSON, GeoJSON, and Parquet files are landed through a bounded DuckDB probe that installs nothing. |
+| `dovetail relate <duckdb-path> [--out <path>] [--no-unpick]` | Unpicks nested columns (unless `--no-unpick` is set), discovers and verifies foreign keys, classifies each table's role (`entity`, `event`, `reference`, `bridge`, `snapshot`, or `unclear`), and proposes lookup folds and table combinations. Prints views for proposed tables and constraint DDL for accepted joins, and writes `foreignKeys` to a descriptor with `--out`. |
+| `dovetail model --db <duckdb> --pass <sample\|full> --out <file>` | Writes an Apache Ossie semantic model atomically. `--pass sample` proposes from a sample; `--pass full` checks every row (`--verify`, `--packages`, `--base`, `--name`, `--no-unpick`). |
+| `dovetail enrich <duckdb-path> --lake <[alias=]path-or-url>` | Reads DuckLake catalogues' `meta.descriptors` and `meta.fields`, filters candidate reference keys by FineType label and field constraints before scanning lake data, confirms matches by sampled semi-join, and prints suggested `LEFT JOIN` queries and enrichment columns (`--table`, `--column`, `--sample`, `--min-overlap`, `--json`). |
+| `dovetail jaq <program> <file>` | Runs a jq program through the embedded, pinned `jaq` engine and emits NDJSON, so emitted scripts need no system `jq`. |
+
+### DuckDB extension
+
+Inside DuckDB, `LOAD 'dovetail.duckdb_extension'` exposes the same measurement, unpicking, relationship, role, and enrichment logic as seven table functions: `dovetail_columns`, `dovetail_relate`, `dovetail_roles`, `dovetail_folds`, `dovetail_combinations`, `dovetail_unpick`, and `dovetail_enrich`. Build the extension locally with `scripts/build-extension.sh`; see [docs/duckdb-extension.md](docs/duckdb-extension.md).
+
+## Documentation
+
+| Guide | Covers |
+|---|---|
+| [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail) | Product overview and five-table walkthrough |
+| [docs/nested-unpicking.md](docs/nested-unpicking.md) | Landing wrapped or nested files in `survey` and unpicking nested columns in `relate`, `model`, and the DuckDB extension |
+| [docs/table-roles.md](docs/table-roles.md) | Table role scoring, lookup folds, table combinations, and the role evaluation corpus |
+| [docs/ossie-model.md](docs/ossie-model.md) | Apache Ossie model format, `sample` and `full` passes, and `--base` decision carry-through |
+| [docs/lake-enrichment.md](docs/lake-enrichment.md) | DuckLake catalogue metadata filtering and sampled semi-join enrichment |
+| [docs/duckdb-extension.md](docs/duckdb-extension.md) | Building `dovetail.duckdb_extension` and querying its seven SQL table functions |
+| [docs/foreign-key-discovery.md](docs/foreign-key-discovery.md) | Research baseline and scoring proposal for statistical foreign-key discovery |
+
+Within [Meridian](https://meridian.online), Dovetail sits between [FineType](https://meridian.online/docs/finetype) (column semantic typing) and [Arcform](https://meridian.online/docs/arcform) (pipeline execution) or [Brightfield](https://meridian.online/docs/brightfield) (interactive exploration).
 
 ## Limits to know
 
-- Only the views block of `dovetail relate`'s printed SQL runs as printed: accepted foreign keys are emitted as `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept.
-- In a descriptor written by `dovetail relate --out` for a database with nested columns, tables produced by unpicking carry their SQL in `x-dovetailDerived` instead of `path` or `data`, so a strict Frictionless validator rejects that descriptor.
+- **Constraint DDL is for reference, not direct execution in DuckDB.** Only the views block of `dovetail relate`'s printed SQL runs as printed: accepted foreign keys are emitted as `ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`, which DuckDB does not accept.
+- **Derived tables use a custom descriptor field.** In a descriptor written by `dovetail relate --out` for a database with nested columns, tables produced by unpicking carry their SQL in `x-dovetailDerived` instead of `path` or `data`, so a strict Frictionless validator rejects that descriptor.
+- **XML files are held for confirmation.** `dovetail survey` does not emit an automatic load for `.xml` files because reading XML requires DuckDB's community `webbed` extension, which no release pins.
+- **FineType's DuckDB extension is optional.** Without `DOVETAIL_FINETYPE_EXTENSION` pointing to the pinned release file, `relate`, `model`, and `enrich` fall back to Dovetail's deterministic, model-free typing floor and report that fallback in their output.
+- **Local builds only.** Neither the CLI binary nor `dovetail.duckdb_extension` ships as a signed release yet; loading the extension requires a DuckDB session that allows unsigned extensions.
 
-## Contributing
+## Contributing and licence
 
 To report a problem or send a change, read [CONTRIBUTING.md](CONTRIBUTING.md). Licensed under the [MIT licence](LICENSE).
-
-Part of the [Meridian](https://meridian.online) project.
