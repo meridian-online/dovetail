@@ -941,7 +941,9 @@ fn run_round(s: &mut Session, plan: RoundPlan, made: &mut Made) -> Option<BTreeS
     match s.rewrite(|s| execute_round(s, &plan, made)) {
         Ok(created) => {
             made.headers.extend(plan.headers);
-            made.run.decisions.extend(plan.decisions);
+            let mut decisions = plan.decisions;
+            mark_dropped_on_unwrap(&mut decisions);
+            made.run.decisions.extend(decisions);
             Some(created)
         }
         Err(e) => {
@@ -964,6 +966,39 @@ fn run_round(s: &mut Session, plan: RoundPlan, made: &mut Made) -> Option<BTreeS
             }
             made.run.decisions.extend(decisions);
             None
+        }
+    }
+}
+
+/// After a round's rewrite commits, mark any nested child beneath a committed
+/// `unwrap_text` decision as dropped rather than kept nested, since unwrapping
+/// replaces the whole struct with `col."#text"`. Doing this only after the
+/// round succeeds guarantees a cancelled or failed unwrap never leaves its
+/// children wrongly marked dropped.
+fn mark_dropped_on_unwrap(decisions: &mut [Decision]) {
+    let unwrapped: Vec<(String, String)> = decisions
+        .iter()
+        .filter(|d| {
+            d.action == Action::SimplifyOrRepack && d.simplify == Some(SimplifyKind::UnwrapText)
+        })
+        .map(|d| (d.table.clone(), d.column_path.clone()))
+        .collect();
+    if unwrapped.is_empty() {
+        return;
+    }
+    for d in decisions {
+        let inside = unwrapped
+            .iter()
+            .find(|(t, p)| *t == d.table && d.column_path.starts_with(&format!("{p}.")));
+        if let Some((_, p)) = inside {
+            d.action = Action::KeepNested;
+            d.extraction = None;
+            d.simplify = None;
+            d.kept_as = None;
+            d.evidence.insert(
+                0,
+                format!("dropped when {p} unwraps to #text (not kept in the rewritten table)"),
+            );
         }
     }
 }

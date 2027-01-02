@@ -1256,34 +1256,20 @@ fn settle_nesting(decisions: &mut [Decision], shapes: &[Shape]) {
             keep(d, shape, why);
         }
     }
-    let neatened: Vec<(String, String, Option<SimplifyKind>)> = decisions
+    let neatened: Vec<(String, String)> = decisions
         .iter()
         .filter(|d| d.action == Action::SimplifyOrRepack)
-        .map(|d| (d.table.clone(), d.column_path.clone(), d.simplify))
+        .map(|d| (d.table.clone(), d.column_path.clone()))
         .collect();
     for (d, &shape) in decisions.iter_mut().zip(shapes) {
         let inside = neatened
             .iter()
-            .find(|(t, p, _)| *t == d.table && d.column_path.starts_with(&format!("{p}.")));
-        if let Some((_, p, kind)) = inside {
-            if *kind == Some(SimplifyKind::UnwrapText) {
-                // Unwrapping `p` replaces the whole struct with `p."#text"`,
-                // so any nested sibling field beneath `p` is dropped rather
-                // than kept in the rewritten table.
-                d.action = Action::KeepNested;
-                d.extraction = None;
-                d.simplify = None;
-                d.kept_as = None;
-                d.evidence.insert(
-                    0,
-                    format!("dropped when {p} unwraps to #text (not kept in the rewritten table)"),
-                );
-            } else if d.action == Action::SimplifyOrRepack {
-                let why = format!(
-                    "sits inside {p}, which is neatened as a whole, so it is kept as it lands there"
-                );
-                keep(d, shape, why);
-            }
+            .find(|(t, p)| *t == d.table && d.column_path.starts_with(&format!("{p}.")));
+        if let (Some((_, p)), Action::SimplifyOrRepack) = (inside, d.action) {
+            let why = format!(
+                "sits inside {p}, which is neatened as a whole, so it is kept as it lands there"
+            );
+            keep(d, shape, why);
         }
     }
 }

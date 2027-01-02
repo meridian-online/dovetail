@@ -1660,11 +1660,14 @@ fn a_keyless_parent_gives_its_children_parent_row() {
 fn a_table_whose_rewrite_fails_is_kept_and_the_rest_go_on() {
     // `events` has no key and already a column named parent_row, so its rows
     // cannot be numbered under that name: its rewrite fails. `orders` is
-    // unpicked as usual.
+    // unpicked as usual. A `TextStruct` on `events` (`title`) whose unwrap is
+    // cancelled by the table failure keeps its inline child `title.i` marked
+    // kept (not dropped).
     let mut s = Session::from_sql(
         &format!(
             "{}
              CREATE TABLE events AS SELECT i % 5 AS parent_row, 'kind ' || (i % 3) AS label,
+                 {{'#text': 'Title ' || i, 'i': ['ital1', 'ital2']}} AS title,
                  list_transform(range(1 + i % 3), lambda j:
                      {{'sku': 's' || (j % 2), 'qty': j % 2, 'note': 'n' || i}}) AS items
              FROM range(40) r(i);",
@@ -1683,6 +1686,21 @@ fn a_table_whose_rewrite_fails_is_kept_and_the_rest_go_on() {
         ),
         "{:?}",
         d.evidence
+    );
+    let title = decision(&run, "events", "title");
+    assert_eq!(title.action, Action::KeepNested);
+    assert_eq!(title.guard, Some(FAILED));
+    let title_i = decision(&run, "events", "title.i");
+    assert_eq!(title_i.action, Action::KeepNested);
+    assert_eq!(
+        title_i.kept_as,
+        Some(dovetail_core::nested_key::KeptAs::List),
+        "cancelled unwrap must leave child marked kept: {title_i:?}"
+    );
+    assert!(
+        title_i.evidence.iter().all(|e| !e.contains("dropped when")),
+        "{:?}",
+        title_i.evidence
     );
     assert!(!s.is_derived("events"));
     assert!(names(s.conn(), &src("events")).contains(&"items".to_string()));

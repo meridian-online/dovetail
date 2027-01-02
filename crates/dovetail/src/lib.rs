@@ -117,10 +117,10 @@ the descriptor does not list, or a column of another type; the .sql header says
 so, and says when the probe had to skip rows it could not read.
 The report prints one line per step, note and warning, and the emitted .sql
 names dovetail's and DuckDB's versions, each step, each note and any mismatch
-with the tested webbed version (while a first-use download notice and a change
-since the last run appear in the report and on stderr so re-surveying emits
-identical SQL). Flat non-XML files load as before; one the probe cannot read
-gains one line saying so.
+with the tested webbed version (while a first-use download notice appears in
+the report, and a version or hash change since the last run appears in the
+report and on stderr, so re-surveying emits identical SQL). Flat non-XML files
+load as before; one the probe cannot read gains one line saying so.
 
 ARGS:
     <paths...>                One or more input files (csv, tsv, parquet, ndjson,
