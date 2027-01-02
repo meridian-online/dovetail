@@ -6,13 +6,63 @@
 //! inputs are the small hand-made files under `tests/fixtures/nested`.
 
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use dovetail_core::datapackage::assemble;
 use dovetail_core::emit::{emit_sql, DuplicatePolicy};
 use dovetail_core::eval::load_corpus;
-use dovetail_core::landing::{land, Landing, LandingError, LandingStep, PROBE_ROWS};
+use dovetail_core::landing::{
+    land, Landing, LandingError, LandingStep, PROBE_ROWS, WEBBED_STATE_ENV,
+};
 use dovetail_core::survey::{survey_file, Outcome};
 use dovetail_core::{Detector, SampledInput, ShapeHeuristicDetector};
+
+/// Serialises XML tests that override [`WEBBED_STATE_ENV`] so tests never
+/// write to the host user's real state file or race on environment variables.
+static XML_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct RestoreEnv {
+    saved: Option<std::ffi::OsString>,
+}
+
+impl Drop for RestoreEnv {
+    fn drop(&mut self) {
+        match &self.saved {
+            Some(v) => std::env::set_var(WEBBED_STATE_ENV, v),
+            None => std::env::remove_var(WEBBED_STATE_ENV),
+        }
+    }
+}
+
+fn with_isolated_webbed_state<T>(body: impl FnOnce() -> T) -> T {
+    let _lock = XML_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("webbed.json");
+    let _restore = RestoreEnv {
+        saved: std::env::var_os(WEBBED_STATE_ENV),
+    };
+    std::env::set_var(WEBBED_STATE_ENV, &state_path);
+    body()
+}
+
+/// Land an XML file in tests, skipping cleanly on offline machines without
+/// `webbed` cached unless `CI` or `DOVETAIL_REQUIRE_WEBBED` is set.
+fn land_xml_or_skip(path: &Path, table: &str) -> Option<Landing> {
+    match land(path, table) {
+        Ok(Some(landing)) => Some(landing),
+        Ok(None) => panic!("{} was left to the detector", path.display()),
+        Err(LandingError::Held(reason)) => {
+            if std::env::var_os("CI").is_some()
+                || std::env::var_os("DOVETAIL_REQUIRE_WEBBED").is_some()
+            {
+                panic!("XML landing held under CI/DOVETAIL_REQUIRE_WEBBED: {reason}");
+            }
+            eprintln!("skipped: {reason} (set DOVETAIL_REQUIRE_WEBBED=1 to fail instead)");
+            None
+        }
+        Err(e) => panic!("{}: {e}", path.display()),
+    }
+}
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -436,88 +486,93 @@ fn the_three_engine_constraints_hold() {
 
 #[test]
 fn xml_lands_with_webbed_and_chosen_record_element() {
-    let path = nested("records.xml");
-    if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        // DuckDB serves no webbed build for Intel Macs: XML stays unread.
-        match land(&path, "records") {
-            Err(LandingError::Held(reason)) => assert!(reason.contains("webbed"), "{reason}"),
-            other => panic!("expected XML to stay unread on Intel Mac, got {other:?}"),
+    with_isolated_webbed_state(|| {
+        let path = nested("records.xml");
+        if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            // DuckDB serves no webbed build for Intel Macs: XML stays unread.
+            match land(&path, "records") {
+                Err(LandingError::Held(reason)) => assert!(reason.contains("webbed"), "{reason}"),
+                other => panic!("expected XML to stay unread on Intel Mac, got {other:?}"),
+            }
+            return;
         }
-        return;
-    }
 
-    let landing = landed(&path, "records");
-    assert!(
-        landing
-            .steps
-            .iter()
-            .any(|s| matches!(s, LandingStep::Extension { name, version, .. } if name == "webbed" && !version.is_empty())),
-        "{:?}",
-        landing.steps
-    );
-    assert!(
-        landing.steps.contains(&LandingStep::RecordElement {
-            path: "/records/record".into(),
-            crowded: Vec::new(),
-        }),
-        "{:?}",
-        landing.steps
-    );
-    assert!(
-        landing.sql.contains("INSTALL webbed FROM community;"),
-        "{}",
-        landing.sql
-    );
-    assert!(landing.sql.contains("LOAD webbed;"), "{}", landing.sql);
-    assert!(
-        landing.sql.contains("record_element := '/records/record'"),
-        "{}",
-        landing.sql
-    );
-    assert!(
-        landing.sql.contains("inference_mode := 'sax'"),
-        "{}",
-        landing.sql
-    );
-    assert!(
-        landing.sql.contains("all_varchar := true"),
-        "{}",
-        landing.sql
-    );
+        let Some(landing) = land_xml_or_skip(&path, "records") else {
+            return;
+        };
+        assert!(
+            landing.steps.iter().any(|s| matches!(
+                s,
+                LandingStep::Extension { name, version, .. }
+                    if name == "webbed" && !version.is_empty()
+            )),
+            "{:?}",
+            landing.steps
+        );
+        assert!(
+            landing.steps.contains(&LandingStep::RecordElement {
+                path: "/records/record".into(),
+                crowded: Vec::new(),
+            }),
+            "{:?}",
+            landing.steps
+        );
+        assert!(
+            landing.sql.contains("INSTALL webbed FROM community;"),
+            "{}",
+            landing.sql
+        );
+        assert!(landing.sql.contains("LOAD webbed;"), "{}", landing.sql);
+        assert!(
+            landing.sql.contains("record_element := '/records/record'"),
+            "{}",
+            landing.sql
+        );
+        assert!(
+            landing.sql.contains("inference_mode := 'sax'"),
+            "{}",
+            landing.sql
+        );
+        assert!(
+            landing.sql.contains("all_varchar := true"),
+            "{}",
+            landing.sql
+        );
 
-    // The emitted SQL runs standalone in a fresh DuckDB and reads every value as text.
-    let conn = run(&landing);
-    assert_eq!(count(&conn, "SELECT count(*) FROM records"), 2);
-    let cols = columns(&conn, "records");
-    assert_eq!(names(&cols), ["id", "name", "amount"], "{}", landing.sql);
-    assert_eq!(type_of(&cols, "id"), "VARCHAR");
-    assert_eq!(type_of(&cols, "name"), "VARCHAR");
-    assert!(
-        type_of(&cols, "amount").contains("\"#text\" VARCHAR"),
-        "{}",
-        type_of(&cols, "amount")
-    );
+        // The emitted SQL runs standalone in a fresh DuckDB and reads every value as text.
+        let conn = run(&landing);
+        assert_eq!(count(&conn, "SELECT count(*) FROM records"), 2);
+        let cols = columns(&conn, "records");
+        assert_eq!(names(&cols), ["id", "name", "amount"], "{}", landing.sql);
+        assert_eq!(type_of(&cols, "id"), "VARCHAR");
+        assert_eq!(type_of(&cols, "name"), "VARCHAR");
+        assert!(
+            type_of(&cols, "amount").contains("\"#text\" VARCHAR"),
+            "{}",
+            type_of(&cols, "amount")
+        );
 
-    // survey emits SQL + descriptor for XML.
-    let report = survey_file(
-        &path,
-        &ShapeHeuristicDetector::new(),
-        DuplicatePolicy::default(),
-        None,
-        None,
-    )
-    .unwrap();
-    match &report.outcome {
-        Outcome::Emitted {
-            sql, descriptor, ..
-        } => {
-            assert!(sql.contains("read_xml("), "{sql}");
-            assert_eq!(descriptor.resources[0].format, "xml");
-            assert_eq!(descriptor.resources[0].mediatype, "application/xml");
+        // survey emits SQL + descriptor for XML.
+        let report = survey_file(
+            &path,
+            &ShapeHeuristicDetector::new(),
+            DuplicatePolicy::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        match &report.outcome {
+            Outcome::Emitted {
+                sql, descriptor, ..
+            } => {
+                assert!(sql.contains("read_xml("), "{sql}");
+                assert_eq!(descriptor.resources[0].format, "xml");
+                assert_eq!(descriptor.resources[0].mediatype, "application/xml");
+            }
+            Outcome::SuggestConfirm { reason } => panic!("XML was not emitted: {reason}"),
         }
-        Outcome::SuggestConfirm { reason } => panic!("XML was not emitted: {reason}"),
-    }
-    assert!(report.landing.is_some());
+        assert!(report.landing.is_some());
+    });
 }
 
 #[test]
@@ -525,13 +580,14 @@ fn xml_rss_config_flat_and_broken_shapes() {
     if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
         return;
     }
-    let dir = tempfile::tempdir().unwrap();
+    with_isolated_webbed_state(|| {
+        let dir = tempfile::tempdir().unwrap();
 
-    // RSS-style envelope: repeating /rss/channel/item becomes the rows.
-    let rss = dir.path().join("feed.xml");
-    std::fs::write(
-        &rss,
-        r#"<?xml version="1.0" encoding="UTF-8"?>
+        // RSS-style envelope: repeating /rss/channel/item becomes the rows.
+        let rss = dir.path().join("feed.xml");
+        std::fs::write(
+            &rss,
+            r#"<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0"><channel>
   <title>News</title>
   <language>en</language>
@@ -539,84 +595,87 @@ fn xml_rss_config_flat_and_broken_shapes() {
   <item><title>First</title><category domain="a">Science</category></item>
   <item><title>Second</title><category domain="b">Tech</category></item>
 </channel></rss>"#,
-    )
-    .unwrap();
-    let landing = landed(&rss, "feed");
-    assert!(
-        landing.steps.contains(&LandingStep::RecordElement {
-            path: "/rss/channel/item".into(),
-            crowded: Vec::new(),
-        }),
-        "{:?}",
-        landing.steps
-    );
-    let conn = run(&landing);
-    assert_eq!(count(&conn, "SELECT count(*) FROM feed"), 2);
+        )
+        .unwrap();
+        let Some(landing) = land_xml_or_skip(&rss, "feed") else {
+            return;
+        };
+        assert!(
+            landing.steps.contains(&LandingStep::RecordElement {
+                path: "/rss/channel/item".into(),
+                crowded: Vec::new(),
+            }),
+            "{:?}",
+            landing.steps
+        );
+        let conn = run(&landing);
+        assert_eq!(count(&conn, "SELECT count(*) FROM feed"), 2);
 
-    // Config-style file with two long lists: stays one row at /project.
-    let pom = dir.path().join("pom.xml");
-    let mut xml = String::from(
-        r#"<?xml version="1.0"?><project xmlns="http://maven.apache.org/POM/4.0.0"><artifactId>demo</artifactId><dependencies>"#,
-    );
-    for i in 0..22 {
-        xml.push_str(&format!("<dependency><id>d{i}</id></dependency>"));
-    }
-    xml.push_str("</dependencies><plugins>");
-    for i in 0..21 {
-        xml.push_str(&format!("<plugin><id>p{i}</id></plugin>"));
-    }
-    xml.push_str("</plugins></project>");
-    std::fs::write(&pom, xml).unwrap();
-    let landing = landed(&pom, "pom");
-    assert!(
-        landing.steps.iter().any(|s| matches!(
-            s,
-            LandingStep::RecordElement { path, crowded }
-                if path == "/project" && crowded.len() == 2
-        )),
-        "{:?}",
-        landing.steps
-    );
-    let conn = run(&landing);
-    assert_eq!(count(&conn, "SELECT count(*) FROM pom"), 1);
+        // Config-style file with two long lists: stays one row at /project.
+        let pom = dir.path().join("pom.xml");
+        let mut xml = String::from(
+            r#"<?xml version="1.0"?><project xmlns="http://maven.apache.org/POM/4.0.0"><artifactId>demo</artifactId><dependencies>"#,
+        );
+        for i in 0..22 {
+            xml.push_str(&format!("<dependency><id>d{i}</id></dependency>"));
+        }
+        xml.push_str("</dependencies><plugins>");
+        for i in 0..21 {
+            xml.push_str(&format!("<plugin><id>p{i}</id></plugin>"));
+        }
+        xml.push_str("</plugins></project>");
+        std::fs::write(&pom, xml).unwrap();
+        let landing = landed(&pom, "pom");
+        assert!(
+            landing.steps.iter().any(|s| matches!(
+                s,
+                LandingStep::RecordElement { path, crowded }
+                    if path == "/project" && crowded.len() == 2
+            )),
+            "{:?}",
+            landing.steps
+        );
+        let conn = run(&landing);
+        assert_eq!(count(&conn, "SELECT count(*) FROM pom"), 1);
 
-    // Flat XML (sitemap-like, all scalar columns) still lands through webbed
-    // rather than falling through to the non-XML detector.
-    let sitemap = dir.path().join("sitemap.xml");
-    std::fs::write(
-        &sitemap,
-        r#"<?xml version="1.0"?>
+        // Flat XML (sitemap-like, all scalar columns) still lands through webbed
+        // rather than falling through to the non-XML detector.
+        let sitemap = dir.path().join("sitemap.xml");
+        std::fs::write(
+            &sitemap,
+            r#"<?xml version="1.0"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://example.com/a</loc><lastmod>2026-01-01</lastmod></url>
   <url><loc>https://example.com/b</loc><lastmod>2026-01-02</lastmod></url>
 </urlset>"#,
-    )
-    .unwrap();
-    let landing = landed(&sitemap, "sitemap");
-    let conn = run(&landing);
-    assert_eq!(count(&conn, "SELECT count(*) FROM sitemap"), 2);
-    let cols = columns(&conn, "sitemap");
-    assert_eq!(names(&cols), ["loc", "lastmod"]);
-    assert_eq!(type_of(&cols, "loc"), "VARCHAR");
-    assert_eq!(type_of(&cols, "lastmod"), "VARCHAR");
+        )
+        .unwrap();
+        let landing = landed(&sitemap, "sitemap");
+        let conn = run(&landing);
+        assert_eq!(count(&conn, "SELECT count(*) FROM sitemap"), 2);
+        let cols = columns(&conn, "sitemap");
+        assert_eq!(names(&cols), ["loc", "lastmod"]);
+        assert_eq!(type_of(&cols, "loc"), "VARCHAR");
+        assert_eq!(type_of(&cols, "lastmod"), "VARCHAR");
 
-    // Malformed XML routes to suggest-and-confirm rather than panicking.
-    let broken = dir.path().join("broken.xml");
-    std::fs::write(&broken, "<records><record><id>1</id>").unwrap();
-    let report = survey_file(
-        &broken,
-        &ShapeHeuristicDetector::new(),
-        DuplicatePolicy::default(),
-        None,
-        None,
-    )
-    .unwrap();
-    match &report.outcome {
-        Outcome::SuggestConfirm { reason } => {
-            assert!(reason.contains("XML"), "{reason}");
+        // Malformed XML routes to suggest-and-confirm rather than panicking.
+        let broken = dir.path().join("broken.xml");
+        std::fs::write(&broken, "<records><record><id>1</id>").unwrap();
+        let report = survey_file(
+            &broken,
+            &ShapeHeuristicDetector::new(),
+            DuplicatePolicy::default(),
+            None,
+            None,
+        )
+        .unwrap();
+        match &report.outcome {
+            Outcome::SuggestConfirm { reason } => {
+                assert!(reason.contains("XML"), "{reason}");
+            }
+            Outcome::Emitted { sql, .. } => panic!("broken XML was emitted:\n{sql}"),
         }
-        Outcome::Emitted { sql, .. } => panic!("broken XML was emitted:\n{sql}"),
-    }
+    });
 }
 
 /// Every flat fixture in the survey corpus is left to the detector, and the

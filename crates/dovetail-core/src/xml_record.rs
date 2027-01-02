@@ -111,8 +111,7 @@ fn pick_from_reader<R: Read>(
 
     loop {
         buf.clear();
-        let bytes_read = hard_bytes.saturating_sub(xml.get_ref().get_ref().limit());
-        if bytes_read >= soft_bytes && has_repeating_candidate(&nodes) {
+        if xml.buffer_position() >= soft_bytes && has_repeating_candidate(&nodes) {
             break;
         }
         match xml.read_event_into(&mut buf) {
@@ -153,9 +152,14 @@ fn pick_from_reader<R: Read>(
             Ok(_) => {}
             Err(_) => {
                 // Stopping cleanly at the hard byte cap may cut a tag in half;
-                // any error before the cap means malformed XML, which webbed
-                // should report itself.
-                if xml.get_ref().get_ref().limit() == 0 {
+                // BufReader prefetches up to 64 KiB ahead, so check that the
+                // parser actually exhausted both the Take limit and BufReader's
+                // buffered bytes before treating an error as hard-cap truncation.
+                // Any earlier error means malformed XML, which webbed should
+                // report itself.
+                let reached_cap =
+                    xml.get_ref().get_ref().limit() == 0 && xml.get_ref().buffer().is_empty();
+                if reached_cap {
                     break;
                 }
                 return None;
@@ -253,7 +257,7 @@ fn is_candidate(nodes: &[Node], i: usize) -> bool {
     }
     let mut p = n.parent;
     while p != 0 {
-        if nodes[p].count != 1 {
+        if nodes[p].count != 1 || nodes[p].mixed {
             return false;
         }
         p = nodes[p].parent;
@@ -389,6 +393,34 @@ mod tests {
     }
 
     #[test]
+    fn attributed_inline_tags_inside_mixed_content_are_not_records() {
+        let xml = br#"<doc>
+  <p>See <a href="https://example.com/a">A</a> and <a href="https://example.com/b">B</a>.</p>
+</doc>"#;
+        assert_eq!(
+            pick(xml),
+            Some(XmlRecordChoice::Root {
+                path: "/doc".into(),
+            })
+        );
+
+        let rss = br#"<rss version="2.0">
+  <channel>
+    <description>Links: <a href="https://a">a</a>, <a href="https://b">b</a>, <a href="https://c">c</a>, <a href="https://d">d</a>.</description>
+    <item><title>One</title></item>
+    <item><title>Two</title></item>
+  </channel>
+</rss>"#;
+        assert_eq!(
+            pick(rss),
+            Some(XmlRecordChoice::Repeating {
+                path: "/rss/channel/item".into(),
+                seen: 2,
+            })
+        );
+    }
+
+    #[test]
     fn latin1_text_bytes_do_not_stop_row_element_selection() {
         let mut xml = Vec::new();
         xml.extend_from_slice(b"<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><items>");
@@ -411,12 +443,26 @@ mod tests {
             xml.push_str(&format!("<label id=\"{i}\"><name>Label {i}</name></label>"));
         }
         xml.push_str("</labels>");
-        // Cut well before the end, right inside a tag.
-        let choice = pick_from_reader(xml.as_bytes(), 512, 600);
-        assert!(matches!(
-            choice,
-            Some(XmlRecordChoice::Repeating { path, seen }) if path == "/labels/label" && seen >= 2
-        ));
+        // Soft cap above hard cap forces scanning all the way into the byte-600
+        // mid-tag cut rather than stopping early on the soft cap.
+        let choice = pick_from_reader(xml.as_bytes(), 700, 600);
+        assert!(
+            matches!(
+                &choice,
+                Some(XmlRecordChoice::Repeating { path, seen })
+                    if path == "/labels/label" && *seen >= 10
+            ),
+            "{choice:?}"
+        );
+
+        // A genuinely malformed tag well before the hard cap (even inside
+        // BufReader's 64 KiB prefetch window) returns None so webbed reports it.
+        let mut broken = String::from("<labels><label id=\"1\"><name>A</wrong></label>");
+        for i in 2..40 {
+            broken.push_str(&format!("<label id=\"{i}\"><name>Label {i}</name></label>"));
+        }
+        broken.push_str("</labels>");
+        assert_eq!(pick_from_reader(broken.as_bytes(), 700, 600), None);
     }
 
     #[test]

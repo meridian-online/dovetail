@@ -57,6 +57,7 @@ pub(super) fn envelope_paths<'a>(
             .copied()
             .filter(|r| {
                 r.bounded.is_none()
+                    && !r.beside_text
                     && held(r) >= ENVELOPE_MIN_RATIO * n
                     && !rejected.contains(&(r.table.as_str(), r.column_path.as_str()))
             })

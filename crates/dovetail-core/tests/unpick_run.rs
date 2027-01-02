@@ -2201,3 +2201,41 @@ fn inline_formatting_beside_text_does_not_become_extra_tables() {
         assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
     }
 }
+
+/// A single-row XML document holding a `TextStruct` whose inline formatting
+/// list has 20 or more entries (`>= ENVELOPE_MIN_RATIO`) must not be unwrapped
+/// as an envelope: `body` still unwraps to `#text` and `body.i` stays guarded.
+#[test]
+fn inline_formatting_on_a_single_row_is_not_unwrapped_as_an_envelope() {
+    let sql = "
+        CREATE TABLE doc AS
+        SELECT
+            'doc-1' AS id,
+            {
+                '#text': 'A long document with many italicised terms',
+                'i': list_transform(
+                    range(1, 26),
+                    lambda j: {'#text': 'term-' || j, 'b': 'b-' || j, 'sup': 's-' || j}
+                )
+            } AS body;
+    ";
+    let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+
+    // Still one row (never unwrapped as an envelope over `body.i`).
+    assert_eq!(
+        count(s.conn(), &format!("SELECT count(*) FROM {}", src("doc"))),
+        1
+    );
+    let body = decision(&run, "doc", "body");
+    assert_eq!(body.action, Action::SimplifyOrRepack);
+    assert_eq!(body.simplify, Some(SimplifyKind::UnwrapText));
+    let inline = decision(&run, "doc", "body.i");
+    assert_eq!(inline.action, Action::KeepNested, "{inline:?}");
+    assert_eq!(inline.guard, Some("inline_markup"), "{inline:?}");
+    assert!(
+        run.derived.iter().all(|d| d.extraction.is_none()),
+        "{:?}",
+        run.derived
+    );
+}
