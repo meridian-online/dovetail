@@ -539,6 +539,7 @@ fn xml_lands_with_webbed_and_chosen_record_element() {
                 path: "/records/record".into(),
                 crowded: Vec::new(),
                 omitted: Vec::new(),
+                scan_truncated: false,
             }),
             "{:?}",
             landing.steps
@@ -631,6 +632,7 @@ fn xml_rss_config_flat_and_broken_shapes() {
                 path: "/rss/channel/item".into(),
                 crowded: Vec::new(),
                 omitted: vec!["/rss/channel/title".into(), "/rss/channel/language".into()],
+                scan_truncated: false,
             }),
             "{:?}",
             landing.steps

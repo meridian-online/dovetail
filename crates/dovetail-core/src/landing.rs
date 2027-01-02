@@ -131,14 +131,16 @@ pub enum LandingStep {
     },
     /// The repeating XML element path chosen as the rows (`record_element`),
     /// or the root element when the document stays one row. When `crowded` is
-    /// non-empty, those repeating lists each hold structured records so
-    /// picking one would drop the rest. When `omitted` is non-empty, those
-    /// sibling elements along the ancestor path lie outside the chosen record
-    /// element and are not loaded.
+    /// non-empty, those repeating lists each hold records so picking one would
+    /// drop the rest. When `omitted` is non-empty, those sibling elements
+    /// along the ancestor path lie outside the chosen record element and are
+    /// not loaded. When `scan_truncated` is true, the bounded tag scan stopped
+    /// before EOF so `omitted` covers only the scanned prefix.
     RecordElement {
         path: String,
         crowded: Vec<String>,
         omitted: Vec<String>,
+        scan_truncated: bool,
     },
     /// The rows are the elements of the list at `path`; the envelope's other
     /// top-level fields are folded onto every row in a `header` struct.
@@ -216,25 +218,39 @@ impl fmt::Display for LandingStep {
                 path,
                 crowded,
                 omitted,
+                scan_truncated,
             } if crowded.is_empty() && omitted.is_empty() => {
-                write!(f, "record element: {path}")
+                if *scan_truncated {
+                    write!(
+                        f,
+                        "record element: {path} (scanned prefix only; elements after the scan limit are not listed)"
+                    )
+                } else {
+                    write!(f, "record element: {path}")
+                }
             }
             LandingStep::RecordElement {
                 path,
                 crowded,
                 omitted,
+                scan_truncated,
             } if crowded.is_empty() => {
                 const SHOW: usize = 8;
+                let label = if *scan_truncated {
+                    "leaves out, from scanned prefix"
+                } else {
+                    "leaves out"
+                };
                 if omitted.len() <= SHOW {
                     write!(
                         f,
-                        "record element: {path} (leaves out: {})",
+                        "record element: {path} ({label}: {})",
                         omitted.join(", ")
                     )
                 } else {
                     write!(
                         f,
-                        "record element: {path} (leaves out: {}, and {} more)",
+                        "record element: {path} ({label}: {}, and {} more)",
                         omitted[..SHOW].join(", "),
                         omitted.len() - SHOW
                     )
@@ -579,15 +595,20 @@ fn land_xml(
     let mut steps = vec![ext_step];
     if let Some(choice) = choice {
         plan.read.record_element = Some(choice.path().to_string());
-        let (crowded, omitted) = match &choice {
-            XmlRecordChoice::Crowded { lists, .. } => (lists.clone(), Vec::new()),
-            XmlRecordChoice::Repeating { omitted, .. } => (Vec::new(), omitted.clone()),
-            XmlRecordChoice::Root { .. } => (Vec::new(), Vec::new()),
+        let (crowded, omitted, scan_truncated) = match &choice {
+            XmlRecordChoice::Crowded { lists, .. } => (lists.clone(), Vec::new(), false),
+            XmlRecordChoice::Repeating {
+                omitted,
+                scan_truncated,
+                ..
+            } => (Vec::new(), omitted.clone(), *scan_truncated),
+            XmlRecordChoice::Root { .. } => (Vec::new(), Vec::new(), false),
         };
         steps.push(LandingStep::RecordElement {
             path: choice.path().to_string(),
             crowded,
             omitted,
+            scan_truncated,
         });
     }
 
@@ -1909,6 +1930,7 @@ mod tests {
                     path: "/rss/channel/item".into(),
                     crowded: Vec::new(),
                     omitted: vec!["/rss/channel/title".into()],
+                    scan_truncated: false,
                 },
             ]
         };

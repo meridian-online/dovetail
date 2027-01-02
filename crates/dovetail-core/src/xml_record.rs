@@ -20,6 +20,8 @@ use std::path::Path;
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::Reader;
 
+use crate::unpick_run::ENVELOPE_MIN_RATIO;
+
 /// Soft byte budget for scanning an XML file's element tree. Once at least
 /// this many bytes have been read and a repeating candidate has been seen, the
 /// scan stops; small and medium files (RSS, sitemaps, configuration files) are
@@ -35,19 +37,25 @@ pub(crate) enum XmlRecordChoice {
     /// One repeating non-mixed element with fields whose ancestors each appear
     /// once and hold no mixed content (e.g. `/rss/channel/item`,
     /// `/PubmedArticleSet/PubmedArticle`, `/labels/label`). `omitted` lists
-    /// any direct sibling elements along the ancestor path left outside the
-    /// chosen element (empty for plain wrappers).
+    /// any direct sibling elements along the ancestor path seen outside the
+    /// chosen element (empty for plain wrappers). `scan_truncated` is true
+    /// when the scan stopped at the byte budget before reaching EOF, so
+    /// elements after the scanned prefix may also have been left out.
     Repeating {
         path: String,
         seen: u64,
         omitted: Vec<String>,
+        scan_truncated: bool,
     },
     /// The document holds more than one repeating list of records (e.g. a
-    /// Maven `pom.xml` with dependencies and plugins), so it lands as one row
-    /// at the root element rather than picking one list and dropping the rest.
+    /// Maven `pom.xml` with dependencies and plugins, or two attribute-only
+    /// lists), so it lands as one row at the root element rather than picking
+    /// one list and dropping the rest.
     Crowded { root: String, lists: Vec<String> },
-    /// No repeating element with fields was found, so the document lands as
-    /// one row at its root element.
+    /// No eligible repeating record element was chosen (either no element
+    /// repeats with fields, or the only repeating elements are attribute-only
+    /// tags beside other content such as `<link/>` in a one-entry feed), so
+    /// the document lands as one row at its root element.
     Root { path: String },
 }
 
@@ -111,10 +119,12 @@ fn pick_from_reader<R: Read>(
     let mut nodes = vec![Node::default()];
     let mut stack: Vec<Frame> = Vec::new();
     let mut buf = Vec::with_capacity(4096);
+    let mut stopped_early = false;
 
     loop {
         buf.clear();
         if xml.buffer_position() >= soft_bytes && has_repeating_candidate(&nodes) {
+            stopped_early = true;
             break;
         }
         match xml.read_event_into(&mut buf) {
@@ -151,7 +161,14 @@ fn pick_from_reader<R: Read>(
                     frame.saw_text = true;
                 }
             }
-            Ok(Event::Eof) => break,
+            Ok(Event::Eof) => {
+                // If Take hit hard_bytes exactly at a tag boundary, the file
+                // may still have trailing content past the cap.
+                if xml.get_ref().get_ref().limit() == 0 && xml.buffer_position() >= hard_bytes {
+                    stopped_early = true;
+                }
+                break;
+            }
             Ok(_) => {}
             Err(_) => {
                 // Stopping cleanly at the hard byte cap may cut a tag in half;
@@ -163,6 +180,7 @@ fn pick_from_reader<R: Read>(
                 let reached_cap =
                     xml.get_ref().get_ref().limit() == 0 && xml.get_ref().buffer().is_empty();
                 if reached_cap {
+                    stopped_early = true;
                     break;
                 }
                 return None;
@@ -176,7 +194,7 @@ fn pick_from_reader<R: Read>(
         close(&mut nodes, &mut stack);
     }
 
-    choose(&nodes)
+    choose(&nodes, stopped_early)
 }
 
 fn local_bytes(raw: &[u8]) -> &[u8] {
@@ -308,44 +326,58 @@ fn omitted_siblings(nodes: &[Node], target: usize) -> Vec<String> {
     omitted
 }
 
-/// Whether `candidate` is an attribute-only repeating element that stands
-/// alone as the document's rows: its parent holds no sibling elements (so
-/// metadata `<link/>` beside `<entry>` or `<media:content/>` beside `<title>`
-/// cannot win), and no non-ancestor node in the document holds child elements
-/// (so a single structured `<item>` or `<entry>` is never dropped for
-/// attribute-only tags).
-fn valid_attr_only_candidate(nodes: &[Node], candidate: usize) -> bool {
+/// Whether `candidate` is an attribute-only repeating element whose parent
+/// holds only attribute-only repeating candidates (no sibling metadata,
+/// titles, or single structured records beside it). That admits pure record
+/// containers such as `<items><item id="1"/><item id="2"/></items>`,
+/// `<config><users><user/>...</users><roles><role/>...</roles></config>`,
+/// `<config><user/>...<role/>...</config>`, and ECB rate tables
+/// (`<Cube time="..."><Cube currency="USD" rate="..."/>...</Cube>`), while
+/// rejecting `<link/>` beside `<entry>` in a one-entry feed and
+/// `<media:content/>` beside `<title>` inside a single `<item>`.
+fn is_standalone_attr_list(nodes: &[Node], candidate: usize) -> bool {
     let parent = nodes[candidate].parent;
-    if nodes[parent].order.len() != 1 {
-        return false;
-    }
-    let mut ancestors = Vec::new();
-    let mut p = parent;
-    while p != 0 {
-        ancestors.push(p);
-        p = nodes[p].parent;
-    }
-    !(1..nodes.len())
-        .any(|i| i != candidate && !ancestors.contains(&i) && nodes[i].has_child_element)
+    parent != 0
+        && !nodes[parent].order.is_empty()
+        && nodes[parent]
+            .order
+            .iter()
+            .all(|&c| is_candidate(nodes, c) && !nodes[c].has_child_element)
 }
 
-fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
+fn choose(nodes: &[Node], scan_truncated: bool) -> Option<XmlRecordChoice> {
     let root = *nodes[0].order.first()?;
     let root_path = node_path(nodes, root);
 
     // Prefer structured repeating elements (those with child elements) over
-    // attribute-only elements (such as Atom `<link rel=... href=.../>`), so
-    // metadata link tags never outvote `<entry>` records; fall back to
-    // attribute-only repeating elements only when the document holds no
-    // structured records outside them.
+    // short attribute-only metadata tags (such as Atom `<link rel=... href=.../>`),
+    // while still counting large attribute-only record lists (`>= ENVELOPE_MIN_RATIO`,
+    // such as OpenStreetMap `<node id lat lon/>` beside `<way>`) alongside
+    // structured lists so they are never dropped silently. When no structured
+    // list repeats, standalone attribute-only lists (whose parent holds only
+    // attribute-only lists, excluding `<link/>` beside a single `<entry>`)
+    // compete instead.
     let structured: Vec<usize> = (1..nodes.len())
         .filter(|&i| is_candidate(nodes, i) && nodes[i].has_child_element)
         .collect();
+    let large_attr_lists: Vec<usize> = (1..nodes.len())
+        .filter(|&i| {
+            is_candidate(nodes, i)
+                && !nodes[i].has_child_element
+                && nodes[i].count >= ENVELOPE_MIN_RATIO as u64
+        })
+        .collect();
     let mut candidates = if !structured.is_empty() {
-        structured
+        let mut combined = structured;
+        combined.extend(large_attr_lists);
+        combined
     } else {
         (1..nodes.len())
-            .filter(|&i| is_candidate(nodes, i) && valid_attr_only_candidate(nodes, i))
+            .filter(|&i| {
+                is_candidate(nodes, i)
+                    && !nodes[i].has_child_element
+                    && is_standalone_attr_list(nodes, i)
+            })
             .collect()
     };
     // Most repeated first; ties break by document order (lower node id).
@@ -369,6 +401,7 @@ fn choose(nodes: &[Node]) -> Option<XmlRecordChoice> {
             path: node_path(nodes, best),
             seen: nodes[best].count,
             omitted: omitted_siblings(nodes, best),
+            scan_truncated,
         });
     }
     Some(XmlRecordChoice::Root { path: root_path })
@@ -401,6 +434,7 @@ mod tests {
                 path: "/rss/channel/item".into(),
                 seen: 2,
                 omitted: vec!["/rss/channel/title".into(), "/rss/channel/language".into()],
+                scan_truncated: false,
             })
         );
     }
@@ -448,6 +482,7 @@ mod tests {
                 path: "/feed/entry".into(),
                 seen: 3,
                 omitted: vec!["/feed/title".into(), "/feed/link".into()],
+                scan_truncated: false,
             })
         );
 
@@ -460,6 +495,74 @@ mod tests {
                 path: "/items/item".into(),
                 seen: 2,
                 omitted: Vec::new(),
+                scan_truncated: false,
+            })
+        );
+    }
+
+    #[test]
+    fn attribute_only_multi_list_ecb_and_osm_shapes() {
+        // Two attribute-only lists under separate wrappers stay one row as Crowded.
+        let two_wrappers = br#"<config>
+  <users><user id="1"/><user id="2"/></users>
+  <roles><role id="1"/><role id="2"/></roles>
+</config>"#;
+        assert_eq!(
+            pick(two_wrappers),
+            Some(XmlRecordChoice::Crowded {
+                root: "/config".into(),
+                lists: vec!["/config/users/user".into(), "/config/roles/role".into()],
+            })
+        );
+
+        // Two attribute-only lists directly under one parent also report Crowded.
+        let same_parent =
+            br#"<config><user id="1"/><user id="2"/><role id="1"/><role id="2"/></config>"#;
+        assert_eq!(
+            pick(same_parent),
+            Some(XmlRecordChoice::Crowded {
+                root: "/config".into(),
+                lists: vec!["/config/user".into(), "/config/role".into()],
+            })
+        );
+
+        // ECB daily rates: small structured <Sender> header beside a standalone
+        // attribute-only rate table lands the rates and names the omitted header.
+        let ecb = br#"<Envelope>
+  <subject>Reference rates</subject>
+  <Sender><name>European Central Bank</name></Sender>
+  <Cube><Cube time="2026-12-01">
+    <Cube currency="USD" rate="1.05"/>
+    <Cube currency="AUD" rate="1.62"/>
+    <Cube currency="JPY" rate="158.4"/>
+  </Cube></Cube>
+</Envelope>"#;
+        assert_eq!(
+            pick(ecb),
+            Some(XmlRecordChoice::Repeating {
+                path: "/Envelope/Cube/Cube/Cube".into(),
+                seen: 3,
+                omitted: vec!["/Envelope/subject".into(), "/Envelope/Sender".into()],
+                scan_truncated: false,
+            })
+        );
+
+        // OpenStreetMap-like file with a large attribute-only <node/> list
+        // alongside structured <way> records stays Crowded at /osm rather than
+        // dropping all nodes silently.
+        let mut osm = String::from("<osm>");
+        for i in 0..25 {
+            osm.push_str(&format!("<node id=\"{i}\" lat=\"0\" lon=\"0\"/>"));
+        }
+        for i in 0..3 {
+            osm.push_str(&format!("<way id=\"{i}\"><nd ref=\"1\"/></way>"));
+        }
+        osm.push_str("</osm>");
+        assert_eq!(
+            pick(osm.as_bytes()),
+            Some(XmlRecordChoice::Crowded {
+                root: "/osm".into(),
+                lists: vec!["/osm/node".into(), "/osm/way".into()],
             })
         );
     }
@@ -527,6 +630,7 @@ mod tests {
                 path: "/feed/entry".into(),
                 seen: 2,
                 omitted: Vec::new(),
+                scan_truncated: false,
             })
         );
     }
@@ -570,6 +674,7 @@ mod tests {
                 path: "/rss/channel/item".into(),
                 seen: 2,
                 omitted: vec!["/rss/channel/description".into()],
+                scan_truncated: false,
             })
         );
     }
@@ -587,6 +692,7 @@ mod tests {
                 path: "/items/item".into(),
                 seen: 2,
                 omitted: Vec::new(),
+                scan_truncated: false,
             })
         );
     }
@@ -604,19 +710,34 @@ mod tests {
         assert!(
             matches!(
                 &choice,
-                Some(XmlRecordChoice::Repeating { path, seen, .. })
-                    if path == "/labels/label" && *seen >= 10
+                Some(XmlRecordChoice::Repeating {
+                    path,
+                    seen,
+                    scan_truncated: true,
+                    ..
+                }) if path == "/labels/label" && *seen >= 10
             ),
             "{choice:?}"
         );
 
-        // Soft cap below hard cap stops early once parsed bytes reach soft_bytes.
-        let early = pick_from_reader(xml.as_bytes(), 250, 5000);
+        // Soft cap below hard cap stops early once parsed bytes reach soft_bytes,
+        // marking scan_truncated so callers know trailing siblings (such as a
+        // `<summary>` after the records) were not scanned.
+        let mut with_tail = String::from("<export>");
+        for i in 0..40 {
+            with_tail.push_str(&format!("<item><name>Item {i}</name></item>"));
+        }
+        with_tail.push_str("<summary><total>40</total></summary></export>");
+        let early = pick_from_reader(with_tail.as_bytes(), 250, 5000);
         assert!(
             matches!(
                 &early,
-                Some(XmlRecordChoice::Repeating { path, seen, .. })
-                    if path == "/labels/label" && *seen >= 2 && *seen < 20
+                Some(XmlRecordChoice::Repeating {
+                    path,
+                    seen,
+                    omitted,
+                    scan_truncated: true,
+                }) if path == "/export/item" && *seen >= 2 && *seen < 20 && omitted.is_empty()
             ),
             "{early:?}"
         );
