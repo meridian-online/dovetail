@@ -37,6 +37,7 @@ pub mod typing;
 pub mod unpick;
 pub mod unpick_run;
 pub mod unpick_sql;
+mod xml_record;
 
 pub use detect::{Detector, SampledInput, ShapeHeuristicDetector};
 pub use nominations::{Nomination, Nominations};

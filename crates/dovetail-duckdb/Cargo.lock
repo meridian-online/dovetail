@@ -568,6 +568,7 @@ dependencies = [
  "jaq-json",
  "jaq-std",
  "parquet",
+ "quick-xml",
  "serde",
  "serde_json",
  "serde_yaml",

@@ -349,16 +349,21 @@ impl Context<'_> {
         {
             let reason = d.evidence.first().cloned().unwrap_or_default();
             match (d.action, d.simplify) {
-                (Action::KeepNested, _) => meta.kept_nested.push(KeptNestedColumn {
-                    column: d.column_path.clone(),
-                    kept_as: d
-                        .kept_as
-                        .map(|k| k.as_str())
-                        .unwrap_or_default()
-                        .to_string(),
-                    reason,
-                    extra: Map::new(),
-                }),
+                // Paths with `kept_as == None` were dropped when an enclosing
+                // `TextStruct` unwrapped to `#text` and do not exist in the
+                // rewritten dataset, so omit them from `kept_nested`.
+                (Action::KeepNested, _) if d.kept_as.is_some() => {
+                    meta.kept_nested.push(KeptNestedColumn {
+                        column: d.column_path.clone(),
+                        kept_as: d
+                            .kept_as
+                            .map(|k| k.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        reason,
+                        extra: Map::new(),
+                    })
+                }
                 (Action::SimplifyOrRepack, Some(kind)) => {
                     meta.simplified_columns.push(SimplifiedColumn {
                         column: d.column_path.clone(),

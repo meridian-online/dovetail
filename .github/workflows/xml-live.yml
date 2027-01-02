@@ -1,0 +1,29 @@
+name: xml-live
+
+on:
+  schedule:
+    # Weekly drift check against the live community `webbed` build for DuckDB 2.0.1.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  xml-live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: "1.94"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+
+      - name: XML landing tests against live community webbed
+        env:
+          DOVETAIL_LIVE_WEBBED: "1"
+        run: cargo test -p dovetail-core --no-default-features --test landing xml_

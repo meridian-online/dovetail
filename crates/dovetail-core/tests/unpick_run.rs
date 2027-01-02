@@ -18,7 +18,7 @@ use dovetail_core::packages::SourceTable;
 use dovetail_core::relate::{EdgeStatus, Unpicked};
 use dovetail_core::role_key::load_answer_key;
 use dovetail_core::roles::{run_path_with, run_session};
-use dovetail_core::unpick::{Action, ExtractKind, PARENT_ROW};
+use dovetail_core::unpick::{Action, ExtractKind, SimplifyKind, PARENT_ROW};
 use dovetail_core::unpick_run::{apply, UnpickOptions, UnpickRun, FAILED, HEADER_COLUMN};
 use dovetail_core::unpick_sql::RowNumbering;
 
@@ -1660,11 +1660,14 @@ fn a_keyless_parent_gives_its_children_parent_row() {
 fn a_table_whose_rewrite_fails_is_kept_and_the_rest_go_on() {
     // `events` has no key and already a column named parent_row, so its rows
     // cannot be numbered under that name: its rewrite fails. `orders` is
-    // unpicked as usual.
+    // unpicked as usual. A `TextStruct` on `events` (`title`) whose unwrap is
+    // cancelled by the table failure keeps its inline child `title.i` marked
+    // kept (not dropped).
     let mut s = Session::from_sql(
         &format!(
             "{}
              CREATE TABLE events AS SELECT i % 5 AS parent_row, 'kind ' || (i % 3) AS label,
+                 {{'#text': 'Title ' || i, 'i': ['ital1', 'ital2']}} AS title,
                  list_transform(range(1 + i % 3), lambda j:
                      {{'sku': 's' || (j % 2), 'qty': j % 2, 'note': 'n' || i}}) AS items
              FROM range(40) r(i);",
@@ -1683,6 +1686,21 @@ fn a_table_whose_rewrite_fails_is_kept_and_the_rest_go_on() {
         ),
         "{:?}",
         d.evidence
+    );
+    let title = decision(&run, "events", "title");
+    assert_eq!(title.action, Action::KeepNested);
+    assert_eq!(title.guard, Some(FAILED));
+    let title_i = decision(&run, "events", "title.i");
+    assert_eq!(title_i.action, Action::KeepNested);
+    assert_eq!(
+        title_i.kept_as,
+        Some(dovetail_core::nested_key::KeptAs::List),
+        "cancelled unwrap must leave child marked kept: {title_i:?}"
+    );
+    assert!(
+        title_i.evidence.iter().all(|e| !e.contains("dropped when")),
+        "{:?}",
+        title_i.evidence
     );
     assert!(!s.is_derived("events"));
     assert!(names(s.conn(), &src("events")).contains(&"items".to_string()));
@@ -2120,4 +2138,210 @@ fn a_keyed_parents_tables_number_nothing() {
     let (mut s, _) = orders_session(dir.path(), "");
     let run = apply(&mut s, &UnpickOptions::default()).unwrap();
     assert!(run.derived.iter().all(|d| d.numbering.is_none()));
+}
+
+/// Inline XML formatting tags (`<i>`, `<sub>`, `<math>`) beside `#text` never
+/// become extra tables, neither inside a `TextStruct` (which still unwraps to
+/// `#text`) nor in a second-round table extracted from a list of mixed-content
+/// elements such as PubMed's `AbstractText`.
+#[test]
+fn inline_formatting_beside_text_does_not_become_extra_tables() {
+    let sql = "
+        CREATE TABLE articles AS
+        SELECT
+            i AS pmid,
+            {
+                '#text': 'Study of CO2 and x' || i,
+                'i': [
+                    {'#text': 'ital1', 'b': 'bold1', 'sup': '1'},
+                    {'#text': 'ital2', 'b': 'bold2', 'sup': '2'}
+                ],
+                'sub': [
+                    {'#text': '2', 'i': 'x', 'b': 'y'},
+                    {'#text': '3', 'i': 'z', 'b': 'w'}
+                ]
+            } AS title,
+            [
+                {
+                    '#text': 'Background for ' || i,
+                    'label': 'BACKGROUND',
+                    'i': [
+                        {'#text': 'term1', 'b': 'b1', 'sup': 's1'},
+                        {'#text': 'term2', 'b': 'b2', 'sup': 's2'}
+                    ],
+                    'math': [
+                        {'mi': 'R', 'mn': '2', 'mo': '='},
+                        {'mi': 'x', 'mn': '1', 'mo': '+'}
+                    ]
+                },
+                {
+                    '#text': 'Results for ' || i,
+                    'label': 'RESULTS',
+                    'i': [
+                        {'#text': 'term3', 'b': 'b3', 'sup': 's3'},
+                        {'#text': 'term4', 'b': 'b4', 'sup': 's4'}
+                    ],
+                    'math': [
+                        {'mi': 'p', 'mn': '0.01', 'mo': '<'},
+                        {'mi': 'n', 'mn': '50', 'mo': '='}
+                    ]
+                }
+            ] AS abstracts
+        FROM range(1, 31) t(i);
+    ";
+    let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+
+    let col_type = |cols: &[(String, String)], name: &str| -> String {
+        cols.iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("no column {name} in {cols:?}"))
+            .1
+            .clone()
+    };
+
+    // `title` unwraps to `#text` (a VARCHAR in the rewritten table), and its
+    // inline children are marked dropped with the unwrap rather than kept.
+    let title = decision(&run, "articles", "title");
+    assert_eq!(title.action, Action::SimplifyOrRepack);
+    assert_eq!(title.simplify, Some(SimplifyKind::UnwrapText));
+    let article_cols = described(s.conn(), &src("articles"));
+    assert_eq!(col_type(&article_cols, "title"), "VARCHAR");
+    for tag in ["title.i", "title.sub"] {
+        let d = decision(&run, "articles", tag);
+        assert_eq!(d.action, Action::KeepNested, "{tag}: {d:?}");
+        assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
+        assert_eq!(d.kept_as, None, "{tag} was dropped on unwrap: {d:?}");
+        assert!(
+            d.evidence[0].contains("dropped when title unwraps to #text"),
+            "{tag}: {:?}",
+            d.evidence
+        );
+    }
+
+    // `abstracts` extracts as one real table, and its inline formatting tags
+    // (`i`, `math`) genuinely stay nested as columns in round 2 rather than
+    // spawning junk tables.
+    let abstracts = decision(&run, "articles", "abstracts");
+    assert_eq!(abstracts.action, Action::ExtractTable);
+    let extracted_names: Vec<&str> = run
+        .derived
+        .iter()
+        .filter(|d| d.extraction.is_some())
+        .map(|d| d.name.as_str())
+        .collect();
+    assert_eq!(extracted_names, ["articles_abstracts"]);
+    let abstract_cols = described(s.conn(), &src("articles_abstracts"));
+    for tag in ["i", "math"] {
+        let d = decision(&run, "articles_abstracts", tag);
+        assert_eq!(d.action, Action::KeepNested, "{tag}: {d:?}");
+        assert_eq!(d.guard, Some("inline_markup"), "{tag}: {d:?}");
+        assert_eq!(
+            d.kept_as,
+            Some(dovetail_core::nested_key::KeptAs::List),
+            "{tag}: {d:?}"
+        );
+        assert!(
+            col_type(&abstract_cols, tag).ends_with("[]"),
+            "{tag} should exist as a nested list column: {abstract_cols:?}"
+        );
+    }
+
+    // Ossie model projection omits paths dropped on unwrap from `kept_nested`
+    // while keeping top-level nested columns that exist in `articles_abstracts`.
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = file_db(dir.path(), "pubmed.duckdb", sql);
+    let (model, _) = dovetail_core::ossie::run_model(&dovetail_core::ossie::ModelRequest {
+        db: db_path,
+        packages: None,
+        pass: dovetail_core::ossie::Verified::Sample,
+        base: None,
+        verify: None,
+        name: "pubmed".into(),
+        typing: TypingRequest::Floor,
+        unpick: true,
+    })
+    .unwrap();
+    let ds = |name: &str| {
+        model
+            .datasets
+            .iter()
+            .find(|d| d.name == name)
+            .unwrap_or_else(|| panic!("no dataset {name}"))
+    };
+    let articles_ds = ds("articles");
+    assert!(
+        articles_ds.meta.kept_nested.is_empty(),
+        "dropped unwrap_text children must not appear in kept_nested: {:?}",
+        articles_ds.meta.kept_nested
+    );
+    assert!(
+        articles_ds
+            .meta
+            .simplified_columns
+            .iter()
+            .any(|c| c.column == "title" && c.action == "unwrap_text"),
+        "{:?}",
+        articles_ds.meta.simplified_columns
+    );
+    let kept_abstract_cols: Vec<&str> = ds("articles_abstracts")
+        .meta
+        .kept_nested
+        .iter()
+        .map(|k| k.column.as_str())
+        .collect();
+    assert_eq!(kept_abstract_cols, ["i", "math"]);
+}
+
+/// A single-row XML document holding a `TextStruct` whose inline formatting
+/// list has 20 or more entries (`>= ENVELOPE_MIN_RATIO`) must not be unwrapped
+/// as an envelope: `body` still unwraps to `#text` and `body.i` is dropped with
+/// the unwrap rather than extracted.
+#[test]
+fn inline_formatting_on_a_single_row_is_not_unwrapped_as_an_envelope() {
+    let sql = "
+        CREATE TABLE doc AS
+        SELECT
+            'doc-1' AS id,
+            {
+                '#text': 'A long document with many italicised terms',
+                'i': list_transform(
+                    range(1, 26),
+                    lambda j: {'#text': 'term-' || j, 'b': 'b-' || j, 'sup': 's-' || j}
+                )
+            } AS body;
+    ";
+    let mut s = Session::from_sql(sql, TypingRequest::Floor).unwrap();
+    let run = apply(&mut s, &UnpickOptions::default()).unwrap();
+
+    // Still one row (never unwrapped as an envelope over `body.i`).
+    assert_eq!(
+        count(s.conn(), &format!("SELECT count(*) FROM {}", src("doc"))),
+        1
+    );
+    let doc_cols = described(s.conn(), &src("doc"));
+    assert_eq!(
+        doc_cols
+            .iter()
+            .find(|(n, _)| n == "body")
+            .map(|(_, t)| t.as_str()),
+        Some("VARCHAR")
+    );
+    let body = decision(&run, "doc", "body");
+    assert_eq!(body.action, Action::SimplifyOrRepack);
+    assert_eq!(body.simplify, Some(SimplifyKind::UnwrapText));
+    let inline = decision(&run, "doc", "body.i");
+    assert_eq!(inline.action, Action::KeepNested, "{inline:?}");
+    assert_eq!(inline.guard, Some("inline_markup"), "{inline:?}");
+    assert_eq!(inline.kept_as, None, "{inline:?}");
+    assert!(
+        inline.evidence[0].contains("dropped when body unwraps to #text"),
+        "{:?}",
+        inline.evidence
+    );
+    assert!(
+        run.derived.iter().all(|d| d.extraction.is_none()),
+        "{:?}",
+        run.derived
+    );
 }

@@ -1142,7 +1142,7 @@ fn render_decisions(run: &UnpickRun) -> String {
             },
             Action::KeepNested => match d.kept_as {
                 Some(k) => format!("keep ({})", k.as_str()),
-                None => "keep".to_string(),
+                None => "dropped".to_string(),
             },
         };
         let why = d

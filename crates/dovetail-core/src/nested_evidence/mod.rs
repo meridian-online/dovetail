@@ -241,6 +241,10 @@ pub struct NestedColumnEvidence {
     pub fields: Vec<(String, String)>,
     pub all_fields_same_type: bool,
     pub field_names_look_like_values: bool,
+    /// True when the path sits beside a scalar `#text` sibling (inside a
+    /// `TextStruct`, or in a table with a top-level scalar `#text` column),
+    /// as inline XML formatting tags (`<i>`, `<sub>`, `<sup>`, `<math>`) do.
+    pub beside_text: bool,
     /// Best first; for scalar lists, `JSON` lists and map keys. Measured on a
     /// sample of at most [`ELEMENT_SAMPLE`] elements when the path holds more.
     pub key_overlaps: Vec<KeyOverlap>,
@@ -454,6 +458,43 @@ fn member_sql(path: &[String]) -> String {
 
 fn from_sql(table: &str) -> String {
     format!("{SESSION_PREFIX}{} AS t", quote(table))
+}
+
+/// Whether `path` sits beside a scalar `#text` sibling: either the table
+/// holds a top-level scalar `#text` column (such as a table unpicked from a
+/// list of mixed-content XML elements), or a strict ancestor struct along
+/// `path` holds a scalar `#text` field (such as inline tags inside an XML
+/// `ArticleTitle`).
+fn is_beside_text(columns: &[(&ListedColumn, NestedType)], path: &[String]) -> bool {
+    if columns
+        .iter()
+        .any(|(c, ty)| c.column == "#text" && !ty.is_nested())
+    {
+        return true;
+    }
+    if path.len() < 2 {
+        return false;
+    }
+    let Some((_, ty)) = columns.iter().find(|(c, _)| c.column == path[0]) else {
+        return false;
+    };
+    let mut ty = ty;
+    for segment in &path[1..] {
+        let NestedType::Struct(fields) = ty else {
+            return false;
+        };
+        if fields
+            .iter()
+            .any(|(name, field_ty)| name == "#text" && !field_ty.is_nested())
+        {
+            return true;
+        }
+        let Some((_, next)) = fields.iter().find(|(name, _)| name == segment) else {
+            return false;
+        };
+        ty = next;
+    }
+    false
 }
 
 fn text_literal(text: &str) -> String {
@@ -799,6 +840,7 @@ impl Measurer<'_> {
             fields,
             all_fields_same_type: same_type,
             field_names_look_like_values: looks_like_values,
+            beside_text: is_beside_text(columns, &p.path),
             key_overlaps: Vec::new(),
             inner_ids: Vec::new(),
             parallel_group: Vec::new(),

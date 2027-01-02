@@ -4,8 +4,8 @@
 use serde::{Deserialize, Serialize};
 
 /// The on-disk format of an input. The SQL-native set for the survey MVP, plus
-/// GeoJSON, which landing reads through DuckDB, and XML, which survey holds;
-/// jaq / calcard / calamine formats are out of scope here.
+/// GeoJSON and XML, which landing reads through DuckDB; jaq / calcard /
+/// calamine formats are out of scope here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Format {

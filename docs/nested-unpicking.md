@@ -1,8 +1,8 @@
 # Nested unpicking
 
-Real files are often nested: an API response wraps its rows in an envelope, a catalogue stores dependencies as lists of names, or an event stream changes payload shape by event kind. Dovetail handles nested data in two stages, using DuckDB SQL throughout and no custom JSON or XML parser:
+Real files are often nested: an API response wraps its rows in an envelope, a catalogue stores dependencies as lists of names, or an event stream changes payload shape by event kind. Dovetail handles nested data in two stages, using DuckDB SQL for reading and reshaping:
 
-1. **Landing (`dovetail survey`):** probes a wrapped or nested file and emits DuckDB SQL to load it as rows.
+1. **Landing (`dovetail survey`):** probes a wrapped or nested file and emits DuckDB SQL to load it as rows. For XML, Dovetail scans only the tag structure (bounded in bytes, via `quick-xml`) to choose the row element passed to DuckDB's community `webbed` extension, and never parses XML values itself.
 2. **Unpicking (`dovetail relate`, `dovetail model`, and the DuckDB extension):** scores every nested column to decide whether it hides its own table, should be neatened in place, or belongs nested, then runs role scoring, foreign-key discovery, folds, and combinations over the result ([table-roles.md](table-roles.md)).
 
 The boundary with FineType is value-shaped versus relational. FineType classifies what a value is (including text leaves inside a struct, list, or map) without reshaping tables; Dovetail decides where the rows live and which nested columns are tables of their own.
@@ -58,11 +58,12 @@ rm -f nested-orders.duckdb
 
 ## Stage 1: landing
 
-`dovetail survey` passes `.json`, `.jsonl`, `.ndjson`, `.geojson`, `.parquet`, and `.xml` files to `landing::land` before running its flat detector. The probe opens an in-memory DuckDB on one thread, reads at most `PROBE_ROWS` (`10,000`) rows (except for step 5's validation scan), and never installs or autoloads extensions (`json` and `parquet` are compiled into the bundled DuckDB).
+`dovetail survey` passes `.json`, `.jsonl`, `.ndjson`, `.geojson`, `.parquet`, and `.xml` files to `landing::land` before running its flat detector. For non-XML files, the probe opens an in-memory DuckDB on one thread, reads at most `PROBE_ROWS` (`10,000`) rows (except for step 5's validation scan), and never installs or autoloads extensions (`json` and `parquet` are compiled into the bundled DuckDB). For XML, Dovetail explicitly installs and loads DuckDB's community `webbed` extension on first use (the sole exception to installing nothing), while keeping `autoinstall_known_extensions` and `autoload_known_extensions` off.
 
 Landing evaluates five rules in order:
 
-1. **Reader.** `read_parquet` for Parquet, `read_json` with `format = 'newline_delimited'` for NDJSON, and `read_json` for JSON. A GeoJSON `FeatureCollection` uses `geojson = true` under either `.geojson` or `.json`, so both land identical rows (one per feature, with DuckDB core `GEOMETRY`).
+1. **Reader.** `read_parquet` for Parquet, `read_json` with `format = 'newline_delimited'` for NDJSON, `read_json` for JSON, and `read_xml` (through `webbed`) for XML. A GeoJSON `FeatureCollection` uses `geojson = true` under either `.geojson` or `.json`, so both land identical rows (one per feature, with DuckDB core `GEOMETRY`).
+   - **XML record selection and `webbed` provenance.** `xml_record::pick_record_element` scans the tag tree (soft cap `XML_SCAN_SOFT_BYTES`, 8 MiB; hard cap `XML_SCAN_HARD_BYTES`, 32 MiB) using local element names and picks the repeating non-mixed element with fields whose ancestors each occur once and hold no mixed content. It prefers structured elements with child elements over short attribute-only tags (such as Atom `<link/>`), while counting large attribute-only lists (`>= ENVELOPE_MIN_RATIO`, 20, such as OpenStreetMap `<node/>` beside `<way>`) alongside structured lists; when no structured list repeats, standalone attribute-only lists whose parent holds only attribute-only lists compete instead (when only one exists and it would leave sibling elements outside its path, it requires at least `ENVELOPE_MIN_RATIO` entries so ECB daily rate tables land while short wrapped `<links>` or `<media:group>` beside a single `<entry>` or `<title>` stay at the root). Likewise, a lone short structured candidate (`< ENVELOPE_MIN_RATIO`) nested beneath two or more ancestor levels carrying sibling elements stays at the root rather than dropping the single record. The document stays one row at the root element when no eligible list repeats or when two or more lists repeat in the winning tier (such as Maven `pom.xml` or two attribute-only lists). When a chosen repeating element leaves non-`xmlns` ancestor attributes (such as `/Envelope/Cube/Cube/@time`) or sibling elements (such as RSS channel metadata) outside its path, the report and `.sql` header name them (`leaves out: ...`); scans hitting the byte cap note that only the scanned prefix was inspected. `webbed` is downloaded on first use without asking, recorded by version and SHA-256 in the report, `.sql` header, and state file (`$DOVETAIL_WEBBED_STATE` or `$XDG_STATE_HOME/dovetail/webbed.json`), and warns in the report and on stderr when the version or binary hash changes or differs from `WEBBED_TESTED_VERSION` (the `.sql` header carries only stable provenance: version, SHA-256, and any mismatch against `WEBBED_TESTED_VERSION`, so re-surveying emits identical SQL). The probe runs with `sample_size := 10000, all_varchar := true`; the emitted load runs `INSTALL webbed FROM community; LOAD webbed;` and `read_xml(<file>, record_element := <chosen>, inference_mode := 'sax', all_varchar := true)` so every record is scanned as text and no late field is lost.
 2. **Envelope.** A `.json` file that is a single document whose first byte is `{`, holding a list of objects, lands one row per element with the document's remaining fields folded into a `header` struct. One-element arrays, NDJSON, and GeoJSON are never envelopes. If the document holds a second list of objects with at least `ENVELOPE_MIN_RATIO` (`20`) elements, unwrapping would duplicate that second list onto every row, so landing leaves it as one row and notes which lists stopped it (`not unwrapped: ...`) for unpicking to handle as lists. Shorter secondary lists (such as pagination links) ride in `header`.
 3. **Explosion re-probe.** If a struct has `EXPLOSION_MIN_FIELDS` (`20`) or more fields, the probe re-reads with `map_inference_threshold = 1` and keeps that load when it shrinks those columns' type text by at least `COLLAPSE_MIN_RATIO` (`4.0`). Because the setting applies to the whole file, the report names every column whose inferred type changed, including small structs of uniform values that became maps.
 4. **Discriminated union.** A struct column where at least `UNION_MIN_SPARSE_SHARE` (`0.8`) of fields are NULL on more than `SPARSE_NULL_SHARE` (`0.8`) of rows, and whose populated fields are predicted by a low-cardinality text column (`UNION_MIN_EXPLAINED` `0.9` of populated values in each field's primary kind; at most `UNION_MAX_KINDS` `64` kinds and fewer than half the probed rows), is read as `JSON` and cast to `VARIANT` so each row retains only its own keys. Multiple mostly NULL struct columns predicted by that discriminator are tagged with it and landed as inferred.
@@ -70,12 +71,18 @@ Landing evaluates five rules in order:
 
 Flat files return `None` from `land` and proceed to the flat detector unchanged. Landed files emit DuckDB SQL plus a Frictionless descriptor built from the probe's columns (`object` for struct, map, JSON, or variant; `array` for list; semantic types on scalar columns sampled over `TYPING_SAMPLE_VALUES`, `50` values each).
 
-The emitted `.sql` header records Dovetail's version, DuckDB's version and source ID, the source path, each landing step, and four operational notes (which the report also prints one per line):
+### Emitted `.sql` header notes and XML fallback
 
-- **Full-file inference on load.** Landing decides on the probe, but the emitted SQL sets `sample_size = -1` so keys first seen after `PROBE_ROWS` still land. The landed table may therefore contain columns or fields absent from the probe's descriptor, or wider types.
-- **Two-pass reads for `VARIANT` and records-by-key.** The SQL reads the file once inferring all columns and once reading union columns as `JSON` and records-by-key columns as `MAP(VARCHAR, JSON)`, joining rows by position with `preserve_insertion_order = true`.
-- **Probe recovery on bad rows.** If the probe hits malformed or inconsistent rows in the first `10,000`, it re-probes skipping them and logs a note; the emitted load itself never skips rows.
-- **XML is held.** `land` declines `.xml` files without invoking DuckDB, and `survey` routes them to suggest-and-confirm with `XML_HELD`. See [What is held](#what-is-held).
+The emitted `.sql` header records Dovetail's version, DuckDB's version and source ID, the source path, each landing step, and whichever operational notes from `landing::notes()` apply to that load (printed one per line in the report as well):
+
+- **Parquet loads** carry no operational notes.
+- **XML loads** carry one note stating that the descriptor lists columns found in the first `10,000` rows (or the whole file when smaller), while the emitted load scans every record as text (`inference_mode := 'sax', all_varchar := true`) so late fields are not lost.
+- **JSON loads** always carry the full-file inference note (`sample_size = -1`, so the landed table may hold columns or fields absent from the `10,000`-row descriptor or wider types), plus whichever of these apply:
+  - A two-pass `VARIANT` note when union columns are read as `JSON` in a second pass and joined by position (`preserve_insertion_order = true`).
+  - A two-pass records-by-key note when `MAP(VARCHAR, JSON)` columns are read in a second pass and joined by position (`preserve_insertion_order = true`).
+  - A probe row-skipping note when DuckDB met rows that did not fit the shape of the first `10,000` rows or could not be parsed and the probe skipped them (the emitted load skips no rows, infers over the whole file, and stops only on an unparseable row).
+
+Separately, if an `.xml` file is malformed or the current platform has no `webbed` build (such as Intel Macs) or cannot install `webbed`, `land` returns `LandingError::Held` without emitting SQL and `survey` routes the file to suggest-and-confirm with the reason.
 
 ## Stage 2: unpicking
 
@@ -84,7 +91,7 @@ The emitted `.sql` header records Dovetail's version, DuckDB's version and sourc
 Unpicking rewrites the session's `src` catalogue. The source DuckDB file is attached read-only, `src` becomes an in-memory catalogue containing a view per table, and `unpick_run::apply` runs up to `UNPICK_ROUNDS` (`2`) rounds:
 
 1. **Measure.** Every nested path of every table (and in round 2, of tables created in round 1) is measured through structs down to `NESTED_MAX_DEPTH` (`4`) levels into `NestedColumnEvidence` rows: shape, populated row count, list lengths (min, median, p95, max, fixed length), map commonest-key share (over every row, never a sample), value kinds inside `JSON`/`VARIANT`, sibling-list alignment counts, element/key types, struct fields, value-like field names, key overlaps against candidate keys of all tables, inner IDs in lists of records, parallel/sibling lists, key-value structure, and discriminators. Only these summary rows leave DuckDB and are written to `memory.nested_evidence` once the rewrite commits.
-2. **Detect envelopes (round 1 only).** A base table with `ENVELOPE_MAX_ROWS` (`1`) row and one outermost path holding at least `ENVELOPE_MIN_RATIO` (`20`) times as many record elements as rows (a list of structs or maps, or a map or value-named struct whose values are structs or lists of structs) is replaced under its own name by those elements as rows, with its other columns folded into `HEADER_COLUMN` (`header`). A long list of scalars on one row (such as model weights) is not an envelope. A map of lists unpacks both levels; keys with empty or NULL lists produce no rows and are named in the decision (`"2 keys of formulae hold an empty or NULL list, so no row here: f3, f7"`). If an envelope's SQL fails to bind, the table is scored normally. Element fields colliding with the envelope path's root segment or `header` take `_2` suffixes (`results_2`, `header_2`), while fields like `meta` stay distinct from `header.meta`.
+2. **Detect envelopes (round 1 only).** A base table with `ENVELOPE_MAX_ROWS` (`1`) row and one outermost path holding at least `ENVELOPE_MIN_RATIO` (`20`) times as many record elements as rows (a list of structs or maps, or a map or value-named struct whose values are structs or lists of structs; never a path sitting beside a scalar `#text` sibling, the `inline_markup` case) is replaced under its own name by those elements as rows, with its other columns folded into `HEADER_COLUMN` (`header`). A long list of scalars on one row (such as model weights) is not an envelope. A map of lists unpacks both levels; keys with empty or NULL lists produce no rows and are named in the decision (`"2 keys of formulae hold an empty or NULL list, so no row here: f3, f7"`). If an envelope's SQL fails to bind, the table is scored normally. Element fields colliding with the envelope path's root segment or `header` take `_2` suffixes (`results_2`, `header_2`), while fields like `meta` stay distinct from `header.meta`.
 3. **Propose.** `unpick::propose` scores every path purely from the evidence rows, table keys, and any explorer rejections.
 4. **Rewrite.** `src` is rewritten in one transaction: base relations move to `src.unpick_base`, rewritten tables become views of their original names over their bases, and proposed tables appear as views beside them. Sampled sessions also create views over the full tables in `src.unpick_full`.
 
@@ -140,6 +147,7 @@ A guard marks a shape that must not become a table. It adds `KEEP_GUARD` (`2.0`)
 | `bounded` | Struct with more than `NESTED_MAX_FIELDS` (`1,000`) fields, or parent with more than `PARALLEL_MAX_SIBLINGS` (`32`) sibling lists | | Kept |
 | `discriminated_union` | `VARIANT` or `UNION`, or a discriminator-explained struct with no list beneath it | Event `payload` | Kept |
 | `text_struct` | Struct containing a `#text` field | `PMID`, `ArticleTitle` | `unwrap_text` |
+| `inline_markup` | Nested column sitting beside a scalar `#text` sibling (inside a `TextStruct`, or in a table with a top-level scalar `#text` column) | `ArticleTitle.sub`, `AbstractText.i`, `AbstractText.math` | Kept when top-level; dropped when its `TextStruct` parent unwraps to `#text` |
 | `attribute_struct` | Struct whose field names are not data values | `versions`, `urls` | Kept; single-field structs take `unwrap_struct` |
 | `inverted_index` | Map to integer lists with at least `INVERTED_INDEX_MIN_KEYS` (`100`) distinct keys | `abstract_inverted_index` | Kept |
 | `option_bag` | Small map whose keys point at no table (at most `OPTION_BAG_MAX_KEYS` `100` distinct keys, median at most `OPTION_BAG_MAX_ENTRIES` `4` entries per row, commonest key on at least `OPTION_BAG_MIN_KEY_SHARE` `0.5` of rows) with heterogeneous `JSON`/`VARIANT` values or text values | `url_specs`, `environment_variables` | Kept |
@@ -165,7 +173,7 @@ A key-value list repacks to a struct when it has at most `REPACK_STRUCT_MAX_KEYS
 
 Before any repack is emitted, the rewrite scans every row of the session for two disqualifiers that would lose data: repeated keys within a single row, or any populated field beyond key and value (`KeyValue::populated_extras`, such as `type` or `lang`). Either disqualifier keeps the list nested with an evidence sentence naming the field and row count.
 
-Plain `JSON` columns and lists of lists stay nested with an evidence sentence and no guard. Paths inside an extracted path travel with that table; structs holding an extracted path are not neatened; paths inside a neatened path are not neatened twice.
+Plain `JSON` columns and lists of lists stay nested with an evidence sentence and no guard. Paths inside an extracted path travel with that table; structs holding an extracted path are not neatened; paths inside a neatened path are not neatened twice; and a path inside a `TextStruct` that unwraps to `#text` is marked dropped with the unwrap and omitted from `kept_nested` rather than reported as kept in the rewritten table.
 
 ### Grouping, naming, and keys
 
@@ -180,7 +188,16 @@ Paths are scored individually, then grouped in two passes (zipping before combin
 
 Proposed tables take `<parent>_<last_path_segment>`; combined tables take `<parent>_<singular_struct_or_shared_suffix>`. Collisions with existing tables or earlier proposals take `_2`, `_3`, and so on, so proposals never hide or replace existing tables.
 
-Singularisation leaves trailing words of two letters or fewer (`os`, `us`), endings in `-is`, `-ss`, or `-ous` (`analysis`, `address`, `various`), and the 28 entries of `SINGULAR_WORDS` (`aws` to `yes`) untouched, stripping `-es` from plurals of `SINGULAR_WORDS` (`statuses` -> `status`, `buses` -> `bus`) and stripping trailing `-s` elsewhere (`ids` -> `id`, `photos` -> `photo`). Join matching and parent-key ranking compare original, singularised, and `-s`-stripped forms, so imperfect singulars never lose a join.
+Singularisation (`singular()` in `crates/dovetail-core/src/unpick/names.rs`) applies in this order:
+
+1. Plurals of the 28 general singulars in `SINGULAR_WORDS` (`aws` to `yes`) lose `-es` (`statuses` -> `status`, `buses` -> `bus`).
+2. Trailing words of two letters or fewer (`os`, `us`), endings in `-is`, `-ss`, or `-ous` (`analysis`, `address`, `various`), and entries in `SINGULAR_WORDS` stay unchanged.
+3. Words longer than three letters ending in `-ies` change to `-y` (`dependencies` -> `dependency`, `categories` -> `category`, and `movies` -> `movy`).
+4. Words ending in `-ae` change to `-a` (`formulae` -> `formula`).
+5. Words ending in `-sses`, `-xes`, `-zes`, `-ches`, or `-shes` drop `-es` (`addresses` -> `address`, `boxes` -> `box`, `matches` -> `match`).
+6. Remaining words ending in `-s` (other than `-ss`) strip their final `-s` (`files` -> `file`, `ids` -> `id`, `photos` -> `photo`, `related_skus` -> `related_sku`).
+
+Join matching and parent-key ranking compare original, singularised, and `-s`-stripped forms, so imperfect singulars never lose a join.
 
 #### Keys and pointers
 
@@ -215,9 +232,10 @@ These five engine behaviours were measured on bundled DuckDB 2.0.1; the first th
 - **Only the views block of `relate`'s SQL runs directly in DuckDB.** Constraint DDL (`ALTER TABLE ... ADD CONSTRAINT ... FOREIGN KEY`) is reference SQL that DuckDB does not accept, and rewritten tables appear as comments.
 - **Nested leaves under `--packages` are floor-typed.** Data packages carry no nested leaf labels and `--packages` sessions do not load FineType's extension.
 - **Neatenings inside proposed tables are not re-checked on the full pass** (noted in dataset `warnings`).
-- **Landed tables may hold more columns or fields than the survey descriptor**, because the load sets `sample_size = -1` while the descriptor reflects the `10,000`-row probe.
+- **Landed tables may hold more columns or fields than the survey descriptor**, because JSON loads set `sample_size = -1` and XML loads run `inference_mode := 'sax'` while the descriptor reflects the `10,000`-row probe.
 - **`VARIANT` and records-by-key loads read the input file twice** and join rows by position.
 - **Single-document envelopes larger than DuckDB's `maximum_object_size`** fall back to the flat detector.
+- **XML requires DuckDB's community `webbed` extension**, which is downloaded on first use and unavailable on some platforms (such as Intel Macs), where XML files route to suggest-and-confirm.
 - **Dotted struct field names are unsupported.** Column paths join segments with `.`, so a field name containing `.` fails loudly rather than reading the wrong field.
 - **Model `source` queries run as one `SELECT` with external access disabled**, preventing explorer datasets from reading files directly.
 - **Failed unpicking falls back safely.** Per-table rewrite errors keep that table nested with guard `failed`; transaction errors roll back the round and record `UnpickRun::failed`; top-level errors fall back to the tables as landed with a warning (and `dovetail_unpick` emits one `action = 'failed'` status row per warning so failures are never confused with flat databases).
@@ -228,7 +246,8 @@ These five engine behaviours were measured on bundled DuckDB 2.0.1; the first th
 
 | Module (`crates/dovetail-core/src/`) | Responsibility |
 |---|---|
-| `landing.rs` | Stage 1 bounded probe and load SQL emitted by `survey` |
+| `landing.rs` | Stage 1 bounded probe, `webbed` XML loading, and load SQL emitted by `survey` |
+| `xml_record.rs` | Bounded streaming scan of an XML file's tag tree to pick `record_element` |
 | `nested_type.rs` | DuckDB type-string parser and nested path enumeration |
 | `nested_profile.rs` | Reads FineType's nested profile tree (`finetype_detail`) |
 | `nested_evidence/` | Measures nested paths in DuckDB and writes `memory.nested_evidence` |
@@ -253,6 +272,8 @@ These five engine behaviours were measured on bundled DuckDB 2.0.1; the first th
 | `UNION_MAX_KINDS` | 64 | `landing.rs` |
 | `KEYED_MIN_SHARED` | 0.8 | `landing.rs` |
 | `TYPING_SAMPLE_VALUES` | 50 | `landing.rs` |
+| `WEBBED_TESTED_VERSION` | `v2.19.0` | `landing.rs` |
+| `XML_SCAN_SOFT_BYTES` / `XML_SCAN_HARD_BYTES` | 8 MiB / 32 MiB | `xml_record.rs` |
 | `MAX_TYPE_DEPTH` | 64 (deeper types read as plain values) | `nested_type.rs` |
 | `NESTED_MAX_DEPTH` | 4 | `nested_evidence/mod.rs` |
 | `NESTED_MAX_FIELDS` | 1,000 | `nested_evidence/mod.rs` |
@@ -298,14 +319,15 @@ Weights are starting values unit-tested on hand-built evidence rows in `unpick/m
 
 - **Two stages inside Dovetail, with scored proposals.** Landing lives in `survey`, unpicking lives in `relate` and `model`, and every decision is a scored, reversible proposal. A standalone flattening preprocessor was ruled out because kept columns would stay opaque to typing, splits could not be undone in the model, and key-overlap measurement would be duplicated. Casting every leaf to text was ruled out to preserve DuckDB's native nested types.
 - **Records-by-key structs land as `MAP(VARCHAR, JSON)`.** DuckDB infers `MAP` only when inner record types align closely; adding one platform turned Homebrew's `variations` into a 16-field struct that `map_inference_threshold = 1` shrank by only 12%. Leaving it to unpicking would bake platform names into columns and drop fields unseen during probing.
-- **Over-splitting is worse than under-splitting.** Keeping starts ahead (`KEEP_PRIOR = 0.35`), wins ties and marginal leads, and guards non-table shapes. A missed extraction costs one decision; a spurious table distorts the model.
-- **All reading and reshaping uses DuckDB SQL.** No Rust JSON or XML parser is maintained, keeping discovery and emitted SQL on one engine.
+- **Over-splitting is worse than under-splitting.** Keeping starts ahead (`KEEP_PRIOR = 0.35`), wins ties and marginal leads, and guards non-table shapes (`singleton_list`, `numeric_tuple`, `text_struct`, `inline_markup`, `inverted_index`, `code_bag`, `small_pair`, `attribute_struct`). A missed extraction costs one decision; a spurious table distorts the model.
+- **All reading and reshaping uses DuckDB SQL.** Data reading and reshaping run in DuckDB so discovery and emitted SQL share one engine. XML reads through DuckDB's community `webbed` extension (`read_xml`, every value as text, full SAX pass); Dovetail scans only the tag tree in Rust (`quick-xml`) to choose `record_element` because `webbed` cannot inventory element paths without loading a DOM and guesses poorly on RSS envelopes and multi-list configuration files.
+- **XML downloads `webbed` on first use and warns on drift.** Comparing `webbed` against an in-Dovetail XML-to-NDJSON converter on five real datasets (PubMed, Discogs labels, RSS, sitemap, and Maven `pom.xml`) showed nearly identical tables; the converter's speed lead did not justify owning an XML reader, character encodings, and declared entities, or breaking DuckDB-only re-execution. `webbed` is therefore the sole extension `survey` downloads on first use (recording version and SHA-256 and warning on drift). Because `webbed` exposes inline markup tags (`<i>`, `<sub>`, `<sup>`, `<math>`) beside `#text` (which already holds the full text), Stage 2 guards nested columns beside a scalar `#text` sibling with `inline_markup`. Platforms without a `webbed` build (such as Intel Macs) leave XML unread.
 - **Out of scope here:** hoisting repeated embedded stubs (`actor`, `repo`) into deduplicated entity tables (requires an explorer-chosen history rule), spreading open-ended `{key, value}` lists into parent columns (silently widens tables on new keys), typing inside `VARIANT` (blocked by DuckDB's C API), and UI rendering in Brightfield.
 
 ### Landing
 
-- **Bounded probe with zero extension installs.** At most `10,000` rows, one thread, in-memory, bundled `json` and `parquet`. Only the records-by-key check reads past `10,000` rows because failing at load time on a late non-object value costs more than a slower survey. Discovery sessions in `relate` and `model` disable `autoinstall_known_extensions` and `autoload_known_extensions` (unlike `enrich`; see [lake-enrichment.md](lake-enrichment.md)).
-- **Emitted loads infer over every row (`sample_size = -1`)** so late-appearing keys never drop silently.
+- **The non-XML probe is bounded and installs nothing.** At most `10,000` rows, one thread, in-memory, bundled `json` and `parquet`. Only the records-by-key check reads past `10,000` rows because failing at load time on a late non-object value costs more than a slower survey. XML is the sole installation exception (`webbed` downloaded on first use with `autoinstall_known_extensions` and `autoload_known_extensions` kept off). Discovery sessions in `relate` and `model` also disable both settings (unlike `enrich`; see [lake-enrichment.md](lake-enrichment.md)).
+- **Emitted loads infer over every row (`sample_size = -1` for JSON; SAX full pass for XML)** so late-appearing keys never drop silently.
 - **Envelopes are single-object `.json` files starting with `{`** with at most one long list of records (`ENVELOPE_MIN_RATIO`), folding remaining fields into `header`.
 - **Two-pass `VARIANT` reads join by position.** Measured on DuckDB 2.0.1 across thread counts, compressed inputs, and up to 5 million rows with zero misalignment; the emitted SQL still sets `preserve_insertion_order = true` defensively.
 
@@ -315,7 +337,7 @@ Weights are starting values unit-tested on hand-built evidence rows in `unpick/m
 - **Sampling long lists (`ELEMENT_SAMPLE`) estimates rather than triggers `bounded`.** Only wide structs (`> 1,000` fields) or excessive sibling lists (`> 32`) set `bounded`.
 - **Sibling lists group only on shared targets**, and parallel lists align only on rows populating both (never on 1 row, and requiring 100% co-fill below 5 co-filled rows plus either chance exclusion or an extracting anchor).
 - **Small heterogeneous option bags stay maps**, with text-valued bags kept as the safer default for explorer override.
-- **Plurals strip trailing `s` by default**, with short-word, `-is`/`-ss`/`-ous`, and `SINGULAR_WORDS` protections (`taxis` and `apis` keep `s`, `movies` -> `movy`, while join matching compares stripped forms too).
+- **Plurals follow explicit ending rules with true-singular protection.** `-ies` -> `-y`, `-ae` -> `-a`, `-sses`/`-xes`/`-zes`/`-ches`/`-shes` drop `-es`, and other trailing `-s` words strip `-s`, while short words, `-is`/`-ss`/`-ous` endings, and `SINGULAR_WORDS` stay protected (`taxis` and `apis` keep `-s`, `movies` -> `movy`, while join matching compares stripped forms too).
 - **Integer pointers require a shared non-generic word** with the target table or key column so dense integers like `qty` never match sequential IDs by chance.
 - **Child pointers take `<singular_parent>_<key>`** to avoid colliding with inner `id` fields; parent keys rank by name (`id`, `<table>_id`, `*id`/`*key`) before schema order.
 - **Zipped and combined tables preserve every member's targets**, and `list_of_keys` reads `SELECT DISTINCT` so parent pointer + item remains a key.
@@ -332,7 +354,6 @@ Weights are starting values unit-tested on hand-built evidence rows in `unpick/m
 
 ## What is held
 
-- **XML landing.** `dovetail survey` refuses `.xml` files with `XML_HELD`. DuckDB's only XML reader is the unpinned, single-maintainer community `webbed` extension fetched at run time, which breaks discovery-to-execution parity and stamped provenance. Comparing a bundled transform tool against an embedded parser is open work before XML landing is built. Stage 2 already neatens `#text` structs if you load XML into DuckDB yourself.
 - **Tier-2 nested corpus answer keys.** Five additional real-world answer keys sit under `tests/role-corpus/nested/` awaiting author review before any weight tuning: `overture_places.json` (Parquet keep-nested stress set), `github_archive.json` (event stream), `edgar_company_facts.json` (maps inside maps), `fhir_bulk.json` (multi-file FHIR bulk export), and `openfda_events.json` (API envelope). An XML corpus set remains separate work.
 
 ## Fixtures and evaluation baseline
