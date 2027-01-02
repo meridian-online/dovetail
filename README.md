@@ -78,7 +78,7 @@ SELECT * FROM read_csv('tests/fixtures/csv-simple/data.csv', header = true, deli
 }
 ```
 
-That prints the detection verdict, a standalone DuckDB load, and a Frictionless Data Package descriptor typed with FineType to stdout (`survey` writes no files). Copy the SQL block into a file such as `data.sql` and run it with `duckdb` from the repository root to load the `data` table, or follow the worked example at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail). Run `dovetail --help` or `dovetail <command> --help` for full options.
+That prints the detection verdict, a standalone DuckDB load, and a Frictionless Data Package descriptor typed with FineType to stdout (`survey` writes no files). To load the `data` table, save the SQL block as `data.sql` and run `duckdb sample.duckdb < data.sql` from the repository root, or follow the worked example at [meridian.online/docs/dovetail](https://meridian.online/docs/dovetail). Run `dovetail --help` or `dovetail <command> --help` for full options.
 
 ## Commands
 
